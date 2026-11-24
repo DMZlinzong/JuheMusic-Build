@@ -1,0 +1,58 @@
+name: Build JuheMusic APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Download repository
+        uses: actions/checkout@v4
+
+      - name: Restore and verify source
+        run: |
+          cat JuheMusic.part0{0..7} > source.tar.gz
+          echo "7489b216588903fd7aaf7a98b0702d08093586a6f753500113abed817f917ca3  source.tar.gz" | sha256sum -c -
+          mkdir source
+          tar -xzf source.tar.gz -C source
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android components
+        run: |
+          sdkmanager \
+            "platforms;android-37.0" \
+            "build-tools;35.0.0" \
+            "ndk;30.0.16248370" \
+            "cmake;4.1.2"
+
+      - name: Build debug APK
+        working-directory: source
+        run: |
+          chmod +x gradlew
+          ./gradlew \
+            -PisolatedDebug=true \
+            -PaggregateStandalone=true \
+            -PciPrArm64Only=true \
+            -Plei.officialRepositoriesFirst=true \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            :app:assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: JuheMusic-diagnostic-apk
+          path: source/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
