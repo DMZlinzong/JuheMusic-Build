@@ -1,0 +1,64 @@
+import SwiftUI
+
+/// App 入口。
+/// 启动时恢复一次上次播放（PlaybackService.restoreFromSnapshotIfNeeded，
+/// 每进程只恢复一次；队列为空时什么都不做）。
+/// 进后台时立即写一次播放快照，保证下次打开能续播。
+@main
+struct JuheMusicApp: App {
+    @StateObject private var sessionStore = SessionStore.shared
+    @StateObject private var queueStore = QueueStore.shared
+    @StateObject private var playbackService: PlaybackService
+    @StateObject private var downloadService: DownloadService
+
+    @Environment(\.scenePhase) private var scenePhase
+
+    init() {
+        let api = DefaultMusicSourceAPI()
+        let resolver = AudioSourceResolver(api: api)
+        _playbackService = StateObject(wrappedValue: PlaybackService(resolver: resolver, api: api))
+        _downloadService = StateObject(wrappedValue: DownloadService(resolver: resolver, api: api))
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .environmentObject(sessionStore)
+                .environmentObject(queueStore)
+                .environmentObject(playbackService)
+                .environmentObject(downloadService)
+                .task {
+                    await playbackService.restoreFromSnapshotIfNeeded()
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .background {
+                        playbackService.persistProgress(force: true)
+                    }
+                }
+        }
+    }
+}
+
+/// 根视图：三个 Tab（首页 / 下载 / 设置）+ 底部迷你播放条。
+/// iPhone 与 iPad 共用同一套 Tab 结构；各页内部按 horizontalSizeClass 自适应。
+struct ContentView: View {
+    @EnvironmentObject private var playback: PlaybackService
+    @State private var showPlayer = false
+
+    var body: some View {
+        TabView {
+            HomeView()
+                .tabItem { Label("首页", systemImage: "house") }
+            DownloadsView()
+                .tabItem { Label("下载", systemImage: "arrow.down.circle") }
+            SettingsView()
+                .tabItem { Label("设置", systemImage: "gearshape") }
+        }
+        .safeAreaInset(edge: .bottom) {
+            MiniPlayerBar(showPlayer: $showPlayer)
+        }
+        .fullScreenCover(isPresented: $showPlayer) {
+            PlayerView()
+        }
+    }
+}

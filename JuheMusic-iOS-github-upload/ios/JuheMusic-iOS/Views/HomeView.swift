@@ -1,0 +1,246 @@
+import SwiftUI
+
+/// 首页：搜索 + 推荐。自适应布局（iPhone 窄屏 / iPad 宽屏通用）：
+/// - 窄屏（compact）：单列；推荐按钮用 AdaptiveRecommendationRow，
+///   放不下时自动退成横向滚动，按钮永远可点——安卓折叠屏小屏上
+///   “推荐按钮看不见”的问题，在 iOS 侧用这种方式避免；
+/// - 宽屏（regular，iPad / 分屏大宽度）：推荐用自适应列数的网格，
+///   内容居中、最大宽度限制在 720pt，保证横竖屏都好看。
+struct HomeView: View {
+    @EnvironmentObject private var playback: PlaybackService
+    @StateObject private var viewModel = HomeViewModel()
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var selectedRecommendationSong: Song?
+
+    var body: some View {
+        NavigationStack {
+            content
+                .navigationTitle("聚合音乐")
+                .searchable(
+                    text: $viewModel.keyword,
+                    prompt: "搜索歌曲、歌手"
+                )
+                .onChange(of: viewModel.keyword) { _, _ in
+                    viewModel.searchKeywordChanged()
+                }
+                .onChange(of: viewModel.selectedSource) { _, _ in
+                    viewModel.sourceChanged()
+                }
+                .task {
+                    await viewModel.loadRecommendations()
+                }
+        }
+    }
+
+    private var content: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                sourcePicker
+                if !viewModel.keyword.trimmingCharacters(in: .whitespaces).isEmpty {
+                    searchResultsSection
+                } else {
+                    recommendationsSection
+                }
+            }
+            .padding()
+            .frame(maxWidth: horizontalSizeClass == .regular ? 720 : .infinity)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var sourcePicker: some View {
+        Picker("音源", selection: $viewModel.selectedSource) {
+            ForEach(MusicSource.allCases) { source in
+                Text(source.displayName).tag(source)
+            }
+        }
+        .pickerStyle(.segmented)
+        .accessibilityLabel("音源选择")
+    }
+
+    // MARK: - 搜索结果
+
+    private var searchResultsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if viewModel.isSearching {
+                ProgressView("搜索中…")
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.top, 40)
+            } else if let message = viewModel.errorMessage, viewModel.searchResults.isEmpty {
+                Text(message)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.top, 40)
+            } else {
+                ForEach(viewModel.searchResults) { song in
+                    SongRow(song: song, isPlaying: playback.currentSong == song) {
+                        Task { await viewModel.playResult(song, playback: playback) }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 推荐
+
+    private var recommendationsSection: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            if viewModel.recommendationsService.isLoading
+                && viewModel.recommendationsService.sections.isEmpty {
+                ProgressView("加载推荐…")
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.top, 40)
+            }
+            ForEach(viewModel.recommendationsService.sections) { section in
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(section.title)
+                        .font(.headline)
+                    if horizontalSizeClass == .regular {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 160), spacing: 12)],
+                            spacing: 12
+                        ) {
+                            ForEach(section.items) { item in
+                                RecommendationCard(item: item) {
+                                    handleRecommendationTap(item)
+                                }
+                            }
+                        }
+                    } else {
+                        AdaptiveRecommendationRow(items: section.items) {
+                            handleRecommendationTap($0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleRecommendationTap(_ item: RecommendationItem) {
+        if let song = item.song {
+            Task { await playback.playQueue([song], startingAt: 0) }
+        } else if let keyword = item.keyword {
+            viewModel.keyword = keyword
+            viewModel.searchKeywordChanged()
+        }
+    }
+}
+
+/// 推荐按钮行：优先一行排开；放不下时自动退成横向滚动。
+/// ViewThatFits 按顺序试子视图，第一个能放下的胜出——按钮在任何宽度下
+/// 都不会被裁掉看不见（安卓折叠屏小屏问题的 iOS 解法）。
+struct AdaptiveRecommendationRow: View {
+    var items: [RecommendationItem]
+    var onSelect: (RecommendationItem) -> Void
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                ForEach(items) { item in
+                    RecommendationChip(item: item) { onSelect(item) }
+                }
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(items) { item in
+                        RecommendationChip(item: item) { onSelect(item) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 推荐小卡片（宽屏网格用）。
+struct RecommendationCard: View {
+    var item: RecommendationItem
+    var onSelect: () -> Void
+
+    var body: some View {
+        Button(action: onSelect) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(item.title)
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                    .lineLimit(2)
+                if let subtitle = item.subtitle {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(Color.secondary.opacity(0.12))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// 推荐小芯片（窄屏横向行用）。
+struct RecommendationChip: View {
+    var item: RecommendationItem
+    var onSelect: () -> Void
+
+    var body: some View {
+        Button(action: onSelect) {
+            Text(item.title)
+                .font(.subheadline)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.accentColor.opacity(0.12))
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// 歌曲行（搜索结果 / 队列共用）。
+struct SongRow: View {
+    var song: Song
+    var isPlaying: Bool
+    var onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 12) {
+                AsyncImage(url: song.coverURL) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().scaledToFill()
+                    default:
+                        Color.secondary.opacity(0.2)
+                    }
+                }
+                .frame(width: 48, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(song.title)
+                        .font(.subheadline)
+                        .fontWeight(isPlaying ? .semibold : .regular)
+                        .lineLimit(1)
+                    Text("\(song.artist)\(song.album.map { " · \($0)" } ?? "")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Text(song.source.displayName)
+                    .font(.caption2)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Color.secondary.opacity(0.15))
+                    .clipShape(Capsule())
+                if isPlaying {
+                    Image(systemName: "waveform")
+                        .foregroundStyle(.accent)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
