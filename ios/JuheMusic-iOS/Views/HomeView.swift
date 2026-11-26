@@ -236,7 +236,7 @@ struct SongRow: View {
                     .clipShape(Capsule())
                 if isPlaying {
                     Image(systemName: "waveform")
-                        .foregroundStyle(.accent)
+                        .foregroundStyle(Color.accentColor)
                 }
             }
             .contentShape(Rectangle())
