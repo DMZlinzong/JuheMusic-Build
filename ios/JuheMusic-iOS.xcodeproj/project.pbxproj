@@ -88,6 +88,7 @@
 				BC872CAC95963FF45218BBBF /* QueueSnapshot.swift */,
 			);
 			name = Models;
+			path = Models;
 			sourceTree = "<group>";
 		};
 		609874F33224C0C09F1FEE42 /* Services */ = {
@@ -104,6 +105,7 @@
 				3ED36C2E299CEE02D6CA9041 /* RecommendationsService.swift */,
 			);
 			name = Services;
+			path = Services;
 			sourceTree = "<group>";
 		};
 		8C82CBDAB62AC804C92AACD0 /* ViewModels */ = {
@@ -112,6 +114,7 @@
 				A6B6143BF4108260C15A03BD /* HomeViewModel.swift */,
 			);
 			name = ViewModels;
+			path = ViewModels;
 			sourceTree = "<group>";
 		};
 		38DF21AEF4612506D6BE5CBE /* Views */ = {
@@ -127,6 +130,7 @@
 				AD56E7E88498F7C825B7E49C /* DownloadOptionsSheet.swift */,
 			);
 			name = Views;
+			path = Views;
 			sourceTree = "<group>";
 		};
 		887A6F90336FF23D95C3914B /* Resources */ = {
@@ -135,6 +139,7 @@
 				76024AAC0CB0192D7168201F /* Assets.xcassets */,
 			);
 			name = Resources;
+			path = Resources;
 			sourceTree = "<group>";
 		};
 		44E99CE8C4F9E58D6E96A280 /* JuheMusic-iOS */ = {
