@@ -15,18 +15,19 @@ iPhone + iPad 通用的聚合音乐 App，从头重写的第一版。功能对�
 >    苹果大概率以版权/第三方接口为由拒绝上架。主走自签 / TestFlight 分发，
 >    不要把上架 App Store 当成默认路线。
 
-## v1 功能清单
+## v2 功能清单
 
 | 功能 | 状态 | 说明 |
 |---|---|---|
-| 搜索：QQ音乐、网易云 | 已实现（待联调） | 关键词搜索，400ms 防抖；音源可切换 |
+| 搜索：QQ音乐、网易云 | 已实现（端点已核实） | 关键词搜索，400ms 防抖；音源可切换 |
 | 播放：AVPlayer、后台播放、锁屏/控制中心 | 已实现 | 后台音频 + Now Playing + 耳机线控/远程命令 |
-| 首页推荐 | 已实现（待联调） | 推荐接口调不通时用本地快捷搜索兜底 |
+| 首页推荐 | 已实现（端点已核实） | 网易走新歌推荐；QQ 推荐未核实，走本地快捷搜索兜底 |
 | 推荐按钮自适应 | 已实现 | 窄屏自动退成横向滚动，按钮永远可点（安卓折叠屏小屏看不见按钮的同款问题，iOS 侧用 `ViewThatFits` 解掉） |
 | 歌词：LRC 解析与同步显示 | 已实现 | 解析器是完整实现；点歌词行可跳转 |
 | 下载：音频/封面/歌词分开选，默认只勾音频 | 已实现 | 与安卓手机版 v6 的思路一致；保存到沙盒 Documents/JuheMusic |
 | 打开 App 继续上次播放 | 已实现 | 队列快照 + 进度持久化，启动恢复一次 |
-| 设置顶部版本号“iOS 版 v1” | 已实现 | iOS 版独立计数，从 v1 开始 |
+| 扫码登录：QQ / 网易 | 已实现（真机待验） | 设置页点登录出二维码扫码；会话只存 Keychain |
+| 设置顶部版本号“iOS 版 v2” | 已实现 | iOS 版独立计数，从 v1 开始 |
 | iPhone + iPad 通用（Universal） | 已实现 | `TARGETED_DEVICE_FAMILY = 1,2`；各页按尺寸自适应 |
 
 ## 未做清单（v1 明确不做）
@@ -80,40 +81,46 @@ JuheMusic-iOS/
 
 ## 音源请求：已核实的部分与待核对的部分
 
-**已核实**（安卓 smali + 当晚的修复报告，来源写在代码注释里）：
+**已核实**（安卓 smali + 2026-11-27 凌晨的实测，核对过程与原始响应见
+`V2-NOTES.md`）：
 
-- 网易走开发者自己的中继 `https://api.bileizhen.top/api/netease`，
-  路径 `ncm/song/url`（`NeteaseGateway.smali` 按此前缀分流）。
-- QQ 路径 `song/url`、`song/url/v1`
-  （`QqMusicRepository.smali`、`QqDirectMusicClient$call$2.smali`）。
-- QQ 歌词 `https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg`。
-- 请求统一带 `level` 参数（auto / standard / exhigh），AUTO 即“自动最高”。
-- 解析顺序与安卓 `AudioSourceResolver` 一致：缓存（完整才用）→ 播放解析
-  （Song 版 → id 版）→ 离线回退；音质回退 `[requested, EXHIGH, STANDARD]`；
-  AUTO/DOLBY 时先 `allowDolby=true` 再 `false`（安卓侧下载此前恒 false
-  是 v2 之前下载失败的原因之一，iOS 侧与播放侧一致）。
-- 下载与播放走同一条解析链（安卓 v2 的修复结论），缓存命中走本地复制
-  （安卓 v3 的缓存复制），失败随时可重试——iOS 没有 WorkManager，
-  不存在安卓 v4 那种“KEEP 冻住第一次失败”的陷阱。
-- 登录态：会话只存 Keychain，不写账号密码；下载任务 key 与安卓侧同构
-  （`song-download-<来源>-<歌曲 id>-<owner>`，QQ 的 owner 是
-  `SHA-256(accountId\nserver\nprovider\nrevision)`）。
+- **网易中继已纠正：`https://cm.bileizhen.top/cm/`**（v1 用的
+  `https://api.bileizhen.top/api/netease` 实测返回“API 接口不存在”）。
+- 网易搜索：中继 `ncm/cloudsearch?keywords=&type=1&limit=`，返回
+  `{"result":{"songs":[...]}}`，字段 id / name / dt（毫秒）/ ar[].name /
+  al.name / al.picUrl。
+- 网易歌词：中继 `ncm/lyric?id=`，返回结构化歌词
+  `{"lines":[{"t":毫秒,"txt":"..."}]}`，iOS 侧转成 LRC。
+- 网易推荐：中继 `ncm/personalized/newsong`（免登录），返回
+  `{"result":[{"song":{...}}]}`；每日推荐与歌单推荐需登录。
+- **网易播放：中继 `ncm/song/url?id=&level=`，实测未登录返回“未登录”——
+  必须登录**（v1“未登录公开请求可播”是错的）。登录走中继专用入口
+  `ncmbind/qr/key` → `ncmbind/qr/check`（通用转发被拒）。
+- QQ 搜索：`https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=&format=json&n=&p=`，
+  字段 songmid / songname / singer[].name / albumname / interval /
+  albummid / media_mid / strMediaMid。
+- QQ 歌词：`https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg`，
+  **必须带 `Referer: https://y.qq.com/portal/player.html` 与 g_tk=5381**，
+  否则 retcode -1310；lyric 字段是 base64。
+- **QQ 播放：不走 `song/url`，走 `https://u.y.qq.com/cgi-bin/musicu.fcg` POST**
+  （`music.vkey.GetVkey` / `UrlGetVkey`，filename = 前缀 + songmid +
+  mediaMid + 后缀；standard → C400(.m4a)，exhigh → C600）。**实测匿名请求
+  purl 为空 / 10006——QQ 播歌大概率也要登录**，已按 smali 原样构造
+  （登录后的 uin / Cookie），真机登录后验证。
+- QQ 推荐：安卓侧推荐路由挂在哪个 host 上，smali 里没能核实——QQ 推荐
+  走本地快捷搜索兜底（`RecommendationsService.localFallback`），不发猜测请求。
+- 登录：QQ 走 ptlogin2（ptqrshow 取码 + hash33 + ptqrlogin 轮询 + check_sig，
+  appid 716027609，参数见 `Services/LoginService.swift`）；网易走中继 ncmbind
+  扫码（二维码内容 `https://music.163.com/login?codekey=<key>`）。两家登录态
+  都只存 Keychain，不写账号密码；登录失败/未登录时继续走未登录公开请求，
+  不崩不卡。
 
-**待首次联调时核对**（代码里标了“待核对”，集中在 `Services/MusicSourceAPI.swift`
-的 `SourceEndpoints`，改一处即可）：
+**真机验证前仍未知**（本机实测受限，见 `V2-NOTES.md`）：
 
-1. 搜索端点：QQ 与网易的搜索路径与参数名。
-2. 推荐端点：两家的推荐路径。
-3. 网易歌词端点。
-4. QQ `song/url` 与网易 `ncm/song/url` 的 `level` 之外具体查询参数名，
-   以及解析响应的 JSON 字段（代码里按几种常见包法容错解码，联调时以实测为准）。
-5. 登录接口（QQ/网易扫码登录）——接好之前播放与下载走未登录的公开请求。
-
-核对方法：在安卓侧用代理抓一次真机请求（或读
-`~/workspace/apk-work/juhe-phone/decoded/smali_classes4/` 下的
-`NeteaseGateway.smali`、`QqMusicRepository.smali`、
-`QqDirectMusicClient$call$2.smali`），把路径与参数名抄到 `SourceEndpoints` 即可，
-解析管线本身不用改。
+1. 网易中继 qr/key 在本机一律返回“未登录”（原因未定位），真机扫码登录
+   是否走得通待验。
+2. QQ ptqrlogin 轮询在本机返回 403（网关拦截），真机待验。
+3. QQ / 网易登录后的播放地址（purl / song/url）是否出真地址，真机登录后验。
 
 ## 没有 Mac：用 GitHub Actions 编译出未签名 IPA
 

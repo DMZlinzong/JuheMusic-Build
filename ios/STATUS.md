@@ -30,9 +30,8 @@
 
 | 事项 | 位置 | 说明 |
 |---|---|---|
-| 搜索/推荐/网易歌词端点 | `MusicSourceAPI.swift` 的 `SourceEndpoints` | 路径与参数名未在 smali 中核实，首次联调按 README §音源请求核对清单改一处即可 |
-| QQ/网易解析响应 JSON 字段 | `SourceResponseDecoder` | 按几种常见包法容错解码，联调时以实测为准 |
-| 登录 UI | `SettingsView.swift` | 登录按钮目前弹“待联调”提示；Keychain 存储已实现，登录接口对上后接 |
+| 扫码登录真机验证 | `LoginService.swift` | 网易 qr/key 在本机返回“未登录”、QQ ptqrlogin 在本机 403，登录后的播放地址需真机登录后验证（见 `V2-NOTES.md`） |
+| QQ 推荐端点 | `MusicSourceAPI.swift` | 推荐路由挂哪个 host，smali 里没核实；QQ 推荐走本地快捷搜索兜底 |
 | MD5 校验 | `DownloadService.swift` 注释 | 安卓有，iOS v1 没做（CryptoKit 无 MD5），见 README |
 | App 图标 | `AppIcon.appiconset` | 占位图，正式图标待替换 |
 | 包名 | 工程配置 | 占位 `com.example.juhemusic.ios`，正式包名待用户确认 |
@@ -42,7 +41,7 @@
 本机是 Linux，`which swift` / `swiftc` / `xcodebuild` 全部不存在，
 **Swift 代码一次都没编译过**。已做的静态检查：
 
-- 全部 21 个 Swift 文件括号平衡（去注释/字符串后统计）通过；
+- 全部 23 个 Swift 文件括号平衡（去注释/字符串后统计）通过；
 - `project.pbxproj` 大括号/圆括号平衡，68 个对象 UUID 无重复定义，
   21 个 Swift 文件全在 Sources 编译相中，与磁盘文件一一对应；
 - 图标 13 张 PNG 校验通过（签名与尺寸）；
