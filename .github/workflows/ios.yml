@@ -38,7 +38,7 @@ jobs:
         run: |
           xcodebuild \
             -project ios/JuheMusic-iOS.xcodeproj \
-            -target JuheMusic-iOS \
+            -scheme JuheMusic-iOS \
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -archivePath build/JuheMusic.xcarchive \
