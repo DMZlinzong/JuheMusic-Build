@@ -88,7 +88,9 @@ struct SourceConfiguration {
     var qqLyricURL: URL
 
     static let `default` = SourceConfiguration(
-        neteaseRelayBaseURL: URL(string: "https://api.bileizhen.top/api/netease")!,
+        // v2 已核实：安卓侧真正的中继是 cm.bileizhen.top/cm/（CurrentMusicServer）。
+        // v1 写的 api.bileizhen.top/api/netease 是错的，实测返回“API 接口不存在”。
+        neteaseRelayBaseURL: URL(string: "https://cm.bileizhen.top/cm")!,
         qqBaseURL: URL(string: "https://c.y.qq.com")!,
         qqLyricURL: URL(string: "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg")!
     )
@@ -211,30 +213,32 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
 /// 各音源的请求构造（路径 + 参数 + 请求头），集中在一处，方便联调时一次性改对。
 enum SourceEndpoints {
 
-    /// 搜索请求。路径待核对（见 README 清单），只改这里。
+    /// 搜索请求。路径已核实（v2 实测）：
+    /// QQ 走 c.y.qq.com/soso/fcgi-bin/client_search_cp；网易走中继 ncm/cloudsearch。
     static func searchRequest(
         keyword: String, source: MusicSource, config: SourceConfiguration
     ) throws -> URLRequest {
         switch source {
         case .qq:
-            // 待核对：QQ 搜索路径与参数名。
             return try get(
                 base: config.qqBaseURL, path: "soso/fcgi-bin/client_search_cp",
-                query: ["w": keyword, "format": "json"],
+                query: ["w": keyword, "format": "json", "n": "20", "p": "1"],
                 session: nil
             )
         case .netease:
-            // 待核对：网易搜索路径与参数名。
             return try get(
-                base: config.neteaseRelayBaseURL, path: "ncm/search",
-                query: ["keywords": keyword],
+                base: config.neteaseRelayBaseURL, path: "ncm/cloudsearch",
+                query: ["keywords": keyword, "type": "1", "limit": "20"],
                 session: nil
             )
         }
     }
 
-    /// 取播放地址请求。路径已核实（smali）：QQ `song/url`、网易 `ncm/song/url`。
-    /// `level` 参数已核实（REPORT.md：QQ 单候选 "auto"，网易 level=auto）。
+    /// 取播放地址请求。
+    /// QQ：安卓侧走 `https://u.y.qq.com/cgi-bin/musicu.fcg`（`music.vkey.GetVkey`/`UrlGetVkey`），
+    /// v2 实测：匿名请求返回 code 0 但 purl 为空、带 filename 时 10006——QQ 播歌大概率要登录态，
+    /// 这里按 smali 原样构造（含登录后的 uin/Cookie），登录前走解析回退链，真机登录后验证。
+    /// 网易：中继 `ncm/song/url`，实测未登录返回“未登录”，必须带登录 Cookie。
     static func resolveRequest(
         song: Song,
         quality: AudioQuality,
@@ -244,42 +248,93 @@ enum SourceEndpoints {
     ) throws -> URLRequest {
         switch song.source {
         case .qq:
-            // QqMusicRepository.resolveSource 调 song/url；v1 变体为 song/url/v1。
-            // songmid 为 QQ 歌曲唯一标识（与 Song.id 对应）。
-            return try get(
-                base: config.qqBaseURL, path: "song/url",
-                query: [
-                    "songmid": song.id,
-                    "level": quality.rawValue,
-                    "dolby": allowDolby ? "1" : "0",
-                ],
-                session: session
+            return try qqResolveRequest(
+                song: song, quality: quality, session: session
             )
         case .netease:
-            // NeteaseGateway 按 ncm/song/url 前缀分流到中继。
             return try get(
                 base: config.neteaseRelayBaseURL, path: "ncm/song/url",
                 query: [
                     "id": song.id,
                     "level": quality.rawValue,
-                    "dolby": allowDolby ? "1" : "0",
                 ],
                 session: session
             )
         }
     }
 
-    /// 歌词请求。QQ 歌词地址已核实（smali 里的完整 URL）。
+    /// QQ 取播放地址：musicu.fcg POST（按安卓 QqDirectMusicClient.songUrl 原样构造）。
+    /// filename = prefix + songmid + mediaMid + "." + ext（QqMusicStreamQuality.filename，smali 核实）；
+    /// 档位：standard → C400(.m4a)，exhigh → C600，dolby/auto 先按 standard 取（回退链会再试）。
+    static func qqResolveRequest(
+        song: Song, quality: AudioQuality, session: MusicSession?
+    ) throws -> URLRequest {
+        let (prefix, ext): (String, String) = {
+            switch quality {
+            case .exhigh: return ("C600", "m4a")
+            case .dolby: return ("C400", "m4a")
+            default: return ("C400", "m4a")
+            }
+        }()
+        let mediaMid = song.mediaMid ?? song.id
+        let filename = "\(prefix)\(song.id)\(mediaMid).\(ext)"
+        let guid = QQDevice.randomGUID()
+        let uin = session?.accountID ?? "0"
+        let body: [String: Any] = [
+            "comm": QQDevice.comm(uin: uin),
+            "req_0": [
+                "module": "music.vkey.GetVkey",
+                "method": "UrlGetVkey",
+                "param": [
+                    "uin": uin,
+                    "filename": filename,
+                    "guid": guid,
+                    "songmid": [song.id],
+                    "songtype": [0],
+                    "ctx": 0,
+                ] as [String: Any],
+            ] as [String: Any],
+        ]
+        var components = URLComponents(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!
+        components.queryItems = [
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "g_tk", value: "5381"),
+        ]
+        guard let url = components.url else {
+            throw SourceError.notConfigured("无法构造 QQ 播放地址请求")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        request.setValue(QQDevice.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if let credential = session?.credential, !credential.isEmpty {
+            request.setValue(credential, forHTTPHeaderField: "Cookie")
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
+    /// 歌词请求。
+    /// QQ：实测必须带 `Referer: https://y.qq.com/portal/player.html` 与 g_tk=5381，
+    /// 否则返回 retcode -1310；v1 缺这两个，已补。
+    /// 网易：中继 ncm/lyric，实测返回结构化歌词 `{"lines":[{"t":毫秒,"txt":"..."}]}`，
+    /// 解码见 SourceResponseDecoder.lyricText。
     static func lyricsRequest(song: Song, config: SourceConfiguration) throws -> URLRequest {
         switch song.source {
         case .qq:
-            return try get(
+            var request = try get(
                 base: config.qqLyricURL, path: "",
-                query: ["songmid": song.id, "format": "json"],
+                query: ["songmid": song.id, "format": "json", "g_tk": "5381"],
                 session: nil
             )
+            request.setValue(
+                "https://y.qq.com/portal/player.html", forHTTPHeaderField: "Referer"
+            )
+            return request
         case .netease:
-            // 待核对：网易歌词路径。
+            // 已核实：中继 ncm/lyric，实测返回结构化歌词 {"lines":[...]}。
             return try get(
                 base: config.neteaseRelayBaseURL, path: "ncm/lyric",
                 query: ["id": song.id],
@@ -288,19 +343,21 @@ enum SourceEndpoints {
         }
     }
 
-    /// 推荐请求。路径待核对（见 README 清单），只改这里。
+    /// 推荐请求。
+    /// 网易：中继 `ncm/personalized/newsong`，实测免登录可用，返回 `{"result":[{"song":{...}}]}`。
+    /// 每日推荐（`ncm/recommend/songs`）与歌单推荐（`ncm/recommend/resource`）实测需登录，
+    /// 未登录时用新歌推荐兜底，不另外弹错。
+    /// QQ：安卓侧推荐路由（recommend/new-songs 等）挂在哪个 host 上，smali 里没能核实，
+    /// 这里直接抛错走 RecommendationsService 的本地快捷搜索兜底，不发猜测的请求。
     static func recommendationsRequest(
         source: MusicSource, config: SourceConfiguration
     ) throws -> URLRequest {
         switch source {
         case .qq:
-            return try get(
-                base: config.qqBaseURL, path: "song/recommend",
-                query: [:], session: nil
-            )
+            throw SourceError.notConfigured("QQ 推荐端点未核实，走本地兜底")
         case .netease:
             return try get(
-                base: config.neteaseRelayBaseURL, path: "ncm/recommend",
+                base: config.neteaseRelayBaseURL, path: "ncm/personalized/newsong",
                 query: [:], session: nil
             )
         }
@@ -331,6 +388,42 @@ enum SourceEndpoints {
     }
 }
 
+/// QQ 请求用的设备标识与请求头（按安卓 QqDirectMusicClient 原样复现）。
+/// QIMEI / 机型 / ROM 串都是 smali 里的固定值（安卓侧本身就是伪造的固定设备指纹）。
+enum QQDevice {
+    /// QQ 安卓客户端 UA（smali 核实）。
+    static let userAgent = "QQMusic 2005000982(android 15) (Phone)"
+
+    /// 32 位 hex 随机 guid（QqDirectMusicClient.randomGuid：abcdef0123456789 字符集）。
+    static func randomGUID() -> String {
+        let hex = "abcdef0123456789"
+        return String((0..<32).map { _ in hex.randomElement()! })
+    }
+
+    /// musicu.fcg 的 comm 对象（安卓侧固定设备指纹 + uin）。
+    static func comm(uin: String) -> [String: Any] {
+        [
+            "ct": 24,
+            "cv": "0",
+            "format": "json",
+            "inCharset": "utf-8",
+            "outCharset": "utf-8",
+            "notice": 0,
+            "platform": "yqq.json",
+            "needNewCode": 1,
+            "uin": uin,
+            "chid": "10003505",
+            "QIMEI": "abcdef1234567890abcdef1234567890",
+            "OpenUDID": randomGUID(),
+            "os_ver": "15",
+            "phonetype": "MI 6",
+            "devicelevel": "29",
+            "newdevicelevel": "29",
+            "rom": "xiaomi/iarim/sagit:10/eomam.200122.001/7654321:user/release-keys",
+        ]
+    }
+}
+
 /// 搜索 / 推荐响应的 JSON 解码。解码容错：字段缺失时跳过该项，不整体失败。
 enum SearchResponseDecoder {
 
@@ -354,7 +447,13 @@ enum SearchResponseDecoder {
         // data / list / songs / result.songs 等多种包法都试一遍。
         if let dict = json as? [String: Any] {
             for key in ["data", "list", "songs", "result"] {
-                if let arr = dict[key] as? [[String: Any]] { return arr }
+                if let arr = dict[key] as? [[String: Any]] {
+                    // 新歌推荐的包法：result 是 [{"song": {...}}, ...]。
+                    if arr.first?["song"] is [String: Any] {
+                        return arr.compactMap { $0["song"] as? [String: Any] }
+                    }
+                    return arr
+                }
                 if let inner = dict[key] as? [String: Any],
                    let arr = inner["songs"] as? [[String: Any]] { return arr }
             }
@@ -402,6 +501,19 @@ enum SourceResponseDecoder {
         }
         guard let json = try? JSONSerialization.jsonObject(with: data),
               let dict = json as? [String: Any] else { return nil }
+        // 网易中继的结构化歌词：{"lines": [{"t": 毫秒, "txt": "..."}]} → 转成 LRC。
+        if let lines = dict["lines"] as? [[String: Any]], !lines.isEmpty {
+            let lrcLines = lines.compactMap { line -> String? in
+                guard let ms = line["t"] as? TimeInterval,
+                      let txt = line["txt"] as? String else { return nil }
+                let totalSeconds = ms / 1000
+                let minutes = Int(totalSeconds / 60)
+                let seconds = totalSeconds - Double(minutes * 60)
+                return String(format: "[%02d:%05.2f]%@", minutes, seconds, txt)
+            }
+            guard !lrcLines.isEmpty else { return nil }
+            return lrcLines.joined(separator: "\n")
+        }
         for key in ["lyric", "lrc", "data"] {
             if let value = dict[key] as? String {
                 if let decoded = Data(base64Encoded: value),
@@ -467,20 +579,33 @@ private extension Song {
             artist = singers.compactMap { $0["name"] as? String }.joined(separator: " / ")
         } else if let artists = dict["artists"] as? [[String: Any]] {
             artist = artists.compactMap { $0["name"] as? String }.joined(separator: " / ")
+        } else if let ar = dict["ar"] as? [[String: Any]] {
+            // 网易 cloudsearch / 新歌推荐：ar: [{name}]。
+            artist = ar.compactMap { $0["name"] as? String }.joined(separator: " / ")
         } else if let value = dict["artist"] as? String { artist = value }
 
         let album = (dict["albumname"] as? String)
             ?? (dict["album"] as? [String: Any])?["name"] as? String
+            ?? (dict["al"] as? [String: Any])?["name"] as? String
         let duration = (dict["interval"] as? TimeInterval)
             ?? (dict["duration"] as? TimeInterval).map { $0 / 1000 }
+            ?? (dict["dt"] as? TimeInterval).map { $0 / 1000 }
             ?? 0
         var coverURL: URL?
         if let value = dict["cover"] as? String { coverURL = URL(string: value) }
         else if let value = dict["albumpic"] as? String { coverURL = URL(string: value) }
+        else if let value = (dict["al"] as? [String: Any])?["picUrl"] as? String {
+            coverURL = URL(string: value)
+        }
+
+        // QQ 的 mediaMid（取播放地址的文件名用；网易没有）。
+        let mediaMid = (dict["media_mid"] as? String)
+            ?? (dict["strMediaMid"] as? String)
 
         self.init(
             id: id, title: title, artist: artist, album: album,
-            source: source, duration: duration, coverURL: coverURL
+            source: source, duration: duration, coverURL: coverURL,
+            mediaMid: mediaMid
         )
     }
 }

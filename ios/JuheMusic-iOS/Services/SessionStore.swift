@@ -17,6 +17,8 @@ struct MusicSession: Codable, Equatable {
     /// 会话凭证（cookie / token）。只进 Keychain，绝不写进日志与报告。
     var credential: String?
     var expiresAt: Date?
+    /// 登录后拿到的昵称（网易 profile.nickname / QQ 昵称），仅用于设置页显示。
+    var displayName: String? = nil
 
     var isExpired: Bool {
         guard let expiresAt else { return false }
