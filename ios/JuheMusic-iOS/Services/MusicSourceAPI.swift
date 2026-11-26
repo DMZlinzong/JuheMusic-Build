@@ -347,7 +347,7 @@ enum SearchResponseDecoder {
         let items = extractSongDicts(from: json)
         let songs = items.compactMap { Song(from: $0, source: source) }
         guard !songs.isEmpty else { return [] }
-        return [RecommendationSection(title: "推荐歌曲", items: songs.map { .song($0) })]
+        return [RecommendationSection(title: "推荐歌曲", items: songs.map { RecommendationItem(title: $0.title, subtitle: $0.artist, song: $0, keyword: nil) })]
     }
 
     private static func extractSongDicts(from json: Any) -> [[String: Any]] {
