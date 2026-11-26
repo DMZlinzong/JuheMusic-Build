@@ -117,10 +117,10 @@ final class PlaybackCache {
 
     /// 把已下载的音频文件拷一份进缓存（播放过的歌下次不用再走网络取链接，
     /// 与安卓 v3“缓存复制”的思路一致：下载时复用播放缓存，播放时复用下载文件）。
-    func storeDownloadedFile(_ fileURL: URL, for song: Song, quality: AudioQuality) {
+    func storeDownloadedFile(_ sourceURL: URL, for song: Song, quality: AudioQuality) {
         let target = fileURL(for: song, quality: quality)
         try? FileManager.default.removeItem(at: target)
-        try? FileManager.default.copyItem(at: fileURL, to: target)
+        try? FileManager.default.copyItem(at: sourceURL, to: target)
     }
 
     /// 离线文件：Documents/JuheMusic 下的同名已下载音频（任意后缀）。
