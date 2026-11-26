@@ -180,7 +180,7 @@ final class LoginService: NSObject, ObservableObject {
     }
 
     /// 解析 ptuiCB('code','0','url','0','msg','nickname')。
-    static func parsePtuiCB(_ text: String) -> QRPollResult {
+    private static func parsePtuiCB(_ text: String) -> QRPollResult {
         guard let start = text.firstIndex(of: "("),
               let end = text.lastIndex(of: ")") else {
             return .failed("登录暂时不可用，请重试")
@@ -413,7 +413,12 @@ extension LoginService: URLSessionDelegate, URLSessionTaskDelegate {
     private func captureCookies(from response: HTTPURLResponse) {
         guard let url = response.url else { return }
         let fields = response.allHeaderFields
-        let cookies = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
+        let stringFields: [String: String] = fields.reduce(into: [:]) { result, pair in
+            if let key = pair.key as? String, let value = pair.value as? String {
+                result[key] = value
+            }
+        }
+        let cookies = HTTPCookie.cookies(withResponseHeaderFields: stringFields, for: url)
         for cookie in cookies {
             cookieJar[cookie.name] = cookie.value
         }
