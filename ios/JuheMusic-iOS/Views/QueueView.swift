@@ -12,7 +12,9 @@ struct QueueView: View {
                     Text("播放队列是空的")
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(Array(playback.queue.enumerated()), id: \.element.id) { index, song in
+                    ForEach(Array(playback.queue.enumerated()), id: \.element.id) { item in
+                        let index = item.offset
+                        let song = item.element
                         let isCurrent = index == playback.currentIndex
                         Button {
                             Task {
@@ -33,7 +35,7 @@ struct QueueView: View {
                                 Spacer()
                                 if isCurrent {
                                     Image(systemName: "waveform")
-                                        .foregroundStyle(.accent)
+                                        .foregroundStyle(Color.accentColor)
                                 }
                             }
                         }
