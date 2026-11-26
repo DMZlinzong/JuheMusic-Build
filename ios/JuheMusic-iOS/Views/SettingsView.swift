@@ -4,8 +4,9 @@ import SwiftUI
 /// 版本号行放在设置页顶部，一眼能看到；计数独立：iOS 版从 v1 开始数）。
 struct SettingsView: View {
     @EnvironmentObject private var sessionStore: SessionStore
-    @State private var showLoginPlaceholder = false
-    @State private var loginSourceName = ""
+    @StateObject private var loginService = LoginService.shared
+    @State private var showLoginSheet = false
+    @State private var loginSource: MusicSource = .qq
     @State private var cacheSizeText = ""
     @State private var cacheCleared = false
 
@@ -15,7 +16,7 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v1")
+                        Text("iOS 版 v2")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
@@ -31,8 +32,9 @@ struct SettingsView: View {
                         HStack {
                             Text(source.displayName)
                             Spacer()
-                            if sessionStore.isLoggedIn(source) {
-                                Text("已登录")
+                            if let session = sessionStore.session(for: source),
+                               sessionStore.isLoggedIn(source) {
+                                Text(session.displayName ?? session.accountID)
                                     .foregroundStyle(.secondary)
                                 Button("退出") {
                                     sessionStore.clear(source)
@@ -40,8 +42,8 @@ struct SettingsView: View {
                                 .buttonStyle(.borderless)
                             } else {
                                 Button("登录") {
-                                    loginSourceName = source.displayName
-                                    showLoginPlaceholder = true
+                                    loginSource = source
+                                    showLoginSheet = true
                                 }
                                 .buttonStyle(.borderless)
                             }
@@ -70,7 +72,7 @@ struct SettingsView: View {
                 }
 
                 Section("关于") {
-                    Text("聚合音乐 iOS 版 v1：QQ音乐、网易云搜索与播放，推荐，歌词同步，下载三选一，打开 App 继续上次播放。")
+                    Text("聚合音乐 iOS 版 v2：QQ音乐、网易云搜索与播放，推荐，歌词同步，下载三选一，打开 App 继续上次播放；QQ / 网易扫码登录已接通。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text("不含：方向盘切歌、开机自动播放、车机 HUD——这些是安卓/车机专属，iOS 没有。")
@@ -81,10 +83,11 @@ struct SettingsView: View {
             .navigationTitle("设置")
             .task { updateCacheSize() }
             .onAppear { updateCacheSize() }
-            .alert("登录功能待联调", isPresented: $showLoginPlaceholder) {
-                Button("知道了", role: .cancel) {}
-            } message: {
-                Text("\(loginSourceName)的扫码登录还没有接好：需要先按 README §音源请求核对清单把登录接口对上。登录态接好之前，播放与下载走未登录的公开请求。")
+            .sheet(isPresented: $showLoginSheet, onDismiss: {
+                loginService.cancel()
+            }) {
+                QRLoginView(loginService: loginService)
+                    .onAppear { loginService.startLogin(source: loginSource) }
             }
         }
     }
