@@ -21,6 +21,7 @@ SWIFT_SOURCES = [
     "JuheMusic-iOS/Models/DownloadOptions.swift",
     "JuheMusic-iOS/Models/QueueSnapshot.swift",
     "JuheMusic-iOS/Services/SessionStore.swift",
+    "JuheMusic-iOS/Services/LoginService.swift",
     "JuheMusic-iOS/Services/MusicSourceAPI.swift",
     "JuheMusic-iOS/Services/AudioSourceResolver.swift",
     "JuheMusic-iOS/Services/LyricsService.swift",
@@ -35,6 +36,7 @@ SWIFT_SOURCES = [
     "JuheMusic-iOS/Views/QueueView.swift",
     "JuheMusic-iOS/Views/DownloadsView.swift",
     "JuheMusic-iOS/Views/SettingsView.swift",
+    "JuheMusic-iOS/Views/QRLoginView.swift",
     "JuheMusic-iOS/Views/DownloadOptionsSheet.swift",
 ]
 
@@ -164,6 +166,7 @@ def groups():
             f"\t\t\tisa = PBXGroup;\n"
             f"\t\t\tchildren = (\n{children},\n\t\t\t);\n"
             f"\t\t\tname = {name};\n"
+            f"\t\t\tpath = {name};\n"
             f"\t\t\tsourceTree = \"<group>\";\n\t\t}};"
         )
     blocks.append(
@@ -173,6 +176,7 @@ def groups():
         f"\t\t\t\t{U['file:Assets']} /* Assets.xcassets */,\n"
         f"\t\t\t);\n"
         f"\t\t\tname = Resources;\n"
+        f"\t\t\tpath = Resources;\n"
         f"\t\t\tsourceTree = \"<group>\";\n\t\t}};"
     )
     app_children = ",\n".join(
