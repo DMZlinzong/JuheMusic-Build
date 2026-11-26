@@ -59,6 +59,11 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
     var coverURL: URL?
     var isVideo: Bool = false
     var isLocal: Bool = false
+    /// QQ 的 mediaMid（搜索结果里的 `media_mid` / `strMediaMid`）。
+    /// 取 QQ 播放地址（musicu.fcg UrlGetVkey）的文件名需要它：
+    /// filename = prefix + songmid + mediaMid + "." + ext（smali 核实）。
+    /// 网易歌曲没有这个字段，为 nil。
+    var mediaMid: String? = nil
 
     /// 下载/缓存用的安全文件名（去掉路径分隔符与控制字符）。
     /// 安卓侧下载保存到 Download/JuheMusic，文件名同样是“歌名 - 歌手”形式；
