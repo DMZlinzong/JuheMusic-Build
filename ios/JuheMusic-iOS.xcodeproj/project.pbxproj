@@ -15,6 +15,7 @@
 		222B95BEC591F1DE08778125 /* SessionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD71B07B5D9ECEA0BF4238C1 /* SessionStore.swift */; };
 		2E3108A827CC726EF38CA40B /* LoginService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B3B49EDD0F4632C80754C2B /* LoginService.swift */; };
 		28FF15567F19DFACAB5C622C /* MusicSourceAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF3E58F6F7F4CD953DAFD185 /* MusicSourceAPI.swift */; };
+		AC0A096EADA95C3A5D77953C /* QQMusicQRSubscription.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F2EBCFAFF313BC1B13F2FB3 /* QQMusicQRSubscription.swift */; };
 		8F8AF090254C9890621F26C1 /* AudioSourceResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14673D43F71FEB5D29FE8815 /* AudioSourceResolver.swift */; };
 		F7E10A9A66486E486B57F96D /* LyricsService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E8FEA8132D57E68243FD271 /* LyricsService.swift */; };
 		EABB5B420F55BEB746781AF6 /* PlaybackService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF66A8A78413959B7386589A /* PlaybackService.swift */; };
@@ -44,6 +45,7 @@
 		BD71B07B5D9ECEA0BF4238C1 /* SessionStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionStore.swift; sourceTree = "<group>"; };
 		0B3B49EDD0F4632C80754C2B /* LoginService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoginService.swift; sourceTree = "<group>"; };
 		FF3E58F6F7F4CD953DAFD185 /* MusicSourceAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicSourceAPI.swift; sourceTree = "<group>"; };
+		4F2EBCFAFF313BC1B13F2FB3 /* QQMusicQRSubscription.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QQMusicQRSubscription.swift; sourceTree = "<group>"; };
 		14673D43F71FEB5D29FE8815 /* AudioSourceResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioSourceResolver.swift; sourceTree = "<group>"; };
 		5E8FEA8132D57E68243FD271 /* LyricsService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricsService.swift; sourceTree = "<group>"; };
 		AF66A8A78413959B7386589A /* PlaybackService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackService.swift; sourceTree = "<group>"; };
@@ -97,6 +99,7 @@
 				BD71B07B5D9ECEA0BF4238C1 /* SessionStore.swift */,
 				0B3B49EDD0F4632C80754C2B /* LoginService.swift */,
 				FF3E58F6F7F4CD953DAFD185 /* MusicSourceAPI.swift */,
+				4F2EBCFAFF313BC1B13F2FB3 /* QQMusicQRSubscription.swift */,
 				14673D43F71FEB5D29FE8815 /* AudioSourceResolver.swift */,
 				5E8FEA8132D57E68243FD271 /* LyricsService.swift */,
 				AF66A8A78413959B7386589A /* PlaybackService.swift */,
@@ -249,6 +252,7 @@
 				222B95BEC591F1DE08778125 /* SessionStore.swift in Sources */,
 				2E3108A827CC726EF38CA40B /* LoginService.swift in Sources */,
 				28FF15567F19DFACAB5C622C /* MusicSourceAPI.swift in Sources */,
+				AC0A096EADA95C3A5D77953C /* QQMusicQRSubscription.swift in Sources */,
 				8F8AF090254C9890621F26C1 /* AudioSourceResolver.swift in Sources */,
 				F7E10A9A66486E486B57F96D /* LyricsService.swift in Sources */,
 				EABB5B420F55BEB746781AF6 /* PlaybackService.swift in Sources */,
