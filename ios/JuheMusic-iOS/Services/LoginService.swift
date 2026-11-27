@@ -1,3 +1,4 @@
+import CoreImage
 import CoreImage.CIFilterBuiltins
 import Foundation
 import UIKit
@@ -101,11 +102,15 @@ final class LoginService: NSObject, ObservableObject {
     /// 优先用网易自己的 cloudmusic://open?url=（网易技术团队文档中的站内打开方式），
     /// 打不开则退到 orpheus://（只打开 App）。music.163.com/login 不在网易 Universal Link
     /// 覆盖范围（AASA 只含 /m/applink*），直接 open 只会进 Safari，所以不用 open(登录链接)。
+    /// v5 修：内层登录链接改用 URLQueryItem 组装（完整 percent-encode）。v4 用 .urlQueryAllowed
+    /// 拼，内层 `?codekey=` 没被编码，整条 URL 出现两个 `?`，网易的解析丢了 codekey，只开 App
+    /// 不进确认页；修完后整条 URL 只有一个 `?`，任何解析方式都不会丢 codekey。
     func openNeteaseAppForLogin() {
         guard source == .netease, case .waitingForScan(_, let key) = state else { return }
         let loginURLString = "https://music.163.com/login?codekey=\(key)"
-        guard let encoded = loginURLString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let cloudURL = URL(string: "cloudmusic://open?url=\(encoded)") else { return }
+        var components = URLComponents(string: "cloudmusic://open")!
+        components.queryItems = [URLQueryItem(name: "url", value: loginURLString)]
+        guard let cloudURL = components.url else { return }
         if UIApplication.shared.canOpenURL(cloudURL) {
             UIApplication.shared.open(cloudURL)
             Task { @MainActor in
@@ -115,14 +120,70 @@ final class LoginService: NSObject, ObservableObject {
                   UIApplication.shared.canOpenURL(orpheusURL) {
             UIApplication.shared.open(orpheusURL)
             Task { @MainActor in
-                self.sameDeviceNote = "已打开网易云 App，请在里面确认登录；若找不到确认页，可用另一台设备的网易云扫一扫扫这个二维码。"
+                self.sameDeviceNote = "已打开网易云 App，请在里面确认登录；若找不到确认页，可点“在 Safari 里打开登录页”，或用另一台设备的网易云扫一扫扫这个二维码。"
             }
         } else {
             Task { @MainActor in
-                self.sameDeviceNote = "没找到网易云 App，请用另一台设备的网易云扫一扫扫这个二维码。"
+                self.sameDeviceNote = "没找到网易云 App，请点“在 Safari 里打开登录页”，或用另一台设备的网易云扫一扫扫这个二维码。"
             }
         }
     }
+
+    /// 网易同机登录兜底：在 Safari 里打开本次登录的确认页。确认只认 key，不认在哪确认的；
+    /// Safari 里若没登网易需先登一下，确认后轮询自动进登录成功。
+    func openNeteaseLoginInSafari() {
+        guard source == .netease, case .waitingForScan(_, let key) = state else { return }
+        guard let url = URL(string: "https://music.163.com/login?codekey=\(key)") else { return }
+        UIApplication.shared.open(url)
+        Task { @MainActor in
+            self.sameDeviceNote = "已在 Safari 里打开登录页，请在里面点确认登录，再回来看。"
+        }
+    }
+
+    /// QQ 同机登录：在 QQ 内置浏览器里打开本次登录的确认页（轮询继续跑，确认后自动进登录成功）。
+    /// 用 mqqapi://forward/url（腾讯文档中的 QQ 内部新窗打开），把登录链接 Base64 后传给 QQ。
+    /// 登录链接是二维码编码的 txz 链接，用系统 CIDetector 在 App 内解码当前二维码图取出；
+    /// 解码失败则提示改用 QQ 号密码登录。QQ SDK 一键登录见下方 QQSDKLogin（需 open.qq.com 注册 + 引 SDK，v5 未做）。
+    func openQQAppForLogin() {
+        guard source == .qq, case .waitingForScan(let image, _) = state else { return }
+        guard let loginURLString = Self.decodeQRCode(from: image) else {
+            Task { @MainActor in
+                self.sameDeviceNote = "没能读出登录链接，请点下方“用 QQ 号密码登录”。"
+            }
+            return
+        }
+        let base64 = Data(loginURLString.utf8).base64EncodedString()
+        guard let qqURL = URL(string: "mqqapi://forward/url?url_prefix=\(base64)&version=1&src_type=web"),
+              UIApplication.shared.canOpenURL(qqURL) else {
+            Task { @MainActor in
+                self.sameDeviceNote = "没找到 QQ，请点下方“用 QQ 号密码登录”。"
+            }
+            return
+        }
+        UIApplication.shared.open(qqURL)
+        Task { @MainActor in
+            self.sameDeviceNote = "正在打开 QQ，请在里面点确认登录；确认后自动回来。"
+        }
+    }
+
+    /// 用系统 CIDetector 解码二维码图，取出其中的链接字符串。
+    private static func decodeQRCode(from image: UIImage) -> String? {
+        guard let ciImage = CIImage(image: image) else { return nil }
+        let detector = CIDetector(
+            ofType: CIDetectorTypeQRCode, context: nil,
+            options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
+        )
+        let features = detector?.features(in: ciImage) as? [CIQRCodeFeature]
+        return features?.first?.messageString
+    }
+
+    // MARK: - QQ SDK 一键登录（预留接入点，v5 未接通）
+    // 正统做法：用户在 open.qq.com 注册开发者、建应用，拿 appid → 工程引入 TencentOpenAPI SDK
+    // → Info.plist 的 URL Types 加 `tencent<appid>`（如 tencent1104903684），LSApplicationQueriesSchemes
+    // 加 mqq、mqqapi、tim 等 → App 入口接 openURL 回调 → 调 TencentOAuth authorize 拿 accessToken/openId。
+    // v5 未做（无 appid，且 SDK 引入要改构建，本机无法验证）；当前同机登录走 mqqapi://forward/url，
+    // 保底走 WKWebView 网页登录。接入时在此处实现 qqSDKLogin()，成功后把 accessToken/openId
+    // 换成 p_skey/uin 会话后调用 qqSaveSession 存会话（与扫码流程同格式）。
 
     /// QQ 网页账号登录完成：把 WKWebView 读到的 Cookie 收进罐子，再走一次 check_sig 补齐，
     /// 然后按扫码登录同样的格式存会话。密码只在 QQ 登录页内输入，App 不读密码。
