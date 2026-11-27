@@ -31,7 +31,11 @@ struct QRLoginView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     if loginService.source == .qq {
-                        Text("这是 QQ 音乐 App 的码：用 QQ 音乐扫一扫扫它；二维码过期会自动换一张，不用着急；同一手机点“保存二维码并打开 QQ 音乐 App”，在 QQ 音乐的扫一扫里选相册里的二维码确认；也可以用另一台设备的 QQ 音乐扫一扫扫这个二维码。")
+                        // v13：显示的是哪张码就说哪张——ptlogin 码用 QQ 音乐扫会跳下载页，
+                        // 必须让用户知道；QQ 音乐码才走 QQ 音乐扫一扫。
+                        Text(loginService.qqShowingPtlogin
+                             ? "这是 QQ 扫码（旧）：请用 QQ App 扫一扫确认；QQ 音乐扫它会跳转到下载页。QQ 音乐码获取失败时才会显示这张码。"
+                             : "这是 QQ 音乐 App 的码：用 QQ 音乐扫一扫扫它；二维码过期会自动换一张，不用着急；同一手机点“保存二维码并打开 QQ 音乐 App”，在 QQ 音乐的扫一扫里选相册里的二维码确认；也可以用另一台设备的 QQ 音乐扫一扫扫这个二维码。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -62,12 +66,14 @@ struct QRLoginView: View {
                     EmptyView()
                 }
                 if case .waitingForScan = loginService.state {
-                    if loginService.source == .qq {
+                    // v13：只有 QQ 音乐码才提供“保存并打开 QQ 音乐 App”——ptlogin 码存相册
+                    // 再用 QQ 音乐扫会跳下载页，按钮只会误导。
+                    if loginService.source == .qq, !loginService.qqShowingPtlogin {
                         Button("保存二维码并打开 QQ 音乐 App") {
                             loginService.saveQRAndOpenQQMusicApp()
                         }
                         .buttonStyle(.borderedProminent)
-                    } else {
+                    } else if loginService.source != .qq {
                         Button("保存二维码并打开网易云 App") {
                             loginService.saveQRAndOpenNeteaseApp()
                         }
@@ -97,7 +103,8 @@ struct QRLoginView: View {
                     }
                     .buttonStyle(.borderedProminent)
                 }
-                if loginService.source == .qq {
+                // v13：已在显示 ptlogin 码时不再显示“换用 QQ 扫码（旧）”（就是同一张码）。
+                if loginService.source == .qq, !loginService.qqShowingPtlogin {
                     switch loginService.state {
                     case .waitingForScan, .failed, .expired:
                         Button("换用 QQ 扫码（旧）") {
