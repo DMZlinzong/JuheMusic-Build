@@ -8,9 +8,21 @@ import Foundation
 /// （1）URLSessionWebSocketTask 不保证发 `Sec-WebSocket-Protocol: mqtt`，服务端若强制要求
 /// 子协议会拒连；（2）服务端推送的非授权事件格式未在 smali 里核实，一律当“已扫码”处理，
 /// 过期靠 5 分钟超时兜底。
+/// v14（本机实测 + smali 核实）：CONNACK 原因码 0x9C（Server unavailable）/0x9D
+/// （Server moved）是该端点的固定行为——首次连接必被重定向。安卓 `connect()`
+/// 对这两码**重试连接最多 3 次**才成功；iOS 之前把任意非零 CONNACK 都当
+/// connectFailed 立刻兜底 ptlogin，所以 QQ 音乐码永远走不到订阅那一步。
+/// v14 按安卓原样：0x9C/0x9D 各重试一次 CONNECT（每次换一条新 WebSocket，
+/// 因非零 CONNACK 后服务端会断开连接），3 次都失败才算 connectFailed。
+/// 另按安卓改齐三处：clientId 用随机 UUID（不是 topic）、keepAlive 45 秒、
+/// SUBSCRIBE 带用户属性 authorization=tmelogin + pubsub=unicast。
 final class QQMusicQRSubscription {
     enum SubscriptionError: Error {
         case connectFailed
+        /// CONNACK 0x9C：服务端不可用（安卓 connect() 会重试，最多 3 次）。
+        case useAnotherServer
+        /// CONNACK 0x9D：服务端已迁移（安卓 connect() 会重试，最多 3 次）。
+        case serverMoved
         case subscribeFailed
         case disconnected
         case timedOut
@@ -31,7 +43,29 @@ final class QQMusicQRSubscription {
 
     /// 连接并等待授权。onScanned 在收到非授权推送（通常是已扫码）时回调。
     /// 超时未授权抛 SubscriptionError.timedOut；连接/订阅失败抛对应错误。
+    /// v14：CONNACK 0x9C/0x9D 时按安卓原样重试连接最多 3 次（每次换一条新
+    /// WebSocket——非零 CONNACK 后服务端会断开连接，旧 socket 不能复用）。
     func waitForAuthorization(
+        qrcodeID: String, timeout: TimeInterval,
+        onScanned: @escaping () -> Void
+    ) async throws -> Authorization {
+        var lastError: Error = SubscriptionError.connectFailed
+        // 安卓 connect()：attempt 从 1 数到 3，0x9C/0x9D 时继续，否则抛错。
+        for _ in 1...3 {
+            do {
+                return try await waitForAuthorizationOnce(
+                    qrcodeID: qrcodeID, timeout: timeout, onScanned: onScanned)
+            } catch SubscriptionError.useAnotherServer {
+                lastError = SubscriptionError.connectFailed
+            } catch SubscriptionError.serverMoved {
+                lastError = SubscriptionError.connectFailed
+            }
+        }
+        throw lastError
+    }
+
+    /// 一次连接尝试（建一条新 WebSocket → CONNECT → SUBSCRIBE → 等 PUBLISH）。
+    private func waitForAuthorizationOnce(
         qrcodeID: String, timeout: TimeInterval,
         onScanned: @escaping () -> Void
     ) async throws -> Authorization {
@@ -71,15 +105,24 @@ final class QQMusicQRSubscription {
     ) async throws -> Authorization {
         rxBuffer = Data()
         let topic = "management.qrcode_login/\(qrcodeID)"
-        // CONNECT（clientId 与 topic 同名，见 QqMusicQrSubscription.smali）。
-        try await socket.send(.data(Self.buildCONNECT(clientId: topic, qrcodeID: qrcodeID)))
+        // CONNECT：v14 clientId 改随机 UUID（安卓 Paho 用 UUID.randomUUID().toString()，
+        // topic 只用于 SUBSCRIBE）；keepAlive 45 秒（安卓同款）。
+        try await socket.send(.data(Self.buildCONNECT(clientId: UUID().uuidString, qrcodeID: qrcodeID)))
         let connack = try await nextPacket(socket: socket)
-        guard Self.isConnackSuccess(connack) else { throw SubscriptionError.connectFailed }
+        // v14：CONNACK 原因码 0x9C/0x9D 按安卓原样重试（见 waitForAuthorization），
+        // 其他非零原因才算 connectFailed；原因码位置用变长解析，不再假设在第 3 字节。
+        guard let reason = Self.connackReason(connack) else { throw SubscriptionError.connectFailed }
+        switch reason {
+        case 0x00: break
+        case 0x9C: throw SubscriptionError.useAnotherServer
+        case 0x9D: throw SubscriptionError.serverMoved
+        default: throw SubscriptionError.connectFailed
+        }
         // SUBSCRIBE（QoS 0）。
         try await socket.send(.data(Self.buildSUBSCRIBE(packetId: 1, topic: topic)))
         let suback = try await nextPacket(socket: socket)
         guard Self.isSubackSuccess(suback) else { throw SubscriptionError.subscribeFailed }
-        // PING 保活（Keep Alive 60 秒，每 30 秒发一次）。
+        // PING 保活（Keep Alive 45 秒，每 30 秒发一次）。
         let pingTask = Task {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
@@ -133,7 +176,8 @@ final class QQMusicQRSubscription {
         data.append(contentsOf: bytes)
     }
 
-    /// CONNECT：协议 MQTT/等级 5、Clean Start、Keep Alive 60 秒；认证方式 pass；
+    /// CONNECT：协议 MQTT/等级 5、Clean Start、Keep Alive 45 秒（v14：安卓同款，
+    /// 之前是 60 秒）；认证方式 pass；
     /// 用户属性 tmeAppID/business/hashTag/clientTag/userID（值见 V11-NOTES.md）。
     private static func buildCONNECT(clientId: String, qrcodeID: String) -> Data {
         var body = Data()
@@ -141,7 +185,7 @@ final class QQMusicQRSubscription {
         body.append(0x05)
         body.append(0x02)
         body.append(0x00)
-        body.append(0x3C)
+        body.append(0x2D)
         var props = Data()
         props.append(0x15)
         appendUTF8("pass", to: &props)
@@ -166,12 +210,23 @@ final class QQMusicQRSubscription {
         return packet
     }
 
-    /// SUBSCRIBE：包 id + 空属性 + topic（QoS 0）。
+    /// SUBSCRIBE：包 id + 用户属性（v14：安卓 connect() 带 authorization=tmelogin
+    /// + pubsub=unicast，之前是空属性）+ topic（QoS 0）。
     private static func buildSUBSCRIBE(packetId: UInt16, topic: String) -> Data {
         var body = Data()
         body.append(UInt8(packetId >> 8))
         body.append(UInt8(packetId & 0xFF))
-        body.append(0x00)
+        var props = Data()
+        for (key, value) in [
+            ("authorization", "tmelogin"),
+            ("pubsub", "unicast"),
+        ] {
+            props.append(0x26)
+            appendUTF8(key, to: &props)
+            appendUTF8(value, to: &props)
+        }
+        appendVarInt(props.count, to: &body)
+        body.append(props)
         appendUTF8(topic, to: &body)
         body.append(0x00)
         var packet = Data()
@@ -193,10 +248,19 @@ final class QQMusicQRSubscription {
         return packet
     }
 
-    /// CONNACK：type 0x20 且原因码（第 4 字节）为 0。
-    private static func isConnackSuccess(_ packet: Data) -> Bool {
-        packet.count >= 4 && packet[packet.startIndex] == 0x20
-            && packet[packet.startIndex + 3] == 0x00
+    /// CONNACK 原因码：跳过变长 Remaining Length 后取第 1 个标志字节后的原因字节。
+    /// v14：之前假设原因码在第 3 字节（packet[3]），只有 Remaining Length 为 1 字节
+    /// 时才成立；实测报文里 Remaining Length 是 1 字节（0x58）所以当时没错，但
+    /// 0x9D 报文里原因码 0x9D 确实在第 3 字节——真正的问题是调用方把非零都当
+    /// connectFailed。改成返回原因码，由 run() 按 0x9C/0x9D/其他分流。
+    /// 报文结构：0x20 + Remaining Length（变长）+ flags（1 字节）+ reason（1 字节）。
+    private static func connackReason(_ packet: Data) -> UInt8? {
+        guard packet.count >= 2, packet[packet.startIndex] == 0x20 else { return nil }
+        var reader = ByteReader(data: packet, offset: 1)
+        guard reader.varInt() != nil,
+              reader.byte() != nil,
+              let reason = reader.byte() else { return nil }
+        return reason
     }
 
     /// SUBACK：type 0x90 且原因码 < 0x80（0x00 已授权 QoS 0）。
