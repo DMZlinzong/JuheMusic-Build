@@ -46,6 +46,13 @@ final class SessionStore: ObservableObject {
 
     private let service = "com.example.juhemusic.ios.session"
 
+    /// v16：sessions 字典的读写锁。v14 只把写（save/clear）改走 MainActor，但
+    /// 读（session(for:)）仍被下载任务在后台线程直接读——下载进行中恰好登录
+    /// 成功时，后台读字典与主线程写字典并发 = Swift Dictionary 数据竞态
+    ///（与 v13 cookieJar、v14 sessions 写同类 EXC_BAD_ACCESS）。锁只串行化
+    /// 字典本身的访问；@Published 通知仍按原路走 MainActor，不变。
+    private let sessionsLock = NSLock()
+
     private init() {
         for source in MusicSource.allCases {
             if let session = loadFromKeychain(source: source) {
@@ -55,10 +62,14 @@ final class SessionStore: ObservableObject {
     }
 
     func session(for source: MusicSource) -> MusicSession? {
-        sessions[source]
+        sessionsLock.lock()
+        defer { sessionsLock.unlock() }
+        return sessions[source]
     }
 
     func isLoggedIn(_ source: MusicSource) -> Bool {
+        sessionsLock.lock()
+        defer { sessionsLock.unlock() }
         guard let session = sessions[source] else { return false }
         return !session.isExpired
     }
@@ -69,20 +80,36 @@ final class SessionStore: ObservableObject {
         // 设置页）及 clear 写竞态，且后台线程触发 @Published 是 SwiftUI 明文禁止
         // 的——与 v13 的 cookieJar 同类竞态，间歇闪退的确定候选。改动只走 MainActor，
         // Keychain 读写本身线程安全，留在原地。
+        // v16：读侧（DownloadService 的下载任务在后台线程调 session(for:)）
+        // 也要加锁——v14 只修了写，读一直漏着；字典读写本身再加 sessionsLock。
         saveToKeychain(session)
         if Thread.isMainThread {
+            sessionsLock.lock()
             sessions[session.source] = session
+            sessionsLock.unlock()
         } else {
-            Task { @MainActor [weak self] in self?.sessions[session.source] = session }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.sessionsLock.lock()
+                self.sessions[session.source] = session
+                self.sessionsLock.unlock()
+            }
         }
     }
 
     func clear(_ source: MusicSource) {
         deleteFromKeychain(source: source)
         if Thread.isMainThread {
+            sessionsLock.lock()
             sessions[source] = nil
+            sessionsLock.unlock()
         } else {
-            Task { @MainActor [weak self] in self?.sessions[source] = nil }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.sessionsLock.lock()
+                self.sessions[source] = nil
+                self.sessionsLock.unlock()
+            }
         }
     }
 
