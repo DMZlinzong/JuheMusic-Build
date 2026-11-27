@@ -49,18 +49,33 @@ private struct QQWebViewRepresentable: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let webView = WKWebView()
         webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
         webView.load(URLRequest(url: url))
         return webView
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         let onLoggedIn: ([String: String]) -> Void
         private var didFinish = false
 
         init(onLoggedIn: @escaping ([String: String]) -> Void) {
             self.onLoggedIn = onLoggedIn
+        }
+
+        /// QQ 互联登录会用 window.open 弹新窗口；WKWebView 默认不支持多窗口会把请求丢掉，
+        /// 这里把弹窗 URL 直接在同一个 WebView 里打开，登录流程不断。
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if let url = navigationAction.request.url {
+                webView.load(URLRequest(url: url))
+            }
+            return nil
         }
 
         func webView(
