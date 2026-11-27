@@ -45,13 +45,22 @@ final class QQMusicQRSubscription {
     /// 超时未授权抛 SubscriptionError.timedOut；连接/订阅失败抛对应错误。
     /// v14：CONNACK 0x9C/0x9D 时按安卓原样重试连接最多 3 次（每次换一条新
     /// WebSocket——非零 CONNACK 后服务端会断开连接，旧 socket 不能复用）。
+    /// v15 加固（录屏：码出来后等授权时闪退，根因未定位，见 V15-NOTES.md Step 0）：
+    /// 每次重试前先判取消，并等 300ms 让上一条 WebSocket 完全拆掉再建下一条，
+    /// 避免新旧 socket 重叠；取消时抛 CancellationError，不拿旧 lastError 顶替。
     func waitForAuthorization(
         qrcodeID: String, timeout: TimeInterval,
         onScanned: @escaping () -> Void
     ) async throws -> Authorization {
         var lastError: Error = SubscriptionError.connectFailed
         // 安卓 connect()：attempt 从 1 数到 3，0x9C/0x9D 时继续，否则抛错。
-        for _ in 1...3 {
+        for attempt in 1...3 {
+            try Task.checkCancellation()
+            if attempt > 1 {
+                // 上一条 socket 的底层连接未必立刻拆干净，等 300ms 再建下一条；
+                // 取消时 sleep 直接抛 CancellationError，立即退出。
+                try await Task.sleep(nanoseconds: 300_000_000)
+            }
             do {
                 return try await waitForAuthorizationOnce(
                     qrcodeID: qrcodeID, timeout: timeout, onScanned: onScanned)
@@ -61,6 +70,7 @@ final class QQMusicQRSubscription {
                 lastError = SubscriptionError.connectFailed
             }
         }
+        try Task.checkCancellation()
         throw lastError
     }
 
@@ -107,6 +117,8 @@ final class QQMusicQRSubscription {
         let topic = "management.qrcode_login/\(qrcodeID)"
         // CONNECT：v14 clientId 改随机 UUID（安卓 Paho 用 UUID.randomUUID().toString()，
         // topic 只用于 SUBSCRIBE）；keepAlive 45 秒（安卓同款）。
+        // v15：发包前先判取消，取消的任务不碰 socket。
+        try Task.checkCancellation()
         try await socket.send(.data(Self.buildCONNECT(clientId: UUID().uuidString, qrcodeID: qrcodeID)))
         let connack = try await nextPacket(socket: socket)
         // v14：CONNACK 原因码 0x9C/0x9D 按安卓原样重试（见 waitForAuthorization），
@@ -119,6 +131,7 @@ final class QQMusicQRSubscription {
         default: throw SubscriptionError.connectFailed
         }
         // SUBSCRIBE（QoS 0）。
+        try Task.checkCancellation()
         try await socket.send(.data(Self.buildSUBSCRIBE(packetId: 1, topic: topic)))
         let suback = try await nextPacket(socket: socket)
         guard Self.isSubackSuccess(suback) else { throw SubscriptionError.subscribeFailed }
