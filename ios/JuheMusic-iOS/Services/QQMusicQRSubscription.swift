@@ -4,10 +4,9 @@ import Foundation
 /// v11：安卓用 Eclipse Paho MQTTv5 订阅 `wss://mu.y.qq.com:443/ws/handshake` 收扫码状态；
 /// iOS 工程无第三方库，为保持改动最小，这里只实现登录扫码需要的最小子集：
 /// CONNECT（带用户属性）→ SUBSCRIBE → 收 PUBLISH（cookies → 授权）→ PING 保活。
-/// 注意：本机无 Xcode，无法编译验证；也未经真机联调。风险见 V11-NOTES.md：
-/// （1）URLSessionWebSocketTask 不保证发 `Sec-WebSocket-Protocol: mqtt`，服务端若强制要求
-/// 子协议会拒连；（2）服务端推送的非授权事件格式未在 smali 里核实，一律当“已扫码”处理，
-/// 过期靠 5 分钟超时兜底。
+/// v18：事件类型在 MQTT v5 用户属性 "type" 里（安卓 smali 核实），之前
+/// 一律当“已扫码”处理，导致 loginFailed/canceled/timeout 推送也被误读成
+/// 已扫码、卡到 5 分钟超时。见 V18-NOTES.md Step 0。
 /// v14（本机实测 + smali 核实）：CONNACK 原因码 0x9C（Server unavailable）/0x9D
 /// （Server moved）是该端点的固定行为——首次连接必被重定向。安卓 `connect()`
 /// 对这两码**重试连接最多 3 次**才成功；iOS 之前把任意非零 CONNACK 都当
@@ -26,6 +25,8 @@ final class QQMusicQRSubscription {
         case subscribeFailed
         case disconnected
         case timedOut
+        /// v18：服务端发了 type=loginFailed 的 PUBLISH——QQ 音乐拒绝了扫码确认。
+        case authorizationFailed
     }
 
     struct Authorization {
@@ -41,8 +42,9 @@ final class QQMusicQRSubscription {
         self.session = session
     }
 
-    /// 连接并等待授权。onScanned 在收到非授权推送（通常是已扫码）时回调。
-    /// 超时未授权抛 SubscriptionError.timedOut；连接/订阅失败抛对应错误。
+    /// 连接并等待授权。onScanned 只在收到 type=scanned 的推送时回调。
+    /// 超时未授权抛 SubscriptionError.timedOut；连接/订阅失败抛对应错误；
+    /// 服务端拒绝确认（type=loginFailed）抛 authorizationFailed。
     /// v14：CONNACK 0x9C/0x9D 时按安卓原样重试连接最多 3 次（每次换一条新
     /// WebSocket——非零 CONNACK 后服务端会断开连接，旧 socket 不能复用）。
     /// v15 加固（录屏：码出来后等授权时闪退，根因未定位，见 V15-NOTES.md Step 0）：
@@ -145,12 +147,27 @@ final class QQMusicQRSubscription {
         }
         defer { pingTask.cancel() }
         // 收 PUBLISH 循环。
+        // v18：事件类型在 MQTT v5 用户属性 "type" 里（安卓 smali 核实），不在 payload：
+        // "cookies" → 授权；"scanned" → 已扫码；"loginFailed" → 授权失败；
+        // "canceled"/"timeout" → 换码；无 type → 整条忽略（安卓同款）。
         while true {
             try Task.checkCancellation()
             let packet = try await nextPacket(socket: socket)
             guard let publish = Self.parsePUBLISH(packet) else { continue }
-            if let auth = Self.parseAuthorizationPayload(publish.payload) { return auth }
-            onScanned()
+            switch publish.userProperties["type"] {
+            case "cookies":
+                // 只有 cookies 事件才解析授权；解析失败也不当已扫码，继续等。
+                if let auth = Self.parseAuthorizationPayload(publish.payload) { return auth }
+            case "scanned":
+                onScanned()
+            case "loginFailed":
+                throw SubscriptionError.authorizationFailed
+            case "canceled", "timeout":
+                throw SubscriptionError.timedOut
+            default:
+                // 无 type 属性：忽略整条报文（安卓 messageArrived 同款）。
+                continue
+            }
         }
     }
 
@@ -288,18 +305,54 @@ final class QQMusicQRSubscription {
         return reason < 0x80
     }
 
-    /// PUBLISH：解析 topic 与 payload（QoS 0 无包 id，QoS 1/2 有 2 字节包 id；属性段跳过）。
-    private static func parsePUBLISH(_ packet: Data) -> (topic: String, payload: Data)? {
+    /// PUBLISH：解析 topic、payload 与用户属性（QoS 0 无包 id，QoS 1/2 有 2 字节包 id）。
+    /// v18：之前属性段整段跳过，不知道事件类型；现在解析它——事件类型在用户属性
+    /// "type" 里（安卓 smali 核实）。属性解析失败只丢属性、不丢整条报文。
+    private static func parsePUBLISH(_ packet: Data) -> (topic: String, payload: Data, userProperties: [String: String])? {
         guard packet.count >= 2, (packet[packet.startIndex] & 0xF0) == 0x30 else { return nil }
         let qos = (packet[packet.startIndex] >> 1) & 0x03
         var reader = ByteReader(data: packet, offset: 1)
         guard reader.varInt() != nil,
               let topic = reader.utf8() else { return nil }
         if qos > 0 { guard reader.uint16() != nil else { return nil } }
-        guard let propsLen = reader.varInt(),
-              reader.bytes(propsLen) != nil else { return nil }
+        guard let propsLen = reader.varInt() else { return nil }
+        let userProperties = Self.parseUserProperties(&reader, length: propsLen)
         let payload = Data(packet[packet.startIndex + reader.offset..<packet.endIndex])
-        return (topic, payload)
+        return (topic, payload, userProperties)
+    }
+
+    /// 解析 MQTT v5 属性段，返回其中的用户属性（key → value）。
+    /// v18：属性标识符按 OASIS MQTT 5.0 Table 2-4 跳过（0x26 用户属性是 UTF-8 键值对；
+    /// 0x15 鉴权方式是 UTF-8 字符串，与 buildCONNECT 的用法一致）。
+    /// 未知标识符或长度不足时放弃解析、返回已收集的，不让整条报文失败。
+    /// PUBLISH 能带的属性只有 0x01/0x02/0x03/0x08/0x09/0x0B/0x26，其余分支为求稳妥。
+    private static func parseUserProperties(_ reader: inout ByteReader, length propsLen: Int) -> [String: String] {
+        guard let propsData = reader.bytes(propsLen) else { return [:] }
+        var propsReader = ByteReader(data: propsData)
+        var result: [String: String] = [:]
+        while propsReader.offset < propsData.count {
+            guard let id = propsReader.byte() else { return result }
+            switch id {
+            case 0x26: // 用户属性：UTF-8 键 + UTF-8 值。
+                guard let key = propsReader.utf8(), let value = propsReader.utf8() else { return result }
+                result[key] = value
+            case 0x01, 0x17, 0x19, 0x24, 0x25, 0x28, 0x29, 0x2A: // 1 字节。
+                guard propsReader.byte() != nil else { return result }
+            case 0x13, 0x21, 0x22, 0x23: // 2 字节整数。
+                guard propsReader.uint16() != nil else { return result }
+            case 0x02, 0x11, 0x18, 0x27: // 4 字节整数。
+                guard propsReader.bytes(4) != nil else { return result }
+            case 0x0B: // 变长整数（订阅标识符）。
+                guard propsReader.varInt() != nil else { return result }
+            case 0x03, 0x08, 0x12, 0x15, 0x1A, 0x1C, 0x1F: // UTF-8 字符串。
+                guard propsReader.utf8() != nil else { return result }
+            case 0x09, 0x16: // 二进制数据（2 字节长度 + 内容）。
+                guard let len = propsReader.uint16(), propsReader.bytes(Int(len)) != nil else { return result }
+            default:
+                return result
+            }
+        }
+        return result
     }
 
     /// 授权 payload：{"cookies": {"qqmusic_uin": "<uin>", "qqmusic_key": "<key>"}}。
