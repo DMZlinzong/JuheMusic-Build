@@ -93,7 +93,7 @@ enum NeteaseEAPI {
             data.withUnsafeBytes { dataPtr in
                 cryptData.withUnsafeMutableBytes { cryptPtr in
                     CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES128),
-                            kCCOptionECBMode | kCCOptionPKCS7Padding,
+                            CCOptions(kCCOptionECBMode) | CCOptions(kCCOptionPKCS7Padding),
                             keyPtr.baseAddress, kCCKeySizeAES128,
                             nil,
                             dataPtr.baseAddress, data.count,
