@@ -323,6 +323,11 @@ final class QQMusicQRSubscription {
 }
 
 /// MQTT 报文的字节读取器（Data 上的游标）。
+/// v17：Data 可能是子序列（startIndex 非 0）——rxBuffer 经 removeFirst 后
+/// startIndex 前进，packet 也是从 slice 建的。旧代码用裸 Int 下标
+/// data[offset]，guard 只用 data.count 判断；offset < count 能过，
+/// 但 offset 落在 startIndex 之下时下标越界 → precondition trap（brk #1，
+/// v15/v16 两次崩溃日志同位置）。全部下标改成 startIndex 相对。
 private struct ByteReader {
     let data: Data
     var offset: Int
@@ -335,7 +340,7 @@ private struct ByteReader {
     mutating func byte() -> UInt8? {
         guard offset < data.count else { return nil }
         defer { offset += 1 }
-        return data[offset]
+        return data[data.startIndex + offset]
     }
 
     mutating func uint16() -> UInt16? {
@@ -358,14 +363,16 @@ private struct ByteReader {
 
     mutating func utf8() -> String? {
         guard let len = uint16(), offset + Int(len) <= data.count else { return nil }
-        let sub = data[offset..<offset + Int(len)]
+        let start = data.startIndex + offset
+        let sub = data[start..<start + Int(len)]
         offset += Int(len)
         return String(bytes: sub, encoding: .utf8)
     }
 
     mutating func bytes(_ count: Int) -> Data? {
         guard offset + count <= data.count else { return nil }
-        let sub = data[offset..<offset + count]
+        let start = data.startIndex + offset
+        let sub = data[start..<start + count]
         offset += count
         return Data(sub)
     }
