@@ -23,6 +23,7 @@ SWIFT_SOURCES = [
     "JuheMusic-iOS/Services/SessionStore.swift",
     "JuheMusic-iOS/Services/LoginService.swift",
     "JuheMusic-iOS/Services/MusicSourceAPI.swift",
+    "JuheMusic-iOS/Services/QQMusicQRSubscription.swift",
     "JuheMusic-iOS/Services/AudioSourceResolver.swift",
     "JuheMusic-iOS/Services/LyricsService.swift",
     "JuheMusic-iOS/Services/PlaybackService.swift",
