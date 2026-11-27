@@ -48,12 +48,11 @@ struct JuheMusicApp: App {
 
 /// 根视图：三个 Tab（首页 / 下载 / 设置）+ 底部迷你播放条。
 /// iPhone 与 iPad 共用同一套 Tab 结构；各页内部按 horizontalSizeClass 自适应。
-/// v14：系统 tab bar 是悬浮胶囊（iOS 27.3），safeAreaInset 不管挂 TabView 还是挂
-/// 每页根视图都会与播放条重叠（v11/v13 两次实证），VStack 则是播放条在 tab bar
-/// 下方（v12）。所以不用系统 tab bar：TabView 保留（各页 NavigationStack 状态
-/// 不丢）但用 .toolbar(.hidden, for: .tabBar) 藏掉它，底部改成 VStack 里的确定性
-/// 布局——内容 → MiniPlayerBar → 自定义 tab 行。三段全是普通顺序排列，零重叠
-/// 可能；tab 行贴底可点；无歌时 MiniPlayerBar 是 EmptyView（零高度）。
+/// v15：不再用系统 TabView——iOS 27.3 的悬浮胶囊 tab bar 用
+/// .toolbar(.hidden, for: .tabBar) 藏不掉背景（v14 实证：空胶囊漂在屏幕中部，
+/// 等于两个导航栏）。改手动切换：三页常驻 ZStack（NavigationStack 与滚动
+/// 状态不丢），只显示选中页，其余 opacity 0 + 不接手势 + 旁白隐藏。
+/// 系统 tab bar 已不在层级里，幽灵胶囊无从产生；底部恰好一个自定义 tab 行。
 struct ContentView: View {
     @EnvironmentObject private var playback: PlaybackService
     @State private var showPlayer = false
@@ -61,15 +60,20 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            TabView(selection: $selectedTab) {
+            ZStack {
                 HomeView()
-                    .tag(0)
+                    .opacity(selectedTab == 0 ? 1 : 0)
+                    .allowsHitTesting(selectedTab == 0)
+                    .accessibilityHidden(selectedTab != 0)
                 DownloadsView()
-                    .tag(1)
+                    .opacity(selectedTab == 1 ? 1 : 0)
+                    .allowsHitTesting(selectedTab == 1)
+                    .accessibilityHidden(selectedTab != 1)
                 SettingsView()
-                    .tag(2)
+                    .opacity(selectedTab == 2 ? 1 : 0)
+                    .allowsHitTesting(selectedTab == 2)
+                    .accessibilityHidden(selectedTab != 2)
             }
-            .toolbar(.hidden, for: .tabBar)
             // 迷你条直接在 tab 行上方；无歌时零高度。
             MiniPlayerBar(showPlayer: $showPlayer)
             // 自定义 tab 行：贴底，三段按钮切 tab。
@@ -80,6 +84,7 @@ struct ContentView: View {
         }
     }
 
+    /// v15：自定义 tab 行浮成系统同款玻璃胶囊（与系统悬浮导航栏同形），贴底可点。
     private var customTabBar: some View {
         HStack(spacing: 0) {
             tabButton(title: "首页", systemImage: "house", index: 0)
@@ -87,7 +92,9 @@ struct ContentView: View {
             tabButton(title: "设置", systemImage: "gearshape", index: 2)
         }
         .padding(.vertical, 8)
-        .background(.ultraThinMaterial)
+        .liquidGlass(in: Capsule())
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
     }
 
     private func tabButton(title: String, systemImage: String, index: Int) -> some View {
@@ -102,5 +109,19 @@ struct ContentView: View {
             .foregroundStyle(selectedTab == index ? Color.accentColor : .secondary)
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// v15：液态玻璃（iOS 26+ 的 Liquid Glass）。部署目标是 iOS 17，所以必须
+/// #available 守卫：iOS 26+ 用 .glassEffect，低版本回退 .ultraThinMaterial。
+/// 用在迷你播放条（圆角卡片）与自定义 tab 行（胶囊）上。
+extension View {
+    @ViewBuilder
+    func liquidGlass<S: Shape>(in shape: S) -> some View {
+        if #available(iOS 26, *) {
+            self.glassEffect(.regular, in: shape)
+        } else {
+            self.background(.ultraThinMaterial)
+        }
     }
 }
