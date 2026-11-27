@@ -86,6 +86,14 @@ struct QRLoginView: View {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
+                // v19 诊断：QQ 音乐扫码的 MQTT 推送摘要（订阅/每条推送一行），
+                // 方便用户截图反馈服务端到底发了什么。
+                if !loginService.qqDebugLog.isEmpty {
+                    Text(loginService.qqDebugLog)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
                 if let note = loginService.sameDeviceNote {
                     Text(note)
                         .font(.caption)
