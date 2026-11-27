@@ -30,6 +30,13 @@ struct JuheMusicApp: App {
                 .task {
                     await playbackService.restoreFromSnapshotIfNeeded()
                 }
+                .onOpenURL { url in
+                    // QQ SDK 一键登录的回调入口（v7 占位，未接通）。
+                    // 接通后：TencentOAuth 收到 tencent<appid>://  scheme 的回调，在此把
+                    // accessToken/openId 交给 LoginService.qqSDKLogin 换会话；目前无 appid
+                    // 与 SDK，任何 URL 都直接忽略，不影响其他流程。
+                    _ = url
+                }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .background {
                         playbackService.persistProgress(force: true)
