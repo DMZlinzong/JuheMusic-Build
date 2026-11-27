@@ -316,6 +316,85 @@ enum SourceEndpoints {
         return request
     }
 
+    /// QQ 音乐扫码登录：CreateQRCode 请求（v11，安卓 QqDirectMusicClient.createMusicAppQr 原样）。
+    /// POST musicu.fcg 裸 URL（无 query 参数）；comm 为登录专用（ct 23 / cv 0 / v 7658 +
+    /// QIMEI36 + uid "0"），与播放用的 QQDevice.comm 不同；不带 Cookie（未登录）。
+    /// 响应 req_0.data：qrcodeID（非空、不含 /+#）与 qrcode（data:image/png;base64,…，逗号后解码即码图）。
+    static func qqMusicQRCreateRequest() throws -> URLRequest {
+        let body: [String: Any] = [
+            "comm": qqLoginComm(tmeLoginType: nil),
+            "req_0": [
+                "module": "music.login.LoginServer",
+                "method": "CreateQRCode",
+                "param": [
+                    "tmeAppID": "qqmusic",
+                    "ct": 11,
+                    "cv": 7658,
+                    "v": 7658,
+                ] as [String: Any],
+            ] as [String: Any],
+        ]
+        return try qqLoginMusicRequest(body: body)
+    }
+
+    /// QQ 音乐扫码登录：Login 请求（v11，checkMusicAppQr 收到 Authorized 后调用）。
+    /// param：musicid（MQTT 推送的 qqmusic_uin）、qrCodeID、token（推送的 qqmusic_key）；
+    /// comm 在登录 comm 基础上加 tmeLoginType 6。响应 req_0.data 即 DirectCredential 字段
+    ///（musicid / musickey / encryptUin / loginType / openid / refresh_token / access_token /
+    /// expired_at / unionid / refresh_key），见 LoginService.qqMusicQRLogin。
+    static func qqMusicQRLoginRequest(musicId: Int64, qrCodeID: String, token: String) throws -> URLRequest {
+        let body: [String: Any] = [
+            "comm": qqLoginComm(tmeLoginType: 6),
+            "req_0": [
+                "module": "music.login.LoginServer",
+                "method": "Login",
+                "param": [
+                    "musicid": musicId,
+                    "qrCodeID": qrCodeID,
+                    "token": token,
+                ] as [String: Any],
+            ] as [String: Any],
+        ]
+        return try qqLoginMusicRequest(body: body)
+    }
+
+    /// QQ 登录专用 comm（安卓 QqDirectMusicClient.common 默认值 + override 合并后）：
+    /// CreateQRCode 的 override 是 {ct: 23, cv: 0}；Login 的 override 是 {tmeLoginType: 6}。
+    private static func qqLoginComm(tmeLoginType: Int?) -> [String: Any] {
+        var comm: [String: Any] = [
+            "ct": 11,
+            "cv": 7658,
+            "v": 7658,
+            "QIMEI36": "6c9d3cd110abca9b16311cee10001e717614",
+            "tmeAppID": "qqmusic",
+            "format": "json",
+            "inCharset": "utf-8",
+            "outCharset": "utf-8",
+            "uid": "0",
+        ]
+        if tmeLoginType == nil {
+            comm["ct"] = 23
+            comm["cv"] = 0
+        } else {
+            comm["tmeLoginType"] = tmeLoginType!
+        }
+        return comm
+    }
+
+    /// QQ 登录类 musicu.fcg 请求：裸 URL、无 Cookie、Content-Type application/json。
+    private static func qqLoginMusicRequest(body: [String: Any]) throws -> URLRequest {
+        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") else {
+            throw SourceError.notConfigured("无法构造 QQ 登录请求")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        request.setValue(QQDevice.userAgent, forHTTPHeaderField: "User-Agent")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
     /// 歌词请求。
     /// QQ：实测必须带 `Referer: https://y.qq.com/portal/player.html` 与 g_tk=5381，
     /// 否则返回 retcode -1310；v1 缺这两个，已补。
