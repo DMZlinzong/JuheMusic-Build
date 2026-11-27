@@ -110,12 +110,23 @@ enum NeteaseEAPI {
 
 /// 网易 EAPI deviceId：首次生成 UUID（小写）存 Keychain，之后一直用同一个（R3，
 /// 取 key 与轮询必须同一 deviceId；不随启动重生）。
+/// v10：service 名加了代际后缀（device → device2），v10 首次启动即生成一个全新的
+/// deviceId——v8/v9 那个用了很多次、反复报 -462，很可能已被风控标记。旧 Keychain
+/// 条目留在原 service 名下，不再被读。
 private enum NeteaseDeviceID {
-    private static let service = "com.example.juhemusic.ios.netease.device"
+    private static let service = "com.example.juhemusic.ios.netease.device2"
     private static let account = "deviceId"
 
     static func current() -> String {
         if let saved = read(), !saved.isEmpty { return saved }
+        let fresh = UUID().uuidString.lowercased()
+        save(fresh)
+        return fresh
+    }
+
+    /// v10：手动换一个全新的 deviceId（设置页“更换网易设备标识”调用）。
+    /// 旧标识若也被风控标记，用户不用等新版就能再换。
+    static func regenerate() -> String {
         let fresh = UUID().uuidString.lowercased()
         save(fresh)
         return fresh
@@ -185,6 +196,11 @@ final class LoginService: NSObject, ObservableObject {
         pollTask?.cancel()
         pollTask = nil
         Task { @MainActor in self.state = .idle }
+    }
+
+    /// v10：换一个新的网易设备标识（设置页调用）。下次扫码登录即用新标识。
+    func regenerateNeteaseDeviceID() {
+        _ = NeteaseDeviceID.regenerate()
     }
 
     // MARK: - 入口
