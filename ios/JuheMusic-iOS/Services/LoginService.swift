@@ -366,6 +366,9 @@ final class LoginService: NSObject, ObservableObject {
     /// 外层：二维码过期/超时自动刷新，最多 6 张码。
     private func qqLoginFlow() async {
         var musicQRFailedEarly = false
+        /// v14：QQ 音乐码失败的具体原因（取码 HTTP 码/解析失败/MQTT 原因），兜底时写进
+        /// 状态文案，不再静默回落——用户要知道是哪一步、为什么失败。
+        var musicQRFailReason: String?
         for _ in 0..<6 {
             if Task.isCancelled { return }
             // 1. CreateQRCode 取 QQ 音乐码（图 + qrcodeID）。
@@ -373,17 +376,29 @@ final class LoginService: NSObject, ObservableObject {
             do {
                 guard let createRequest = try? SourceEndpoints.qqMusicQRCreateRequest() else {
                     musicQRFailedEarly = true
+                    musicQRFailReason = "请求构造失败"
                     break
                 }
                 let (data, response) = try await urlSession.data(for: createRequest)
-                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                guard let http = response as? HTTPURLResponse else {
                     musicQRFailedEarly = true
+                    musicQRFailReason = "无 HTTP 响应"
+                    break
+                }
+                guard (200..<300).contains(http.statusCode) else {
+                    musicQRFailedEarly = true
+                    musicQRFailReason = "取码接口返回 HTTP \(http.statusCode)"
                     break
                 }
                 created = Self.parseMusicQRCreateResponse(data)
-                if created == nil { musicQRFailedEarly = true; break }
+                if created == nil {
+                    musicQRFailedEarly = true
+                    musicQRFailReason = "取码响应解析失败（\(Self.qqCreateResponseSummary(data))）"
+                    break
+                }
             } catch {
                 musicQRFailedEarly = true
+                musicQRFailReason = "取码网络异常：\(error.localizedDescription)"
                 break
             }
             guard let (qrcodeID, qrImage) = created else { musicQRFailedEarly = true; break }
@@ -411,8 +426,18 @@ final class LoginService: NSObject, ObservableObject {
                 continue
             } catch let error as QQMusicQRSubscription.SubscriptionError {
                 switch error {
-                case .connectFailed, .subscribeFailed:
-                    // MQTT 连不上：这条路在本机/网络下走不通，兜底 ptlogin，不再烧码。
+                case .connectFailed:
+                    // MQTT 连不上（3 次重试后仍被拒，见 QQMusicQRSubscription）：这条路在
+                    // 本机/网络下走不通，兜底 ptlogin，不再烧码。
+                    musicQRFailReason = "MQTT 连接被拒（已重试 3 次）"
+                    musicQRFailedEarly = true
+                case .useAnotherServer, .serverMoved:
+                    // 正常情况下 waitForAuthorization 内部已重试 3 次，走到这里说明 3 次
+                    // 都被 0x9C/0x9D 拒。
+                    musicQRFailReason = "MQTT 服务器重定向（3 次重试后仍被拒）"
+                    musicQRFailedEarly = true
+                case .subscribeFailed:
+                    musicQRFailReason = "MQTT 订阅失败"
                     musicQRFailedEarly = true
                 case .timedOut, .disconnected:
                     // 超时/断开：换一张码继续。
@@ -423,6 +448,7 @@ final class LoginService: NSObject, ObservableObject {
                 // 握手抛非 SubscriptionError（如网络层 URLError）：这条路在本机走不通，
                 // 直接兜底 ptlogin，不再换码重试烧码；取消时外层会 return。
                 if Task.isCancelled { return }
+                musicQRFailReason = "MQTT 异常：\(error.localizedDescription)"
                 musicQRFailedEarly = true
                 break
             }
@@ -431,14 +457,32 @@ final class LoginService: NSObject, ObservableObject {
         if musicQRFailedEarly {
             // v13：QQ 音乐码没取到/连不上才走到这里——明确告诉用户现在显示的是哪张码，
             // 别让他拿着 ptlogin 码去 QQ 音乐扫（会跳下载页）。文案由扫码页的 qqShowingPtlogin 换。
+            // v14：附上具体失败原因，不再静默回落。先取到 let 再进 MainActor 闭包，
+            // 不直接捕获可变的局部 var。
+            let failReason = musicQRFailReason
             await MainActor.run {
                 self.qqShowingPtlogin = true
-                self.statusDetail = "QQ 音乐码获取失败，已显示 QQ 扫码（旧）"
+                self.statusDetail = "QQ 音乐码获取失败\(failReason.map { "（\($0)）" } ?? "")，已显示 QQ 扫码（旧）"
             }
             await qqPtloginFlow()
         } else {
             await MainActor.run { self.state = .expired }
         }
+    }
+
+    /// v14：CreateQRCode 响应解析失败时的诊断摘要——只取顶层 code/ret，不打整段
+    /// 响应（码图是几十 KB 的 base64，不能进文案/日志）。
+    private static func qqCreateResponseSummary(_ data: Data) -> String {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return "响应不是 JSON"
+        }
+        if let req = json["music.login.LoginServer.CreateQRCode"] as? [String: Any],
+           let code = req["code"] as? Int {
+            return "CreateQRCode code=\(code)"
+        }
+        if let code = json["code"] as? Int { return "code=\(code)" }
+        if let ret = json["ret"] as? Int { return "ret=\(ret)" }
+        return "无 code 字段"
     }
 
     /// 解析 CreateQRCode 响应。v13：响应对象先按安卓同款键名
