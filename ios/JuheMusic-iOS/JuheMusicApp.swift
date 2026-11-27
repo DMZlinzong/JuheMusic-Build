@@ -48,25 +48,25 @@ struct JuheMusicApp: App {
 
 /// 根视图：三个 Tab（首页 / 下载 / 设置）+ 底部迷你播放条。
 /// iPhone 与 iPad 共用同一套 Tab 结构；各页内部按 horizontalSizeClass 自适应。
+/// v13：迷你条放在每个 tab 页的底部 inset 里（不是 TabView 上、不是 VStack 底部），
+/// 这样它落在 tab bar 上方、tab bar 贴底。原因见 V13-NOTES.md Step 0：
+/// TabView 给每页的安全区已扣掉 tab bar 高度，页的底部 inset 自然在 tab bar 之上；
+/// 而 v11 把 inset 直接挂 TabView 上会盖住 tab bar，v12 的 VStack 则把播放条放到了 tab bar 下方。
 struct ContentView: View {
     @EnvironmentObject private var playback: PlaybackService
     @State private var showPlayer = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            TabView {
-                HomeView()
-                    .tabItem { Label("首页", systemImage: "house") }
-                DownloadsView()
-                    .tabItem { Label("下载", systemImage: "arrow.down.circle") }
-                SettingsView()
-                    .tabItem { Label("设置", systemImage: "gearshape") }
-            }
-            // 迷你条贴底、tab bar 在它上方：无歌时 MiniPlayerBar 是 EmptyView（零高度），
-            // TabView 占满屏；有歌时迷你条占自身高度，tab bar 始终可见可点。
-            // 注意：.safeAreaInset(edge: .bottom) 不能直接挂 TabView——它会叠在 tab bar
-            // 位置上把它盖住（v11 真机证实）。
-            MiniPlayerBar(showPlayer: $showPlayer)
+        TabView {
+            HomeView()
+                .safeAreaInset(edge: .bottom) { MiniPlayerBar(showPlayer: $showPlayer) }
+                .tabItem { Label("首页", systemImage: "house") }
+            DownloadsView()
+                .safeAreaInset(edge: .bottom) { MiniPlayerBar(showPlayer: $showPlayer) }
+                .tabItem { Label("下载", systemImage: "arrow.down.circle") }
+            SettingsView()
+                .safeAreaInset(edge: .bottom) { MiniPlayerBar(showPlayer: $showPlayer) }
+                .tabItem { Label("设置", systemImage: "gearshape") }
         }
         .fullScreenCover(isPresented: $showPlayer) {
             PlayerView()
