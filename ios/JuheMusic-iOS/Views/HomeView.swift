@@ -16,10 +16,6 @@ struct HomeView: View {
         NavigationStack {
             content
                 .navigationTitle("聚合音乐")
-                .searchable(
-                    text: $viewModel.keyword,
-                    prompt: "搜索歌曲、歌手"
-                )
                 .onChange(of: viewModel.keyword) { _, _ in
                     viewModel.searchKeywordChanged()
                 }
@@ -35,6 +31,11 @@ struct HomeView: View {
     private var content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                // v16：搜索框改回顶部——系统 .searchable 在 iOS 26/27 的悬浮导航 UI
+                // 里会把搜索框渲染到底部（播放条上方），与用户要的布局相反。自定义
+                // TextField 放在 VStack 第一个，位置由顺序定死：标题 → 搜索框 →
+                // 音源切换 → 推荐/搜索结果；底部只留播放条 + 导航栏。
+                searchField
                 sourcePicker
                 if !viewModel.keyword.trimmingCharacters(in: .whitespaces).isEmpty {
                     searchResultsSection
@@ -46,6 +47,31 @@ struct HomeView: View {
             .frame(maxWidth: horizontalSizeClass == .regular ? 720 : .infinity)
             .frame(maxWidth: .infinity)
         }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+            TextField("搜索歌曲、歌手", text: $viewModel.keyword)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+            if !viewModel.keyword.isEmpty {
+                Button {
+                    viewModel.keyword = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color.secondary.opacity(0.12))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
     private var sourcePicker: some View {
