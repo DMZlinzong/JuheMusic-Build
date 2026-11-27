@@ -439,6 +439,11 @@ final class LoginService: NSObject, ObservableObject {
                 case .subscribeFailed:
                     musicQRFailReason = "MQTT 订阅失败"
                     musicQRFailedEarly = true
+                case .authorizationFailed:
+                    // v18：QQ 音乐拒绝了扫码确认（服务端 type=loginFailed 推送）：
+                    // 这条路走不通，兜底 ptlogin 并把原因显示出来，不再卡在“已扫码”。
+                    musicQRFailReason = "QQ音乐扫码授权失败"
+                    musicQRFailedEarly = true
                 case .timedOut, .disconnected:
                     // 超时/断开：换一张码继续。
                     continue
