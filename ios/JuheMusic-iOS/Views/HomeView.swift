@@ -11,6 +11,8 @@ struct HomeView: View {
     @StateObject private var viewModel = HomeViewModel()
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var selectedRecommendationSong: Song?
+    /// v17：搜索框聚焦状态——聚焦中（或有关键词）时在搜索框右侧显示“取消”。
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -52,26 +54,39 @@ struct HomeView: View {
 
     private var searchField: some View {
         HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-            TextField("搜索歌曲、歌手", text: $viewModel.keyword)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-            if !viewModel.keyword.isEmpty {
-                Button {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("搜索歌曲、歌手", text: $viewModel.keyword)
+                    .focused($searchFocused)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                if !viewModel.keyword.isEmpty {
+                    Button {
+                        viewModel.keyword = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color.secondary.opacity(0.12))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            // v17：点开搜索后要有退出搜索的按钮——聚焦中（或有关键词）时显示
+            // “取消”：清关键词 + 收键盘，回推荐列表。× 只清文字，不收键盘。
+            if searchFocused || !viewModel.keyword.isEmpty {
+                Button("取消") {
                     viewModel.keyword = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
+                    searchFocused = false
                 }
                 .buttonStyle(.plain)
+                .foregroundStyle(Color.accentColor)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(Color.secondary.opacity(0.12))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
     private var sourcePicker: some View {
