@@ -222,6 +222,20 @@ final class LoginService: NSObject, ObservableObject {
         }
     }
 
+    /// 扫码页“换用 QQ 扫码（旧）”按钮：只走 ptlogin 码（QQ 码），不用 QQ 音乐码。
+    /// 主路（QQ 音乐码）失败时也可从这里手动切过去。
+    func startQQPtloginLogin() {
+        cancel()
+        self.source = .qq
+        cookieJar = [:]
+        Task { @MainActor in
+            self.state = .loadingKey
+            self.sameDeviceNote = nil
+            self.statusDetail = "正在生成二维码…"
+        }
+        pollTask = Task { await self.qqPtloginFlow() }
+    }
+
     /// QQ 同机登录交接与 SDK 入口见下方（saveQRAndOpenQQMusicApp / qqSDKLogin）。
 
     /// 同机登录交接：把当前二维码存相册，再打开目标 App（轮询继续跑，用户在目标 App 的
@@ -303,13 +317,144 @@ final class LoginService: NSObject, ObservableObject {
         await MainActor.run { self.state = .success }
     }
 
-    // MARK: - QQ：ptlogin2 扫码
+    // MARK: - QQ：QQ 音乐 App 扫码（主路，v11）+ ptlogin2 扫码（兜底）
+
+    /// v11 主路：QQ 音乐 App 扫码（安卓 createMusicAppQr / checkMusicAppQr 原样）。
+    /// 流程：musicu.fcg CreateQRCode 取 QQ 音乐码图 → MQTT 订阅等授权 → Login 换会话。
+    /// ptlogin 码已被腾讯拒（QQ 扫了确认后报“登录暂时不可用”；QQ 音乐扫了跳 QQ 安卓下载），
+    /// 所以主路走 QQ 音乐码；若取码失败或 MQTT 连不上，兜底走 ptlogin 码（qqPtloginFlow）。
+    /// 外层：二维码过期/超时自动刷新，最多 6 张码。
+    private func qqLoginFlow() async {
+        var musicQRFailedEarly = false
+        for _ in 0..<6 {
+            if Task.isCancelled { return }
+            // 1. CreateQRCode 取 QQ 音乐码（图 + qrcodeID）。
+            let created: (qrcodeID: String, image: UIImage)?
+            do {
+                guard let createRequest = try? SourceEndpoints.qqMusicQRCreateRequest() else {
+                    musicQRFailedEarly = true
+                    break
+                }
+                let (data, response) = try await urlSession.data(for: createRequest)
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                    musicQRFailedEarly = true
+                    break
+                }
+                created = Self.parseMusicQRCreateResponse(data)
+                if created == nil { musicQRFailedEarly = true; break }
+            } catch {
+                musicQRFailedEarly = true
+                break
+            }
+            guard let (qrcodeID, qrImage) = created else { musicQRFailedEarly = true; break }
+            await MainActor.run {
+                self.state = .waitingForScan(image: qrImage, key: qrcodeID)
+                self.statusDetail = "用 QQ 音乐 App 扫码登录（等待扫码，过期自动换一张）…"
+            }
+            // 2. MQTT 等授权（单张码 5 分钟）。
+            do {
+                let auth = try await QQMusicQRSubscription().waitForAuthorization(
+                    qrcodeID: qrcodeID, timeout: 300
+                ) { [weak self] in
+                    Task { @MainActor in
+                        self?.state = .scanned
+                        self?.statusDetail = "已扫码，等待在手机上点确认…"
+                    }
+                }
+                // 3. Login 换会话。
+                await MainActor.run { self.statusDetail = "已确认，正在保存会话…" }
+                if await qqMusicQRLogin(musicId: auth.musicId, qrCodeID: qrcodeID, token: auth.token) {
+                    return
+                }
+                // Login 失败：换一张码继续。
+                continue
+            } catch let error as QQMusicQRSubscription.SubscriptionError {
+                switch error {
+                case .connectFailed, .subscribeFailed:
+                    // MQTT 连不上：这条路在本机/网络下走不通，兜底 ptlogin，不再烧码。
+                    musicQRFailedEarly = true
+                case .timedOut, .disconnected:
+                    // 超时/断开：换一张码继续。
+                    continue
+                }
+                if musicQRFailedEarly { break }
+            } catch {
+                continue
+            }
+        }
+        if Task.isCancelled { return }
+        if musicQRFailedEarly {
+            await qqPtloginFlow()
+        } else {
+            await MainActor.run { self.state = .expired }
+        }
+    }
+
+    /// 解析 CreateQRCode 响应：req_0.code == 0，req_0.data.qrcodeID（非空、不含 /+#）与
+    /// qrcode（data:image/png;base64,…，逗号后解码即码图）。任一不对返回 nil。
+    private static func parseMusicQRCreateResponse(_ data: Data) -> (qrcodeID: String, image: UIImage)? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let req = json["req_0"] as? [String: Any],
+              (req["code"] as? Int) == 0,
+              let reqData = req["data"] as? [String: Any],
+              let qrcodeID = reqData["qrcodeID"] as? String, !qrcodeID.isEmpty,
+              !qrcodeID.contains("/"), !qrcodeID.contains("+"), !qrcodeID.contains("#"),
+              let qrcode = reqData["qrcode"] as? String,
+              let base64 = qrcode.split(separator: ",", maxSplits: 1).last.map(String.init),
+              let pngData = Data(base64Encoded: base64),
+              let image = UIImage(data: pngData) else { return nil }
+        return (qrcodeID, image)
+    }
+
+    /// Authorized 后调 Login 换会话：响应 req_0.data 即 DirectCredential 字段
+    ///（musicid / musickey / encryptUin / loginType / openid / refresh_token / access_token /
+    /// expired_at / unionid / refresh_key），按安卓 qqAuthCookieHeader 同款拼进 cookieJar，
+    /// 再走现有 qqSaveSession 存会话。成功返回 true。
+    private func qqMusicQRLogin(musicId: Int64, qrCodeID: String, token: String) async -> Bool {
+        guard let request = try? SourceEndpoints.qqMusicQRLoginRequest(
+            musicId: musicId, qrCodeID: qrCodeID, token: token
+        ) else { return false }
+        do {
+            let (data, response) = try await urlSession.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let req = json["req_0"] as? [String: Any],
+                  (req["code"] as? Int) == 0,
+                  let reqData = req["data"] as? [String: Any] else { return false }
+            captureCookies(from: http)
+            let musicIdString = (reqData["musicid"] as? Int).map(String.init)
+                ?? (reqData["musicid"] as? String)
+                ?? (reqData["str_musicid"] as? String)
+                ?? ""
+            let musicKey = (reqData["musickey"] as? String) ?? ""
+            guard !musicIdString.isEmpty, !musicKey.isEmpty else { return false }
+            cookieJar["uin"] = musicIdString
+            cookieJar["qqmusic_uin"] = musicIdString
+            cookieJar["qm_keyst"] = musicKey
+            cookieJar["qqmusic_key"] = musicKey
+            if let loginType = reqData["loginType"] as? Int {
+                cookieJar["login_type"] = String(loginType)
+            }
+            if let value = reqData["openid"] as? String, !value.isEmpty {
+                cookieJar["psrf_qqopenid"] = value
+            }
+            if let value = reqData["refresh_token"] as? String, !value.isEmpty {
+                cookieJar["psrf_qqrefresh_token"] = value
+            }
+            await qqSaveSession(nickname: nil)
+            return await MainActor.run { self.state == .success }
+        } catch {
+            return false
+        }
+    }
+
+    // MARK: - QQ：ptlogin2 扫码（兜底）
 
     /// ptqrshow 取二维码图 + qrsig → 轮询 ptqrlogin → 成功后跟跳转、check_sig，收 Cookie。
     /// 参数全部按 QqDirectMusicClient.smali 核实；ptqrlogin 本机实测曾被网关 403，真机待验证。
     /// v3：二维码过期后自动刷新（不再停在“已过期”让用户点重试），单次轮询失败只当网络抖动、
     /// 连续 5 次失败才报失败；同机登录见扫码页的“保存二维码并打开 QQ 音乐 App”（相册交接，v7）。
-    private func qqLoginFlow() async {
+    private func qqPtloginFlow() async {
         // 外层：二维码过期自动刷新，最多 6 张码（约 18 分钟有效窗口）。
         for _ in 0..<6 {
             if Task.isCancelled { return }
@@ -514,35 +659,61 @@ final class LoginService: NSObject, ObservableObject {
     /// acceptLogin；风控只是“要求完成验证”，不是终局错误）。轮询继续跑满 150 次，用户在网易云
     /// 音乐里点确认并完成验证后会返 803；R4 诊断（首次出现时的轮询次数与是否到过 802）写进
     /// statusDetail。外层自动刷新（最多 6 张码）与单张码 150 次轮询保留。
+    /// v11：主路用安卓同款 EAPI header（不含业务参数，见 V11-NOTES.md Step 2）；
+    /// 若取 key 失败，兜底用旧 EAPI（header 含业务参数）再跑一次。跑满 6 张码仍未登上
+    /// 时不再重复烧请求（网易限流到 2026-11-28 12:30 才能测，新路径记为未测试）。
     private func neteaseLoginFlow() async {
+        switch await neteaseLoginRun(useAndroidHeader: true) {
+        case .loggedIn:
+            return
+        case .keyFetchFailed:
+            _ = await neteaseLoginRun(useAndroidHeader: false)
+        case .exhausted:
+            return
+        }
+    }
+
+    private enum NeteaseRunResult {
+        case loggedIn
+        case keyFetchFailed
+        case exhausted
+    }
+
+    private func neteaseLoginRun(useAndroidHeader: Bool) async -> NeteaseRunResult {
         let deviceId = NeteaseDeviceID.current()
         for _ in 0..<6 {
-            if Task.isCancelled { return }
+            if Task.isCancelled { return .exhausted }
             // 1. 取 key（EAPI）。
             let key: String
             do {
                 guard let keyRequest = neteaseEAPIRequest(
                     apiPath: "/api/login/qrcode/unikey",
-                    payload: ["type": 3], headerBusiness: ["type": "3"], deviceId: deviceId
+                    payload: ["type": 3],
+                    headerBusiness: useAndroidHeader ? [:] : ["type": "3"],
+                    deviceId: deviceId
                 ) else {
-                    return fail("网易云服务不可用，请重试")
+                    fail("网易云服务不可用，请重试")
+                    return .keyFetchFailed
                 }
                 let (data, response) = try await urlSession.data(for: keyRequest)
                 guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       (json["code"] as? Int) == 200,
                       let value = json["unikey"] as? String, !value.isEmpty else {
-                    return fail("网易云服务不可用，请重试")
+                    fail("网易云服务不可用，请重试")
+                    return .keyFetchFailed
                 }
                 captureCookies(from: http)
                 key = value
             } catch {
-                return fail("网络异常，请重试")
+                fail("网络异常，请重试")
+                return .keyFetchFailed
             }
             // 2. 本地生成二维码（内容与安卓侧一致）。
             let qrContent = "https://music.163.com/login?codekey=\(key)"
             guard let qrImage = Self.makeQRCode(from: qrContent) else {
-                return fail("二维码生成失败，请重试")
+                fail("二维码生成失败，请重试")
+                return .exhausted
             }
             await MainActor.run {
                 self.state = .waitingForScan(image: qrImage, key: key)
@@ -553,14 +724,15 @@ final class LoginService: NSObject, ObservableObject {
             var sawScanned = false
             var riskControlNote: String? = nil
             pollLoop: for pollIndex in 0..<150 {
-                if Task.isCancelled { return }
+                if Task.isCancelled { return .exhausted }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
-                if Task.isCancelled { return }
+                if Task.isCancelled { return .exhausted }
                 do {
                     guard let pollRequest = neteaseEAPIRequest(
                         apiPath: "/api/login/qrcode/client/login",
                         payload: ["key": key, "type": "3"],
-                        headerBusiness: ["key": key, "type": "3"], deviceId: deviceId
+                        headerBusiness: useAndroidHeader ? [:] : ["key": key, "type": "3"],
+                        deviceId: deviceId
                     ) else {
                         continue
                     }
@@ -595,7 +767,7 @@ final class LoginService: NSObject, ObservableObject {
                         let nickname = profile?["nickname"] as? String
                         await MainActor.run { self.statusDetail = "已确认，正在保存会话…" }
                         await neteaseFinishLogin(uid: uid, nickname: nickname)
-                        return
+                        return await MainActor.run { self.state == .success } ? .loggedIn : .exhausted
                     case 802:
                         sawScanned = true
                         await MainActor.run {
@@ -626,15 +798,18 @@ final class LoginService: NSObject, ObservableObject {
                     continue
                 }
             }
-            if Task.isCancelled { return }
+            if Task.isCancelled { return .exhausted }
             // 轮询结束（过期或 90 次走完）：外层自动取新码继续。
         }
         await MainActor.run { self.state = .expired }
+        return .exhausted
     }
 
     /// 组装一条网易 EAPI 请求：URL 为 interfacepc + "eapi/" + apiPath 去掉 "/api/" 前缀；
     /// body 只发 params=<EAPI 密文>；头按安卓 transport 原样加（Accept、Referer、桌面 Chrome UA、
     /// Cookie 罐）。requestId 每次现算（<毫秒>_<1000–9999>）。
+    /// v11：主路 headerBusiness 传 [:]（安卓 header 只有 8 个标准字段，不含业务参数）；
+    /// 兜底传业务参数（unikey: {type: "3"}；client/login: {key, type: "3"}，即旧 iOS 做法）。
     private func neteaseEAPIRequest(
         apiPath: String, payload: [String: Any], headerBusiness: [String: String], deviceId: String
     ) -> URLRequest? {
