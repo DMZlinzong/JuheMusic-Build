@@ -53,15 +53,19 @@ struct ContentView: View {
     @State private var showPlayer = false
 
     var body: some View {
-        TabView {
-            HomeView()
-                .tabItem { Label("首页", systemImage: "house") }
-            DownloadsView()
-                .tabItem { Label("下载", systemImage: "arrow.down.circle") }
-            SettingsView()
-                .tabItem { Label("设置", systemImage: "gearshape") }
-        }
-        .safeAreaInset(edge: .bottom) {
+        VStack(spacing: 0) {
+            TabView {
+                HomeView()
+                    .tabItem { Label("首页", systemImage: "house") }
+                DownloadsView()
+                    .tabItem { Label("下载", systemImage: "arrow.down.circle") }
+                SettingsView()
+                    .tabItem { Label("设置", systemImage: "gearshape") }
+            }
+            // 迷你条贴底、tab bar 在它上方：无歌时 MiniPlayerBar 是 EmptyView（零高度），
+            // TabView 占满屏；有歌时迷你条占自身高度，tab bar 始终可见可点。
+            // 注意：.safeAreaInset(edge: .bottom) 不能直接挂 TabView——它会叠在 tab bar
+            // 位置上把它盖住（v11 真机证实）。
             MiniPlayerBar(showPlayer: $showPlayer)
         }
         .fullScreenCover(isPresented: $showPlayer) {
