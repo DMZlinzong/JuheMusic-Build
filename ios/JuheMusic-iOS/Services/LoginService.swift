@@ -176,11 +176,26 @@ final class LoginService: NSObject, ObservableObject {
     @Published private(set) var sameDeviceNote: String?
     /// 当前步骤与最近一次失败原因（显示在登录页，方便反馈卡在哪一步）。
     @Published private(set) var statusDetail: String?
+    /// QQ 当前显示的是不是 ptlogin 码（旧）：QQ 音乐码获取失败兜底后为 true，
+    /// 扫码页据此换文案（ptlogin 码用 QQ 音乐扫会跳下载页，必须让用户知道这是哪张码）。
+    @Published private(set) var qqShowingPtlogin = false
 
     private let sessionStore: SessionStore
     private var pollTask: Task<Void, Never>?
     /// 本次登录过程中收到的 Cookie（Set-Cookie 累积），登录成功时写进会话。
-    private var cookieJar: [String: String] = [:]
+    /// v13：必须加锁——cookieJar 被三条线程同时碰：主线程（startLogin/cancel 的
+    /// `cookieJar = [:]`）、登录流程任务（协作池线程：qqPollOnce 读 qrsig、qqMusicQRLogin
+    /// 写 uin/key、803 回调写 cookie）、URLSession delegate 回调（captureCookies，
+    /// delegate 队列线程）。Dictionary 并发读写即内存破坏（EXC_BAD_ACCESS），重试/重开
+    /// 扫码界面时偶发闪退的根因（v12 审计漏了它）。get/set 各自加锁，返回/存入的都是
+    /// 独立副本，底层存储永不同时被两线程改；下标写是 get+set 两次加锁，极端并发下
+    /// 可能丢一个 Cookie（只影响登录成败、不崩溃，失败后流程会重取）。
+    private let cookieLock = NSLock()
+    private var _cookieJar: [String: String] = [:]
+    private var cookieJar: [String: String] {
+        get { cookieLock.lock(); defer { cookieLock.unlock() }; return _cookieJar }
+        set { cookieLock.lock(); defer { cookieLock.unlock() }; _cookieJar = newValue }
+    }
     private lazy var urlSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.httpCookieAcceptPolicy = .always
@@ -195,7 +210,10 @@ final class LoginService: NSObject, ObservableObject {
     func cancel() {
         pollTask?.cancel()
         pollTask = nil
-        Task { @MainActor in self.state = .idle }
+        Task { @MainActor in
+            self.state = .idle
+            self.qqShowingPtlogin = false
+        }
     }
 
     /// v10：换一个新的网易设备标识（设置页调用）。下次扫码登录即用新标识。
@@ -205,35 +223,57 @@ final class LoginService: NSObject, ObservableObject {
 
     // MARK: - 入口
 
+    /// v13：新任务先等旧任务完全停下再跑流程。`cancel()` 只发取消信号不等停下，
+    /// 旧任务若还在轮询/等 MQTT，新旧两轮会同时跑（都改 state、都碰 cookieJar）。
+    /// 旧任务的 await 全部可取消（URLSession data / Task.sleep / socket.receive
+    /// 都会响应取消，Task.isCancelled 检查点齐全），等它停下不会挂住。
     func startLogin(source: MusicSource) {
-        cancel()
+        let previous = pollTask
+        pollTask = nil
+        previous?.cancel()
         self.source = source
         cookieJar = [:]
         Task { @MainActor in
             self.state = .loadingKey
             self.sameDeviceNote = nil
             self.statusDetail = "正在生成二维码…"
+            self.qqShowingPtlogin = false
         }
         switch source {
         case .qq:
-            pollTask = Task { await self.qqLoginFlow() }
+            pollTask = Task {
+                await previous?.value
+                if Task.isCancelled { return }
+                await self.qqLoginFlow()
+            }
         case .netease:
-            pollTask = Task { await self.neteaseLoginFlow() }
+            pollTask = Task {
+                await previous?.value
+                if Task.isCancelled { return }
+                await self.neteaseLoginFlow()
+            }
         }
     }
 
     /// 扫码页“换用 QQ 扫码（旧）”按钮：只走 ptlogin 码（QQ 码），不用 QQ 音乐码。
     /// 主路（QQ 音乐码）失败时也可从这里手动切过去。
     func startQQPtloginLogin() {
-        cancel()
+        let previous = pollTask
+        pollTask = nil
+        previous?.cancel()
         self.source = .qq
         cookieJar = [:]
         Task { @MainActor in
             self.state = .loadingKey
             self.sameDeviceNote = nil
             self.statusDetail = "正在生成二维码…"
+            self.qqShowingPtlogin = true
         }
-        pollTask = Task { await self.qqPtloginFlow() }
+        pollTask = Task {
+            await previous?.value
+            if Task.isCancelled { return }
+            await self.qqPtloginFlow()
+        }
     }
 
     /// QQ 同机登录交接与 SDK 入口见下方（saveQRAndOpenQQMusicApp / qqSDKLogin）。
@@ -349,6 +389,7 @@ final class LoginService: NSObject, ObservableObject {
             guard let (qrcodeID, qrImage) = created else { musicQRFailedEarly = true; break }
             await MainActor.run {
                 self.state = .waitingForScan(image: qrImage, key: qrcodeID)
+                self.qqShowingPtlogin = false
                 self.statusDetail = "用 QQ 音乐 App 扫码登录（等待扫码，过期自动换一张）…"
             }
             // 2. MQTT 等授权（单张码 5 分钟）。
@@ -388,26 +429,66 @@ final class LoginService: NSObject, ObservableObject {
         }
         if Task.isCancelled { return }
         if musicQRFailedEarly {
+            // v13：QQ 音乐码没取到/连不上才走到这里——明确告诉用户现在显示的是哪张码，
+            // 别让他拿着 ptlogin 码去 QQ 音乐扫（会跳下载页）。文案由扫码页的 qqShowingPtlogin 换。
+            await MainActor.run {
+                self.qqShowingPtlogin = true
+                self.statusDetail = "QQ 音乐码获取失败，已显示 QQ 扫码（旧）"
+            }
             await qqPtloginFlow()
         } else {
             await MainActor.run { self.state = .expired }
         }
     }
 
-    /// 解析 CreateQRCode 响应：req_0.code == 0，req_0.data.qrcodeID（非空、不含 /+#）与
-    /// qrcode（data:image/png;base64,…，逗号后解码即码图）。任一不对返回 nil。
+    /// 解析 CreateQRCode 响应。v13：响应对象先按安卓同款键名
+    /// "music.login.LoginServer.CreateQRCode" 找，再兼容 v11 的 req_0；code 非 0 即拒单，
+    /// 不再往下找；严格路径（data.qrcodeID / qrcode）找不到时，按安卓 firstText 在整棵
+    /// JSON 树里递归找（服务端包法变化时兜底）。qrcodeID 非空、不含 /+#（安卓同款校验）。
     private static func parseMusicQRCreateResponse(_ data: Data) -> (qrcodeID: String, image: UIImage)? {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let req = json["req_0"] as? [String: Any],
-              (req["code"] as? Int) == 0,
-              let reqData = req["data"] as? [String: Any],
-              let qrcodeID = reqData["qrcodeID"] as? String, !qrcodeID.isEmpty,
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let reqObject = (json["music.login.LoginServer.CreateQRCode"] as? [String: Any])
+            ?? (json["req_0"] as? [String: Any])
+        if let reqObject, let code = reqObject["code"] as? Int, code != 0 { return nil }
+        // 1. 严格路径：data.qrcodeID / qrcode。
+        if let reqObject,
+           let reqData = reqObject["data"] as? [String: Any],
+           let qrcodeID = reqData["qrcodeID"] as? String, !qrcodeID.isEmpty,
+           !qrcodeID.contains("/"), !qrcodeID.contains("+"), !qrcodeID.contains("#"),
+           let qrcode = reqData["qrcode"] as? String,
+           let image = Self.qrImage(from: qrcode) {
+            return (qrcodeID, image)
+        }
+        // 2. 兜底：按安卓 firstText 在整棵 JSON 树里递归找。
+        guard let qrcodeID = firstText(in: json, key: "qrcodeID"), !qrcodeID.isEmpty,
               !qrcodeID.contains("/"), !qrcodeID.contains("+"), !qrcodeID.contains("#"),
-              let qrcode = reqData["qrcode"] as? String,
-              let base64 = qrcode.split(separator: ",", maxSplits: 1).last.map(String.init),
-              let pngData = Data(base64Encoded: base64),
-              let image = UIImage(data: pngData) else { return nil }
+              let qrcode = firstText(in: json, key: "qrcode"),
+              let image = Self.qrImage(from: qrcode) else { return nil }
         return (qrcodeID, image)
+    }
+
+    /// 在 JSON 树里递归找第一个名为 key 的 String 值（对标安卓 firstText）。
+    private static func firstText(in json: Any, key: String) -> String? {
+        if let dict = json as? [String: Any] {
+            if let value = dict[key] as? String { return value }
+            for value in dict.values {
+                if let found = firstText(in: value, key: key) { return found }
+            }
+        } else if let array = json as? [Any] {
+            for value in array {
+                if let found = firstText(in: value, key: key) { return found }
+            }
+        }
+        return nil
+    }
+
+    /// qrcode 字段是 data:image/png;base64,…，逗号后 Base64 解码即码图；
+    /// 容忍空白字符（服务端换行时严格解码会失败）。
+    private static func qrImage(from qrcode: String) -> UIImage? {
+        let base64 = qrcode.split(separator: ",", maxSplits: 1).last.map(String.init) ?? qrcode
+        guard let pngData = Data(base64Encoded: base64, options: .ignoreUnknownCharacters),
+              let image = UIImage(data: pngData) else { return nil }
+        return image
     }
 
     /// Authorized 后调 Login 换会话：响应 req_0.data 即 DirectCredential 字段
@@ -422,7 +503,9 @@ final class LoginService: NSObject, ObservableObject {
             let (data, response) = try await urlSession.data(for: request)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let req = json["req_0"] as? [String: Any],
+                  // v13：响应键名与请求体一致，先按模块键名、再兼容 req_0。
+                  let req = (json["music.login.LoginServer.Login"] as? [String: Any])
+                      ?? (json["req_0"] as? [String: Any]),
                   (req["code"] as? Int) == 0,
                   let reqData = req["data"] as? [String: Any] else { return false }
             captureCookies(from: http)
@@ -489,6 +572,7 @@ final class LoginService: NSObject, ObservableObject {
             }
             await MainActor.run {
                 self.state = .waitingForScan(image: qrImage, key: qrsig)
+                self.qqShowingPtlogin = true
                 self.statusDetail = "等待扫码（轮询中，二维码过期会自动换一张）…"
             }
 
