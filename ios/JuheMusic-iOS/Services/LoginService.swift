@@ -179,6 +179,9 @@ final class LoginService: NSObject, ObservableObject {
     /// QQ 当前显示的是不是 ptlogin 码（旧）：QQ 音乐码获取失败兜底后为 true，
     /// 扫码页据此换文案（ptlogin 码用 QQ 音乐扫会跳下载页，必须让用户知道这是哪张码）。
     @Published private(set) var qqShowingPtlogin = false
+    /// v19 诊断：QQ 音乐扫码的 MQTT 推送摘要（每条一行，最多留最后 6 行），
+    /// 扫码页小字显示——定位“点确认后没反应”到底是没收到推送还是推送被误分。
+    @Published private(set) var qqDebugLog: String = ""
 
     private let sessionStore: SessionStore
     private var pollTask: Task<Void, Never>?
@@ -359,6 +362,15 @@ final class LoginService: NSObject, ObservableObject {
 
     // MARK: - QQ：QQ 音乐 App 扫码（主路，v11）+ ptlogin2 扫码（兜底）
 
+    /// v19 诊断：把一行推送摘要追加到 qqDebugLog（只留最后 6 行）。
+    /// 只从主线程调用（qqLoginFlow 的 onDebug 闭包里已切 MainActor）。
+    private func appendQQDebugLine(_ line: String) {
+        var lines = qqDebugLog.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        lines.append(line)
+        if lines.count > 6 { lines.removeFirst(lines.count - 6) }
+        qqDebugLog = lines.joined(separator: "\n")
+    }
+
     /// v11 主路：QQ 音乐 App 扫码（安卓 createMusicAppQr / checkMusicAppQr 原样）。
     /// 流程：musicu.fcg CreateQRCode 取 QQ 音乐码图 → MQTT 订阅等授权 → Login 换会话。
     /// ptlogin 码已被腾讯拒（QQ 扫了确认后报“登录暂时不可用”；QQ 音乐扫了跳 QQ 安卓下载），
@@ -410,13 +422,20 @@ final class LoginService: NSObject, ObservableObject {
             // 2. MQTT 等授权（单张码 5 分钟）。
             do {
                 let auth = try await QQMusicQRSubscription().waitForAuthorization(
-                    qrcodeID: qrcodeID, timeout: 300
-                ) { [weak self] in
-                    Task { @MainActor in
-                        self?.state = .scanned
-                        self?.statusDetail = "已扫码，等待在手机上点确认…"
+                    qrcodeID: qrcodeID, timeout: 300,
+                    onScanned: { [weak self] in
+                        Task { @MainActor in
+                            self?.state = .scanned
+                            self?.statusDetail = "已扫码，等待在手机上点确认…"
+                        }
+                    },
+                    onDebug: { [weak self] line in
+                        // v19 诊断：把订阅/推送摘要追加到 qqDebugLog，扫码页小字显示。
+                        Task { @MainActor in
+                            self?.appendQQDebugLine(line)
+                        }
                     }
-                }
+                )
                 // 3. Login 换会话。
                 await MainActor.run { self.statusDetail = "已确认，正在保存会话…" }
                 if await qqMusicQRLogin(musicId: auth.musicId, qrCodeID: qrcodeID, token: auth.token) {
