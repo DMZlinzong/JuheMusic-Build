@@ -17,7 +17,7 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v15")
+                        Text("iOS 版 v16")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
@@ -85,7 +85,7 @@ struct SettingsView: View {
                 }
 
                 Section("关于") {
-                    Text("聚合音乐 iOS 版 v15：QQ音乐、网易云搜索与播放，推荐，歌词同步，下载三选一，打开 App 继续上次播放；登录只走本机 App 确认（二维码存相册，在对应 App 的扫一扫里从相册选图确认）。QQ 音乐扫码按安卓原样重试连接、失败原因直接显示；底部改手动切换导航栏（不再用系统悬浮 tab bar），播放条与导航栏都做成液态玻璃。")
+                    Text("聚合音乐 iOS 版 v16：搜索栏改回首页顶部（底部只留播放卡片与导航栏）；QQ音乐、网易云搜索与播放，推荐，歌词同步，下载三选一，打开 App 继续上次播放；登录只走本机 App 确认（二维码存相册，在对应 App 的扫一扫里从相册选图确认）。QQ 音乐扫码按安卓原样重试连接、失败原因直接显示；底部改手动切换导航栏（不再用系统悬浮 tab bar），播放条与导航栏都做成液态玻璃。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text("不含：方向盘切歌、开机自动播放、车机 HUD——这些是安卓/车机专属，iOS 没有。")
