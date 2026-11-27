@@ -4,6 +4,8 @@ import SwiftUI
 /// v7：登录只走“唤起本机 App 确认”——网易、QQ 都是把二维码存相册，再在对应 App 的扫一扫里
 /// 从相册选图确认；手机号+密码登录（v6）与 WKWebView 密码登录（v4–v6）已按用户要求全部删掉；
 /// 不走密码、不走网页、不走 Safari。登录成功后自动关闭。
+/// v11：QQ 主路是 QQ 音乐 App 扫码（安卓 createMusicAppQr），ptlogin 码降级为兜底
+///（“换用 QQ 扫码（旧）”按钮）；网易主路用安卓同款 EAPI header。
 struct QRLoginView: View {
     @ObservedObject var loginService: LoginService
     @Environment(\.dismiss) private var dismiss
@@ -29,7 +31,7 @@ struct QRLoginView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     if loginService.source == .qq {
-                        Text("二维码过期会自动换一张，不用着急；同一手机点“保存二维码并打开 QQ 音乐 App”，在 QQ 音乐的扫一扫里选相册里的二维码确认；也可以用另一台设备的 QQ 扫一扫扫这个二维码。")
+                        Text("这是 QQ 音乐 App 的码：用 QQ 音乐扫一扫扫它；二维码过期会自动换一张，不用着急；同一手机点“保存二维码并打开 QQ 音乐 App”，在 QQ 音乐的扫一扫里选相册里的二维码确认；也可以用另一台设备的 QQ 音乐扫一扫扫这个二维码。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -96,7 +98,18 @@ struct QRLoginView: View {
                     .buttonStyle(.borderedProminent)
                 }
                 if loginService.source == .qq {
-                    Text("若 QQ 音乐的扫一扫也扫不了相册里的二维码，同机登录需等 QQ SDK 接入（在 open.qq.com 注册应用拿 appid 后开通）。")
+                    switch loginService.state {
+                    case .waitingForScan, .failed, .expired:
+                        Button("换用 QQ 扫码（旧）") {
+                            loginService.startQQPtloginLogin()
+                        }
+                        .buttonStyle(.bordered)
+                    default:
+                        EmptyView()
+                    }
+                }
+                if loginService.source == .qq {
+                    Text("若 QQ 音乐的扫一扫也扫不了相册里的二维码，同机登录需等 QQ SDK 接入（在 connect.qq.com 注册应用拿 appid 后开通）。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
