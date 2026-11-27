@@ -40,9 +40,12 @@ struct MiniPlayerBar: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(.ultraThinMaterial)
             }
             .buttonStyle(.plain)
+            // v15：浮成一张液态玻璃卡片（iOS 26+ 玻璃，低版本回退 ultraThinMaterial）。
+            .liquidGlass(in: RoundedRectangle(cornerRadius: 16))
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
         }
     }
 }
