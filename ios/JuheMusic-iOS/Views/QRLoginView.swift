@@ -1,15 +1,12 @@
 import SwiftUI
 
 /// 扫码登录弹窗：显示二维码 + 状态文案 + 取消。
-/// QQ 二维码用 QQ App 摄像头扫（另一台设备）；同一手机用“用 QQ 号密码登录”走网页登录。
-/// 网易二维码用网易云音乐 App 扫（同一手机点“打开网易云 App 确认登录”，在网易云 App 里点确认；
-/// 也可点“手机号+密码登录”直接登录，不走扫码）。
-/// 登录成功后自动关闭。
+/// v7：登录只走“唤起本机 App 确认”——网易、QQ 都是把二维码存相册，再在对应 App 的扫一扫里
+/// 从相册选图确认；手机号+密码登录（v6）与 WKWebView 密码登录（v4–v6）已按用户要求全部删掉；
+/// 不走密码、不走网页、不走 Safari。登录成功后自动关闭。
 struct QRLoginView: View {
     @ObservedObject var loginService: LoginService
     @Environment(\.dismiss) private var dismiss
-    @State private var showWebLogin = false
-    @State private var showPhoneLogin = false
 
     var body: some View {
         NavigationStack {
@@ -32,12 +29,12 @@ struct QRLoginView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     if loginService.source == .qq {
-                        Text("二维码过期会自动换一张，不用着急；同一手机请点“用 QQ 号密码登录”，在 QQ 登录页输 QQ 号密码；也可以用另一台设备的 QQ 扫一扫扫这个二维码。")
+                        Text("二维码过期会自动换一张，不用着急；同一手机点“保存二维码并打开 QQ 音乐 App”，在 QQ 音乐的扫一扫里选相册里的二维码确认；也可以用另一台设备的 QQ 扫一扫扫这个二维码。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     } else {
-                        Text("同一手机点“打开网易云 App 确认登录”，在网易云 App 里点确认；不想扫码就点“手机号+密码登录”直接登录；也可以用另一台设备的网易云扫一扫扫这个二维码。")
+                        Text("同一手机点“保存二维码并打开网易云 App”，在网易云 App 的扫一扫里选相册里的二维码确认；也可以用另一台设备的网易云扫一扫扫这个二维码。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -64,19 +61,15 @@ struct QRLoginView: View {
                 }
                 if case .waitingForScan = loginService.state {
                     if loginService.source == .qq {
-                        Button("用 QQ 号密码登录") {
-                            showWebLogin = true
+                        Button("保存二维码并打开 QQ 音乐 App") {
+                            loginService.saveQRAndOpenQQMusicApp()
                         }
                         .buttonStyle(.borderedProminent)
                     } else {
-                        Button("打开网易云 App 确认登录") {
-                            loginService.openNeteaseAppForLogin()
+                        Button("保存二维码并打开网易云 App") {
+                            loginService.saveQRAndOpenNeteaseApp()
                         }
                         .buttonStyle(.borderedProminent)
-                        Button("手机号+密码登录") {
-                            showPhoneLogin = true
-                        }
-                        .buttonStyle(.bordered)
                     }
                 }
                 if let detail = loginService.statusDetail {
@@ -102,7 +95,13 @@ struct QRLoginView: View {
                     }
                     .buttonStyle(.borderedProminent)
                 }
-                Text("账号密码只在登录那一刻用，不存在 App 里；登录态只存本机 Keychain。")
+                if loginService.source == .qq {
+                    Text("若 QQ 音乐的扫一扫也扫不了相册里的二维码，同机登录需等 QQ SDK 接入（在 open.qq.com 注册应用拿 appid 后开通）。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                Text("同机登录只走本机 App 确认：二维码先存相册，再在对应 App 的扫一扫里从相册选图确认；登录态只存本机 Keychain。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -118,12 +117,6 @@ struct QRLoginView: View {
                         dismiss()
                     }
                 }
-            }
-            .sheet(isPresented: $showWebLogin) {
-                WebLoginView(loginService: loginService)
-            }
-            .sheet(isPresented: $showPhoneLogin) {
-                PhoneLoginView(loginService: loginService)
             }
             .onChange(of: loginService.state) { _, newState in
                 if newState == .success {
