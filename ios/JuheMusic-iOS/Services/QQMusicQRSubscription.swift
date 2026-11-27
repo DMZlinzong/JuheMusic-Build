@@ -7,6 +7,9 @@ import Foundation
 /// v18：事件类型在 MQTT v5 用户属性 "type" 里（安卓 smali 核实），之前
 /// 一律当“已扫码”处理，导致 loginFailed/canceled/timeout 推送也被误读成
 /// 已扫码、卡到 5 分钟超时。见 V18-NOTES.md Step 0。
+/// v19：v18 真机确认后仍卡“已扫码”——修正 parseUserProperties 跳表
+/// （v18 多处错分类/漏项会把 type 静默丢掉）+ onDebug 把每条推送打到
+/// 扫码页 + payload 完整 cookies 先于 type 分流认账。见 V19-NOTES.md。
 /// v14（本机实测 + smali 核实）：CONNACK 原因码 0x9C（Server unavailable）/0x9D
 /// （Server moved）是该端点的固定行为——首次连接必被重定向。安卓 `connect()`
 /// 对这两码**重试连接最多 3 次**才成功；iOS 之前把任意非零 CONNACK 都当
@@ -45,6 +48,8 @@ final class QQMusicQRSubscription {
     /// 连接并等待授权。onScanned 只在收到 type=scanned 的推送时回调。
     /// 超时未授权抛 SubscriptionError.timedOut；连接/订阅失败抛对应错误；
     /// 服务端拒绝确认（type=loginFailed）抛 authorizationFailed。
+    /// v19：新增可选 onDebug 诊断回调——订阅成功与每条 PUBLISH 都回一行摘要
+    /// （见 run()），LoginService 把它显示在扫码页上，定位“确认后没反应”。
     /// v14：CONNACK 0x9C/0x9D 时按安卓原样重试连接最多 3 次（每次换一条新
     /// WebSocket——非零 CONNACK 后服务端会断开连接，旧 socket 不能复用）。
     /// v15 加固（录屏：码出来后等授权时闪退，根因未定位，见 V15-NOTES.md Step 0）：
@@ -52,7 +57,8 @@ final class QQMusicQRSubscription {
     /// 避免新旧 socket 重叠；取消时抛 CancellationError，不拿旧 lastError 顶替。
     func waitForAuthorization(
         qrcodeID: String, timeout: TimeInterval,
-        onScanned: @escaping () -> Void
+        onScanned: @escaping () -> Void,
+        onDebug: ((String) -> Void)? = nil
     ) async throws -> Authorization {
         var lastError: Error = SubscriptionError.connectFailed
         // 安卓 connect()：attempt 从 1 数到 3，0x9C/0x9D 时继续，否则抛错。
@@ -65,7 +71,7 @@ final class QQMusicQRSubscription {
             }
             do {
                 return try await waitForAuthorizationOnce(
-                    qrcodeID: qrcodeID, timeout: timeout, onScanned: onScanned)
+                    qrcodeID: qrcodeID, timeout: timeout, onScanned: onScanned, onDebug: onDebug)
             } catch SubscriptionError.useAnotherServer {
                 lastError = SubscriptionError.connectFailed
             } catch SubscriptionError.serverMoved {
@@ -79,7 +85,8 @@ final class QQMusicQRSubscription {
     /// 一次连接尝试（建一条新 WebSocket → CONNECT → SUBSCRIBE → 等 PUBLISH）。
     private func waitForAuthorizationOnce(
         qrcodeID: String, timeout: TimeInterval,
-        onScanned: @escaping () -> Void
+        onScanned: @escaping () -> Void,
+        onDebug: ((String) -> Void)? = nil
     ) async throws -> Authorization {
         guard let wsURL = URL(string: "wss://mu.y.qq.com:443/ws/handshake") else {
             throw SubscriptionError.connectFailed
@@ -94,7 +101,7 @@ final class QQMusicQRSubscription {
         return try await withTaskCancellationHandler {
             try await withThrowingTaskGroup(of: Authorization.self) { group in
                 group.addTask {
-                    try await self.run(socket: socket, qrcodeID: qrcodeID, onScanned: onScanned)
+                    try await self.run(socket: socket, qrcodeID: qrcodeID, onScanned: onScanned, onDebug: onDebug)
                 }
                 group.addTask {
                     try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
@@ -113,7 +120,8 @@ final class QQMusicQRSubscription {
 
     private func run(
         socket: URLSessionWebSocketTask, qrcodeID: String,
-        onScanned: @escaping () -> Void
+        onScanned: @escaping () -> Void,
+        onDebug: ((String) -> Void)? = nil
     ) async throws -> Authorization {
         rxBuffer = Data()
         let topic = "management.qrcode_login/\(qrcodeID)"
@@ -137,6 +145,8 @@ final class QQMusicQRSubscription {
         try await socket.send(.data(Self.buildSUBSCRIBE(packetId: 1, topic: topic)))
         let suback = try await nextPacket(socket: socket)
         guard Self.isSubackSuccess(suback) else { throw SubscriptionError.subscribeFailed }
+        // v19 诊断：订阅成功先回一行，之后每条 PUBLISH 回一行摘要。
+        onDebug?("已订阅，等待推送")
         // PING 保活（Keep Alive 45 秒，每 30 秒发一次）。
         let pingTask = Task {
             while !Task.isCancelled {
@@ -150,14 +160,24 @@ final class QQMusicQRSubscription {
         // v18：事件类型在 MQTT v5 用户属性 "type" 里（安卓 smali 核实），不在 payload：
         // "cookies" → 授权；"scanned" → 已扫码；"loginFailed" → 授权失败；
         // "canceled"/"timeout" → 换码；无 type → 整条忽略（安卓同款）。
+        // v19：每条 PUBLISH 先经 onDebug 回一行摘要（编号/type/长度/payload 前 80 字），
+        // 再走 type 分流；分流之前先做稳健性预检——payload 能解析出完整 cookies
+        // 授权就直接返回（偏离安卓，理由见 V19-NOTES.md Step 4）。
+        var publishCount = 0
         while true {
             try Task.checkCancellation()
             let packet = try await nextPacket(socket: socket)
             guard let publish = Self.parsePUBLISH(packet) else { continue }
-            switch publish.userProperties["type"] {
+            publishCount += 1
+            let typeValue = publish.userProperties["type"]
+            let preview = String(String(decoding: publish.payload, as: UTF8.self).prefix(80))
+            onDebug?("推送#\(publishCount) type=\(typeValue ?? "无") 长度=\(publish.payload.count) \(preview)")
+            // v19 稳健性：完整 cookies payload 只会在真授权时到达，先于 type 分流认账。
+            if let auth = Self.parseAuthorizationPayload(publish.payload) { return auth }
+            switch typeValue {
             case "cookies":
-                // 只有 cookies 事件才解析授权；解析失败也不当已扫码，继续等。
-                if let auth = Self.parseAuthorizationPayload(publish.payload) { return auth }
+                // type 说是 cookies、但 payload 没解析出授权（不完整）：不当已扫码，继续等。
+                break
             case "scanned":
                 onScanned()
             case "loginFailed":
@@ -322,10 +342,12 @@ final class QQMusicQRSubscription {
     }
 
     /// 解析 MQTT v5 属性段，返回其中的用户属性（key → value）。
-    /// v18：属性标识符按 OASIS MQTT 5.0 Table 2-4 跳过（0x26 用户属性是 UTF-8 键值对；
-    /// 0x15 鉴权方式是 UTF-8 字符串，与 buildCONNECT 的用法一致）。
+    /// v19：跳表按 OASIS MQTT 5.0 Table 2-4 修正——v18 有多处错分类
+    /// （0x1F 误作 UTF-8、0x24 误作 1 字节、0x22/0x23 误作 2 字节、0x27 误作
+    /// 4 字节）且漏了 0x1D（Reason String）与 0x20；遇到这些标识符会提前
+    /// 放弃解析、返回残缺字典，若它们排在 0x26 type 之前，type 就被静默
+    /// 丢掉、报文被当“无 type”忽略（v18 确认后仍卡“已扫码”的嫌疑之一）。
     /// 未知标识符或长度不足时放弃解析、返回已收集的，不让整条报文失败。
-    /// PUBLISH 能带的属性只有 0x01/0x02/0x03/0x08/0x09/0x0B/0x26，其余分支为求稳妥。
     private static func parseUserProperties(_ reader: inout ByteReader, length propsLen: Int) -> [String: String] {
         guard let propsData = reader.bytes(propsLen) else { return [:] }
         var propsReader = ByteReader(data: propsData)
@@ -336,18 +358,18 @@ final class QQMusicQRSubscription {
             case 0x26: // 用户属性：UTF-8 键 + UTF-8 值。
                 guard let key = propsReader.utf8(), let value = propsReader.utf8() else { return result }
                 result[key] = value
-            case 0x01, 0x17, 0x19, 0x24, 0x25, 0x28, 0x29, 0x2A: // 1 字节。
+            case 0x01, 0x17, 0x19, 0x22, 0x23, 0x25, 0x27, 0x28: // Byte（1 字节）。
                 guard propsReader.byte() != nil else { return result }
-            case 0x13, 0x21, 0x22, 0x23: // 2 字节整数。
+            case 0x13, 0x1F, 0x20, 0x21: // Two Byte Integer（2 字节）。
                 guard propsReader.uint16() != nil else { return result }
-            case 0x02, 0x11, 0x18, 0x27: // 4 字节整数。
+            case 0x02, 0x11, 0x18, 0x24: // Four Byte Integer（4 字节）。
                 guard propsReader.bytes(4) != nil else { return result }
-            case 0x0B: // 变长整数（订阅标识符）。
+            case 0x0B: // Variable Byte Integer（变长整数，订阅标识符）。
                 guard propsReader.varInt() != nil else { return result }
-            case 0x03, 0x08, 0x12, 0x15, 0x1A, 0x1C, 0x1F: // UTF-8 字符串。
+            case 0x03, 0x08, 0x12, 0x15, 0x1A, 0x1C, 0x1D: // UTF-8 Encoded String。
                 guard propsReader.utf8() != nil else { return result }
-            case 0x09, 0x16: // 二进制数据（2 字节长度 + 内容）。
-                guard let len = propsReader.uint16(), propsReader.bytes(Int(len)) != nil else { return result }
+            case 0x09, 0x16: // Binary Data（变长长度 + 内容）。
+                guard let len = propsReader.varInt(), propsReader.bytes(len) != nil else { return result }
             default:
                 return result
             }
