@@ -48,28 +48,59 @@ struct JuheMusicApp: App {
 
 /// 根视图：三个 Tab（首页 / 下载 / 设置）+ 底部迷你播放条。
 /// iPhone 与 iPad 共用同一套 Tab 结构；各页内部按 horizontalSizeClass 自适应。
-/// v13：迷你条放在每个 tab 页的底部 inset 里（不是 TabView 上、不是 VStack 底部），
-/// 这样它落在 tab bar 上方、tab bar 贴底。原因见 V13-NOTES.md Step 0：
-/// TabView 给每页的安全区已扣掉 tab bar 高度，页的底部 inset 自然在 tab bar 之上；
-/// 而 v11 把 inset 直接挂 TabView 上会盖住 tab bar，v12 的 VStack 则把播放条放到了 tab bar 下方。
+/// v14：系统 tab bar 是悬浮胶囊（iOS 27.3），safeAreaInset 不管挂 TabView 还是挂
+/// 每页根视图都会与播放条重叠（v11/v13 两次实证），VStack 则是播放条在 tab bar
+/// 下方（v12）。所以不用系统 tab bar：TabView 保留（各页 NavigationStack 状态
+/// 不丢）但用 .toolbar(.hidden, for: .tabBar) 藏掉它，底部改成 VStack 里的确定性
+/// 布局——内容 → MiniPlayerBar → 自定义 tab 行。三段全是普通顺序排列，零重叠
+/// 可能；tab 行贴底可点；无歌时 MiniPlayerBar 是 EmptyView（零高度）。
 struct ContentView: View {
     @EnvironmentObject private var playback: PlaybackService
     @State private var showPlayer = false
+    @State private var selectedTab = 0
 
     var body: some View {
-        TabView {
-            HomeView()
-                .safeAreaInset(edge: .bottom) { MiniPlayerBar(showPlayer: $showPlayer) }
-                .tabItem { Label("首页", systemImage: "house") }
-            DownloadsView()
-                .safeAreaInset(edge: .bottom) { MiniPlayerBar(showPlayer: $showPlayer) }
-                .tabItem { Label("下载", systemImage: "arrow.down.circle") }
-            SettingsView()
-                .safeAreaInset(edge: .bottom) { MiniPlayerBar(showPlayer: $showPlayer) }
-                .tabItem { Label("设置", systemImage: "gearshape") }
+        VStack(spacing: 0) {
+            TabView(selection: $selectedTab) {
+                HomeView()
+                    .tag(0)
+                DownloadsView()
+                    .tag(1)
+                SettingsView()
+                    .tag(2)
+            }
+            .toolbar(.hidden, for: .tabBar)
+            // 迷你条直接在 tab 行上方；无歌时零高度。
+            MiniPlayerBar(showPlayer: $showPlayer)
+            // 自定义 tab 行：贴底，三段按钮切 tab。
+            customTabBar
         }
         .fullScreenCover(isPresented: $showPlayer) {
             PlayerView()
         }
+    }
+
+    private var customTabBar: some View {
+        HStack(spacing: 0) {
+            tabButton(title: "首页", systemImage: "house", index: 0)
+            tabButton(title: "下载", systemImage: "arrow.down.circle", index: 1)
+            tabButton(title: "设置", systemImage: "gearshape", index: 2)
+        }
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
+    }
+
+    private func tabButton(title: String, systemImage: String, index: Int) -> some View {
+        Button { selectedTab = index } label: {
+            VStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.title3)
+                Text(title)
+                    .font(.caption2)
+            }
+            .frame(maxWidth: .infinity)
+            .foregroundStyle(selectedTab == index ? Color.accentColor : .secondary)
+        }
+        .buttonStyle(.plain)
     }
 }
