@@ -320,10 +320,15 @@ enum SourceEndpoints {
     /// POST musicu.fcg 裸 URL（无 query 参数）；comm 为登录专用（ct 23 / cv 0 / v 7658 +
     /// QIMEI36 + uid "0"），与播放用的 QQDevice.comm 不同；不带 Cookie（未登录）。
     /// 响应 req_0.data：qrcodeID（非空、不含 /+#）与 qrcode（data:image/png;base64,…，逗号后解码即码图）。
+    /// v13：请求体键名必须是 "music.login.LoginServer.CreateQRCode"（安卓 cgi 的
+    /// module + "." + method，smali ~7506 核实）。v11 用的 req_0 是播放接口的键名，
+    /// 登录模块不认——服务端拒单或回包不在 req_0 下，解析失败后静默兜底 ptlogin，
+    /// 用户看到的始终是 ptlogin 码（QQ 音乐一扫就跳 QQ 下载页）。响应解析见
+    /// LoginService.parseMusicQRCreateResponse（先按本键名、再兼容 req_0）。
     static func qqMusicQRCreateRequest() throws -> URLRequest {
         let body: [String: Any] = [
             "comm": qqLoginComm(tmeLoginType: nil),
-            "req_0": [
+            "music.login.LoginServer.CreateQRCode": [
                 "module": "music.login.LoginServer",
                 "method": "CreateQRCode",
                 "param": [
@@ -342,10 +347,12 @@ enum SourceEndpoints {
     /// comm 在登录 comm 基础上加 tmeLoginType 6。响应 req_0.data 即 DirectCredential 字段
     ///（musicid / musickey / encryptUin / loginType / openid / refresh_token / access_token /
     /// expired_at / unionid / refresh_key），见 LoginService.qqMusicQRLogin。
+    /// v13：请求体键名同 CreateQRCode，改成 "music.login.LoginServer.Login"（安卓 cgi
+    /// 的 module + "." + method，~11417 核实；v11 的 req_0 是播放接口的键名）。
     static func qqMusicQRLoginRequest(musicId: Int64, qrCodeID: String, token: String) throws -> URLRequest {
         let body: [String: Any] = [
             "comm": qqLoginComm(tmeLoginType: 6),
-            "req_0": [
+            "music.login.LoginServer.Login": [
                 "module": "music.login.LoginServer",
                 "method": "Login",
                 "param": [
