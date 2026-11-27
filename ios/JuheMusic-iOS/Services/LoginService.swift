@@ -79,38 +79,84 @@ final class LoginService: NSObject, ObservableObject {
         }
     }
 
-    /// 同机登录：把当前二维码存到相册，再拉起 QQ App；用户在 QQ 扫一扫里选【相册】扫这张图即可完成登录。
-    /// 直跳说明：QQ 二维码编码的是 txz.qq.com 短链，该域名没有 Universal Link（无 AASA 文件），
-    /// 直接 open 只会进 Safari → QQ 下载页（用户已验证）；QQ 也没有公开的、能带 ptlogin2 key
-    /// 拉起授权页的 Scheme 路径，QQ SDK 一键登录要接 TencentOpenAPI + 在 open.qq.com 注册，
-    /// v3 做不了。所以用“存图 + 拉起 QQ + 相册扫码”这条真实可行的路，不编一个假的深链。
-    func saveQRAndOpenQQ() {
-        guard case .waitingForScan(let image, _) = state else { return }
-        UIImageWriteToSavedPhotosAlbum(
-            image, self,
-            #selector(qrSaveFinished(_:didFinishSavingWithError:contextInfo:)), nil
-        )
-    }
+    /// QQ 网页账号登录页（xlogin）。s_url 为登录成功后的跳转地址，用于检测登录完成。
+    /// 参数与扫码流程一致（appid 716027609、daid 383、pt_3rd_aid 100497308）。
+    static let qqWebLoginURL: URL = {
+        var components = URLComponents(string: "https://xui.ptlogin2.qq.com/cgi-bin/xlogin")!
+        components.queryItems = [
+            URLQueryItem(name: "appid", value: "716027609"),
+            URLQueryItem(name: "daid", value: "383"),
+            URLQueryItem(name: "style", value: "40"),
+            URLQueryItem(name: "s_url", value: "https://graph.qq.com/oauth2.0/login_jump"),
+            URLQueryItem(name: "u1", value: "https://graph.qq.com/oauth2.0/login_jump"),
+            URLQueryItem(name: "pt_3rd_aid", value: "100497308"),
+            URLQueryItem(name: "low_login", value: "0"),
+            URLQueryItem(name: "ptlang", value: "2052"),
+            URLQueryItem(name: "pt_uistyle", value: "40"),
+        ]
+        return components.url!
+    }()
 
-    @objc private func qrSaveFinished(
-        _ image: UIImage, didFinishSavingWithError error: Error?, contextInfo: UnsafeRawPointer
-    ) {
-        if error != nil {
+    /// 网易同机登录：在网易云 App 里打开本次登录的确认页（轮询继续跑，确认后自动进登录成功）。
+    /// 优先用网易自己的 cloudmusic://open?url=（网易技术团队文档中的站内打开方式），
+    /// 打不开则退到 orpheus://（只打开 App）。music.163.com/login 不在网易 Universal Link
+    /// 覆盖范围（AASA 只含 /m/applink*），直接 open 只会进 Safari，所以不用 open(登录链接)。
+    func openNeteaseAppForLogin() {
+        guard source == .netease, case .waitingForScan(_, let key) = state else { return }
+        let loginURLString = "https://music.163.com/login?codekey=\(key)"
+        guard let encoded = loginURLString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let cloudURL = URL(string: "cloudmusic://open?url=\(encoded)") else { return }
+        if UIApplication.shared.canOpenURL(cloudURL) {
+            UIApplication.shared.open(cloudURL)
             Task { @MainActor in
-                self.sameDeviceNote = "保存二维码失败，请检查相册权限后重试。"
+                self.sameDeviceNote = "正在打开网易云 App，请在里面点确认登录。"
             }
-            return
-        }
-        if let qqURL = URL(string: "mqq://"), UIApplication.shared.canOpenURL(qqURL) {
-            UIApplication.shared.open(qqURL)
+        } else if let orpheusURL = URL(string: "orpheus://"),
+                  UIApplication.shared.canOpenURL(orpheusURL) {
+            UIApplication.shared.open(orpheusURL)
             Task { @MainActor in
-                self.sameDeviceNote = "二维码已存到相册，正在打开 QQ；在 QQ 扫一扫里选【相册】扫这张图即可。"
+                self.sameDeviceNote = "已打开网易云 App，请在里面确认登录；若找不到确认页，可用另一台设备的网易云扫一扫扫这个二维码。"
             }
         } else {
             Task { @MainActor in
-                self.sameDeviceNote = "二维码已存到相册，请打开 QQ，在扫一扫里选【相册】扫这张图即可。"
+                self.sameDeviceNote = "没找到网易云 App，请用另一台设备的网易云扫一扫扫这个二维码。"
             }
         }
+    }
+
+    /// QQ 网页账号登录完成：把 WKWebView 读到的 Cookie 收进罐子，再走一次 check_sig 补齐，
+    /// 然后按扫码登录同样的格式存会话。密码只在 QQ 登录页内输入，App 不读密码。
+    func finishWebLogin(cookies: [String: String]) async {
+        for (name, value) in cookies {
+            cookieJar[name] = value
+        }
+        let uin = cookieJar["uin"] ?? ""
+        if let checkURL = Self.qqCheckSigURL(uin: uin) {
+            var checkRequest = URLRequest(url: checkURL)
+            checkRequest.setValue(QQDevice.userAgent, forHTTPHeaderField: "User-Agent")
+            if let (_, checkResponse) = try? await urlSession.data(for: checkRequest),
+               let http = checkResponse as? HTTPURLResponse {
+                captureCookies(from: http)
+            }
+        }
+        await qqSaveSession(nickname: nil)
+    }
+
+    /// 按 cookieJar 里的 Cookie 存 QQ 会话（扫码与网页登录共用）。
+    private func qqSaveSession(nickname: String?) async {
+        let accountID = cookieJar["uin"] ?? ""
+        guard !accountID.isEmpty else {
+            return fail("登录成功，但没拿到账号信息，请重试")
+        }
+        let credential = Self.cookieHeader(from: cookieJar)
+        let session = MusicSession(
+            source: .qq, accountID: accountID, server: nil,
+            provider: "qqmusic", revision: 0,
+            credential: credential.isEmpty ? nil : credential,
+            expiresAt: nil, displayName: nickname
+        )
+        sessionStore.save(session)
+        await MainActor.run { self.state = .success }
     }
 
     // MARK: - QQ：ptlogin2 扫码
@@ -118,7 +164,7 @@ final class LoginService: NSObject, ObservableObject {
     /// ptqrshow 取二维码图 + qrsig → 轮询 ptqrlogin → 成功后跟跳转、check_sig，收 Cookie。
     /// 参数全部按 QqDirectMusicClient.smali 核实；ptqrlogin 本机实测曾被网关 403，真机待验证。
     /// v3：二维码过期后自动刷新（不再停在“已过期”让用户点重试），单次轮询失败只当网络抖动、
-    /// 连续 5 次失败才报失败；同机登录见 saveQRAndOpenQQ()。
+    /// 连续 5 次失败才报失败；同机登录见扫码页的“用 QQ 号密码登录”（网页账号登录，v4）。
     private func qqLoginFlow() async {
         // 外层：二维码过期自动刷新，最多 6 张码（约 18 分钟有效窗口）。
         for _ in 0..<6 {
@@ -283,19 +329,7 @@ final class LoginService: NSObject, ObservableObject {
                 captureCookies(from: http)
             }
         }
-        let accountID = cookieJar["uin"] ?? ""
-        guard !accountID.isEmpty else {
-            return fail("登录成功，但没拿到账号信息，请重试")
-        }
-        let credential = Self.cookieHeader(from: cookieJar)
-        let session = MusicSession(
-            source: .qq, accountID: accountID, server: nil,
-            provider: "qqmusic", revision: 0,
-            credential: credential.isEmpty ? nil : credential,
-            expiresAt: nil, displayName: nickname
-        )
-        sessionStore.save(session)
-        await MainActor.run { self.state = .success }
+        await qqSaveSession(nickname: nickname)
     }
 
     static func qqCheckSigURL(uin: String) -> URL? {
@@ -320,20 +354,20 @@ final class LoginService: NSObject, ObservableObject {
 
     // MARK: - 网易：官方直连扫码
 
-    /// 官方直连扫码：GET /api/login/qrcode/unikey 取 key → 本地生成二维码 → 轮询
-    /// GET /api/login/qrcode/client/login（code：800 过期 / 801 等扫码 / 802 已扫待确认 / 803 成功）。
-    /// v3 改动：不再走中继 ncmbind（中继该命名空间整体 401“未登录”，且登录接口不允许通用转发）；
-    /// 安卓侧登录本来就是官方直连（NeteaseGateway 把 ncmbind/qr/key 映射到 /api/login/qrcode/unikey）。
-    /// 两接口本机实测均可用（纯 GET，无需加密）。
+    /// 官方直连扫码：POST /api/login/qrcode/unikey 取 key → 本地生成二维码 → 轮询
+    /// POST /api/login/qrcode/client/login（code：800 过期 / 801 等扫码 / 802 已扫待确认 / 803 成功）。
+    /// v4 改动：改走新版接口 interface.music.163.com + type=3（POST 表单）。
+    /// 旧 music.163.com + type=1 已被网易风控，扫码/确认后返回 -462/8821 而不是 803，
+    /// v3 的轮询把这些码静默吞掉导致一直卡加载页。两接口本机实测均可用。
     private func neteaseLoginFlow() async {
-        // 1. 取 key（官方接口）。
-        let timestamp = Int(Date().timeIntervalSince1970 * 1000)
-        guard let keyURL = URL(string: "https://music.163.com/api/login/qrcode/unikey?type=1&timestamp=\(timestamp)") else {
-            return fail("网易云服务不可用，请重试")
-        }
+        // 1. 取 key（新版官方接口）。
         let key: String
         do {
-            let (data, response) = try await urlSession.data(from: keyURL)
+            var keyRequest = URLRequest(url: URL(string: "https://interface.music.163.com/api/login/qrcode/unikey")!)
+            keyRequest.httpMethod = "POST"
+            keyRequest.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            keyRequest.httpBody = "type=3".data(using: .utf8)
+            let (data, response) = try await urlSession.data(for: keyRequest)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   (json["code"] as? Int) == 200,
@@ -351,17 +385,17 @@ final class LoginService: NSObject, ObservableObject {
         }
         await MainActor.run { self.state = .waitingForScan(image: qrImage, key: key) }
 
-        // 3. 轮询 client/login。
+        // 3. 轮询 client/login（新版接口 + type=3）。
         for _ in 0..<90 {
             if Task.isCancelled { return }
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             if Task.isCancelled { return }
-            let pollTimestamp = Int(Date().timeIntervalSince1970 * 1000)
-            guard let url = URL(string: "https://music.163.com/api/login/qrcode/client/login?key=\(key)&type=1&timestamp=\(pollTimestamp)") else {
-                return fail("登录暂时不可用，请重试")
-            }
             do {
-                let (data, response) = try await urlSession.data(from: url)
+                var pollRequest = URLRequest(url: URL(string: "https://interface.music.163.com/api/login/qrcode/client/login")!)
+                pollRequest.httpMethod = "POST"
+                pollRequest.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                pollRequest.httpBody = "key=\(key)&type=3".data(using: .utf8)
+                let (data, response) = try await urlSession.data(for: pollRequest)
                 guard let http = response as? HTTPURLResponse,
                       (200..<300).contains(http.statusCode) else {
                     continue
@@ -400,6 +434,9 @@ final class LoginService: NSObject, ObservableObject {
                 case 800:
                     await MainActor.run { self.state = .expired }
                     return
+                case -462, 8810, 8821:
+                    // 风控：网易要求完成验证或换登录方式。不要再静默轮询，给用户明确提示。
+                    return fail("网易要求完成验证，请换个网络重试，或改用账号登录")
                 default:
                     continue
                 }
