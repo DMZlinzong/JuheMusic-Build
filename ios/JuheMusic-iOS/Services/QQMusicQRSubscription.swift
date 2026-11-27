@@ -35,7 +35,10 @@ final class QQMusicQRSubscription {
         qrcodeID: String, timeout: TimeInterval,
         onScanned: @escaping () -> Void
     ) async throws -> Authorization {
-        var request = URLRequest(url: URL(string: "wss://mu.y.qq.com:443/ws/handshake")!)
+        guard let wsURL = URL(string: "wss://mu.y.qq.com:443/ws/handshake") else {
+            throw SubscriptionError.connectFailed
+        }
+        var request = URLRequest(url: wsURL)
         request.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
         request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
