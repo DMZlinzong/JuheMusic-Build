@@ -37,8 +37,6 @@ SWIFT_SOURCES = [
     "JuheMusic-iOS/Views/DownloadsView.swift",
     "JuheMusic-iOS/Views/SettingsView.swift",
     "JuheMusic-iOS/Views/QRLoginView.swift",
-    "JuheMusic-iOS/Views/WebLoginView.swift",
-    "JuheMusic-iOS/Views/PhoneLoginView.swift",
     "JuheMusic-iOS/Views/DownloadOptionsSheet.swift",
 ]
 
