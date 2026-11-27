@@ -456,8 +456,13 @@ enum SourceEndpoints {
     ) throws -> URLRequest {
         var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
         let basePath = components?.path ?? ""
-        let joined = path.isEmpty ? basePath : (basePath as NSString)
+        // v14：QQ 基址 https://c.y.qq.com 没有路径，basePath 为 ""，appendingPathComponent
+        // 得 "soso/fcgi-bin/client_search_cp"（无前导 "/"），URLComponents.url 为 nil →
+        // 抛“无法构造请求地址”。网易中继基址带路径 /cm 所以没事。带 host 的 URL 路径
+        // 必须以 "/" 开头，拼好后统一补齐（空路径时补成 "/"）。
+        var joined = path.isEmpty ? basePath : (basePath as NSString)
             .appendingPathComponent(path)
+        if !joined.hasPrefix("/") { joined = "/" + joined }
         components?.path = joined
         components?.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
         guard let url = components?.url else {
