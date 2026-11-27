@@ -375,8 +375,8 @@ enum SourceEndpoints {
         if tmeLoginType == nil {
             comm["ct"] = 23
             comm["cv"] = 0
-        } else {
-            comm["tmeLoginType"] = tmeLoginType!
+        } else if let loginType = tmeLoginType {
+            comm["tmeLoginType"] = loginType
         }
         return comm
     }
@@ -476,7 +476,7 @@ enum QQDevice {
     /// 32 位 hex 随机 guid（QqDirectMusicClient.randomGuid：abcdef0123456789 字符集）。
     static func randomGUID() -> String {
         let hex = "abcdef0123456789"
-        return String((0..<32).map { _ in hex.randomElement()! })
+        return String((0..<32).map { _ in hex.randomElement() ?? "a" })
     }
 
     /// musicu.fcg 的 comm 对象（安卓侧固定设备指纹 + uin）。
