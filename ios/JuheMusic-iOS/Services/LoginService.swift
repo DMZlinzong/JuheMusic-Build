@@ -494,8 +494,10 @@ final class LoginService: NSObject, ObservableObject {
     /// （unikey 返 200、轮询返 801）。deviceId 与 Cookie 罐全程共用同一份（R3）。
     /// 流程：POST /eapi/login/qrcode/unikey 取 key → 本地生成二维码 → 轮询
     /// POST /eapi/login/qrcode/client/login（code：800 过期 / 801 等扫码 / 802 已扫待确认 / 803 成功）。
-    /// v6 的外层自动刷新（最多 6 张码）与单张码 150 次轮询保留；-462/8821 不再静默吞掉，
-    /// 失败信息里写清第几次轮询、有没有到过 802（R4）。
+    /// v9：-462/8810/8821 不再 fail（安卓 NeteaseGateway.binding 原样返回 code，只在 803 时
+    /// acceptLogin；风控只是“要求完成验证”，不是终局错误）。轮询继续跑满 150 次，用户在网易云
+    /// 音乐里点确认并完成验证后会返 803；R4 诊断（首次出现时的轮询次数与是否到过 802）写进
+    /// statusDetail。外层自动刷新（最多 6 张码）与单张码 150 次轮询保留。
     private func neteaseLoginFlow() async {
         let deviceId = NeteaseDeviceID.current()
         for _ in 0..<6 {
@@ -533,6 +535,7 @@ final class LoginService: NSObject, ObservableObject {
 
             // 3. 轮询 client/login（EAPI；单张码最多 150 次 ≈ 5 分钟，给相册交接留足时间）。
             var sawScanned = false
+            var riskControlNote: String? = nil
             pollLoop: for pollIndex in 0..<150 {
                 if Task.isCancelled { return }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -590,8 +593,16 @@ final class LoginService: NSObject, ObservableObject {
                         // 二维码过期：跳出内层，外层自动取新码继续。
                         break pollLoop
                     case -462, 8810, 8821:
-                        // 风控：网易要求完成验证。写清第几次轮询、有没有到过 802（R4），方便定位。
-                        return fail("网易要求完成验证（第 \(pollIndex + 1) 次轮询，\(sawScanned ? "已扫码待确认" : "未扫码")）")
+                        // v9：风控不是终局错误，不 fail，继续轮询。用户在网易云音乐里点确认并
+                        // 完成验证后，轮询会返 803 成功。R4：首次出现时记下轮询次数与是否到过 802。
+                        if riskControlNote == nil {
+                            riskControlNote = "（第 \(pollIndex + 1) 次轮询，\(sawScanned ? "已扫码待确认" : "未扫码")）"
+                        }
+                        await MainActor.run {
+                            if sawScanned { self.state = .scanned }
+                            self.statusDetail = "网易要求完成验证，请在网易云音乐里点确认并完成验证\(riskControlNote ?? "")"
+                        }
+                        continue
                     default:
                         continue
                     }
