@@ -379,7 +379,11 @@ final class LoginService: NSObject, ObservableObject {
                 }
                 if musicQRFailedEarly { break }
             } catch {
-                continue
+                // 握手抛非 SubscriptionError（如网络层 URLError）：这条路在本机走不通，
+                // 直接兜底 ptlogin，不再换码重试烧码；取消时外层会 return。
+                if Task.isCancelled { return }
+                musicQRFailedEarly = true
+                break
             }
         }
         if Task.isCancelled { return }
@@ -459,9 +463,11 @@ final class LoginService: NSObject, ObservableObject {
         for _ in 0..<6 {
             if Task.isCancelled { return }
             // 1. 取码：返回 PNG 二维码 + qrsig Cookie。
-            let qrshowURL = URL(string:
+            guard let qrshowURL = URL(string:
                 "https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&e=2&l=M&s=3&d=72&v=4&t=0.\(Int.random(in: 100_000...999_999))"
-            )!
+            ) else {
+                return fail("二维码获取失败，请重试")
+            }
             let qrData: Data
             do {
                 let (data, response) = try await urlSession.data(from: qrshowURL)
@@ -536,7 +542,9 @@ final class LoginService: NSObject, ObservableObject {
 
     /// 一次 ptqrlogin 轮询。响应形如 ptuiCB('66','0','','0','...','')。
     private func qqPollOnce(token: Int) async -> QRPollResult {
-        var components = URLComponents(string: "https://ssl.ptlogin2.qq.com/ptqrlogin")!
+        guard var components = URLComponents(string: "https://ssl.ptlogin2.qq.com/ptqrlogin") else {
+            return .failed("登录暂时不可用，请重试")
+        }
         let timestamp = Int(Date().timeIntervalSince1970 * 1000)
         components.queryItems = [
             URLQueryItem(name: "u1", value: "https://graph.qq.com/oauth2.0/login_jump"),
