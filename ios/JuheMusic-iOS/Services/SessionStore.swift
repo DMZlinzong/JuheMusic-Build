@@ -64,13 +64,26 @@ final class SessionStore: ObservableObject {
     }
 
     func save(_ session: MusicSession) {
-        sessions[session.source] = session
+        // v14：sessions 是 @Published Dictionary，之前 save 由登录任务在后台线程调
+        // （LoginService.qqSaveSession / neteaseFinishLogin），与主线程的读（播歌/
+        // 设置页）及 clear 写竞态，且后台线程触发 @Published 是 SwiftUI 明文禁止
+        // 的——与 v13 的 cookieJar 同类竞态，间歇闪退的确定候选。改动只走 MainActor，
+        // Keychain 读写本身线程安全，留在原地。
         saveToKeychain(session)
+        if Thread.isMainThread {
+            sessions[session.source] = session
+        } else {
+            Task { @MainActor [weak self] in self?.sessions[session.source] = session }
+        }
     }
 
     func clear(_ source: MusicSource) {
-        sessions[source] = nil
         deleteFromKeychain(source: source)
+        if Thread.isMainThread {
+            sessions[source] = nil
+        } else {
+            Task { @MainActor [weak self] in self?.sessions[source] = nil }
+        }
     }
 
     // MARK: - Keychain
