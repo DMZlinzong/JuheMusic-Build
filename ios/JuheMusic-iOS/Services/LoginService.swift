@@ -40,6 +40,8 @@ final class LoginService: NSObject, ObservableObject {
     @Published private(set) var source: MusicSource = .qq
     /// 同机登录提示（保存二维码后显示在扫码页）。
     @Published private(set) var sameDeviceNote: String?
+    /// 当前步骤与最近一次失败原因（显示在登录页，方便反馈卡在哪一步）。
+    @Published private(set) var statusDetail: String?
 
     private let sessionStore: SessionStore
     private var pollTask: Task<Void, Never>?
@@ -71,6 +73,7 @@ final class LoginService: NSObject, ObservableObject {
         Task { @MainActor in
             self.state = .loadingKey
             self.sameDeviceNote = nil
+            self.statusDetail = "正在生成二维码…"
         }
         switch source {
         case .qq:
@@ -129,60 +132,18 @@ final class LoginService: NSObject, ObservableObject {
         }
     }
 
-    /// 网易同机登录兜底：在 Safari 里打开本次登录的确认页。确认只认 key，不认在哪确认的；
-    /// Safari 里若没登网易需先登一下，确认后轮询自动进登录成功。
-    func openNeteaseLoginInSafari() {
-        guard source == .netease, case .waitingForScan(_, let key) = state else { return }
-        guard let url = URL(string: "https://music.163.com/login?codekey=\(key)") else { return }
-        UIApplication.shared.open(url)
-        Task { @MainActor in
-            self.sameDeviceNote = "已在 Safari 里打开登录页，请在里面点确认登录，再回来看。"
-        }
-    }
+    /// QQ 同机登录说明（v6）：v5 的 mqqapi://forward/url 已删——网页/内置浏览器里的确认
+    /// 不更新 ptqrlogin 的二维码 token（v5 真机证实：点了确认仍未登录）。QQ 同机只留两条
+    /// 可靠的：① WKWebView 密码登录（见 WebLoginView）；② 摄像头扫另一台设备的二维码。
+    /// QQ SDK 一键登录见下方 QQSDKLogin（需 open.qq.com 注册 + 引 SDK，v6 未做）。
 
-    /// QQ 同机登录：在 QQ 内置浏览器里打开本次登录的确认页（轮询继续跑，确认后自动进登录成功）。
-    /// 用 mqqapi://forward/url（腾讯文档中的 QQ 内部新窗打开），把登录链接 Base64 后传给 QQ。
-    /// 登录链接是二维码编码的 txz 链接，用系统 CIDetector 在 App 内解码当前二维码图取出；
-    /// 解码失败则提示改用 QQ 号密码登录。QQ SDK 一键登录见下方 QQSDKLogin（需 open.qq.com 注册 + 引 SDK，v5 未做）。
-    func openQQAppForLogin() {
-        guard source == .qq, case .waitingForScan(let image, _) = state else { return }
-        guard let loginURLString = Self.decodeQRCode(from: image) else {
-            Task { @MainActor in
-                self.sameDeviceNote = "没能读出登录链接，请点下方“用 QQ 号密码登录”。"
-            }
-            return
-        }
-        let base64 = Data(loginURLString.utf8).base64EncodedString()
-        guard let qqURL = URL(string: "mqqapi://forward/url?url_prefix=\(base64)&version=1&src_type=web"),
-              UIApplication.shared.canOpenURL(qqURL) else {
-            Task { @MainActor in
-                self.sameDeviceNote = "没找到 QQ，请点下方“用 QQ 号密码登录”。"
-            }
-            return
-        }
-        UIApplication.shared.open(qqURL)
-        Task { @MainActor in
-            self.sameDeviceNote = "正在打开 QQ，请在里面点确认登录；确认后自动回来。"
-        }
-    }
-
-    /// 用系统 CIDetector 解码二维码图，取出其中的链接字符串。
-    private static func decodeQRCode(from image: UIImage) -> String? {
-        guard let ciImage = CIImage(image: image) else { return nil }
-        let detector = CIDetector(
-            ofType: CIDetectorTypeQRCode, context: nil,
-            options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
-        )
-        let features = detector?.features(in: ciImage) as? [CIQRCodeFeature]
-        return features?.first?.messageString
-    }
-
-    // MARK: - QQ SDK 一键登录（预留接入点，v5 未接通）
+    // MARK: - QQ SDK 一键登录（预留接入点，v6 未接通）
     // 正统做法：用户在 open.qq.com 注册开发者、建应用，拿 appid → 工程引入 TencentOpenAPI SDK
     // → Info.plist 的 URL Types 加 `tencent<appid>`（如 tencent1104903684），LSApplicationQueriesSchemes
     // 加 mqq、mqqapi、tim 等 → App 入口接 openURL 回调 → 调 TencentOAuth authorize 拿 accessToken/openId。
-    // v5 未做（无 appid，且 SDK 引入要改构建，本机无法验证）；当前同机登录走 mqqapi://forward/url，
-    // 保底走 WKWebView 网页登录。接入时在此处实现 qqSDKLogin()，成功后把 accessToken/openId
+    // v6 未做（无 appid，且 SDK 引入要改构建，本机无法验证）；v5 的 mqqapi://forward/url 已删
+    // （网页确认不更新 ptqrlogin 的二维码 token，真机证实点了确认仍未登录），当前同机登录
+    // 走 WKWebView 网页登录。接入时在此处实现 qqSDKLogin()，成功后把 accessToken/openId
     // 换成 p_skey/uin 会话后调用 qqSaveSession 存会话（与扫码流程同格式）。
 
     /// QQ 网页账号登录完成：把 WKWebView 读到的 Cookie 收进罐子，再走一次 check_sig 补齐，
@@ -253,7 +214,10 @@ final class LoginService: NSObject, ObservableObject {
             guard let qrImage = UIImage(data: qrData) else {
                 return fail("二维码获取失败，请重试")
             }
-            await MainActor.run { self.state = .waitingForScan(image: qrImage, key: qrsig) }
+            await MainActor.run {
+                self.state = .waitingForScan(image: qrImage, key: qrsig)
+                self.statusDetail = "等待扫码（轮询中，二维码过期会自动换一张）…"
+            }
 
             // 2. 轮询 ptqrlogin（每 2 秒一次，单张码最多 90 次 ≈ 3 分钟）。
             var consecutiveFailures = 0
@@ -268,9 +232,13 @@ final class LoginService: NSObject, ObservableObject {
                     continue
                 case .scanned:
                     consecutiveFailures = 0
-                    await MainActor.run { self.state = .scanned }
+                    await MainActor.run {
+                        self.state = .scanned
+                        self.statusDetail = "已扫码，等待在手机上点确认…"
+                    }
                     continue
                 case .success(let redirectURL, let nickname):
+                    await MainActor.run { self.statusDetail = "已确认，正在保存会话…" }
                     await qqFinishLogin(redirectURL: redirectURL, nickname: nickname)
                     return
                 case .expired:
@@ -420,90 +388,104 @@ final class LoginService: NSObject, ObservableObject {
     /// v4 改动：改走新版接口 interface.music.163.com + type=3（POST 表单）。
     /// 旧 music.163.com + type=1 已被网易风控，扫码/确认后返回 -462/8821 而不是 803，
     /// v3 的轮询把这些码静默吞掉导致一直卡加载页。两接口本机实测均可用。
+    /// v6：外层自动刷新（过期/90 次走完后取新 key 继续，最多 6 张码，约 18 分钟窗口），
+    /// 不再 180 秒就死掉；轮询状态写进 statusDetail 显示在登录页。
     private func neteaseLoginFlow() async {
-        // 1. 取 key（新版官方接口）。
-        let key: String
-        do {
-            var keyRequest = URLRequest(url: URL(string: "https://interface.music.163.com/api/login/qrcode/unikey")!)
-            keyRequest.httpMethod = "POST"
-            keyRequest.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-            keyRequest.httpBody = "type=3".data(using: .utf8)
-            let (data, response) = try await urlSession.data(for: keyRequest)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  (json["code"] as? Int) == 200,
-                  let value = json["unikey"] as? String, !value.isEmpty else {
-                return fail("网易云服务不可用，请重试")
-            }
-            key = value
-        } catch {
-            return fail("网络异常，请重试")
-        }
-        // 2. 本地生成二维码（内容与安卓侧一致）。
-        let qrContent = "https://music.163.com/login?codekey=\(key)"
-        guard let qrImage = Self.makeQRCode(from: qrContent) else {
-            return fail("二维码生成失败，请重试")
-        }
-        await MainActor.run { self.state = .waitingForScan(image: qrImage, key: key) }
-
-        // 3. 轮询 client/login（新版接口 + type=3）。
-        for _ in 0..<90 {
+        for _ in 0..<6 {
             if Task.isCancelled { return }
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            if Task.isCancelled { return }
+            // 1. 取 key（新版官方接口）。
+            let key: String
             do {
-                var pollRequest = URLRequest(url: URL(string: "https://interface.music.163.com/api/login/qrcode/client/login")!)
-                pollRequest.httpMethod = "POST"
-                pollRequest.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-                pollRequest.httpBody = "key=\(key)&type=3".data(using: .utf8)
-                let (data, response) = try await urlSession.data(for: pollRequest)
-                guard let http = response as? HTTPURLResponse,
-                      (200..<300).contains(http.statusCode) else {
-                    continue
+                var keyRequest = URLRequest(url: URL(string: "https://interface.music.163.com/api/login/qrcode/unikey")!)
+                keyRequest.httpMethod = "POST"
+                keyRequest.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                keyRequest.httpBody = "type=3".data(using: .utf8)
+                let (data, response) = try await urlSession.data(for: keyRequest)
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      (json["code"] as? Int) == 200,
+                      let value = json["unikey"] as? String, !value.isEmpty else {
+                    return fail("网易云服务不可用，请重试")
                 }
-                // 成功时响应可能带 Set-Cookie（会话凭证），先收下来。
-                captureCookies(from: http)
-                guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let code = json["code"] as? Int else {
-                    continue
-                }
-                switch code {
-                case 803:
-                    // 803 的响应体里也可能直接带 cookie 串（MUSIC_U=…），一并收进罐子。
-                    if let cookieString = json["cookie"] as? String {
-                        for pair in cookieString.components(separatedBy: ";") {
-                            let kv = pair.components(separatedBy: "=")
-                            if kv.count >= 2 {
-                                cookieJar[kv[0].trimmingCharacters(in: .whitespaces)] =
-                                    kv[1...].joined(separator: "=").trimmingCharacters(in: .whitespaces)
+                key = value
+            } catch {
+                return fail("网络异常，请重试")
+            }
+            // 2. 本地生成二维码（内容与安卓侧一致）。
+            let qrContent = "https://music.163.com/login?codekey=\(key)"
+            guard let qrImage = Self.makeQRCode(from: qrContent) else {
+                return fail("二维码生成失败，请重试")
+            }
+            await MainActor.run {
+                self.state = .waitingForScan(image: qrImage, key: key)
+                self.statusDetail = "等待扫码（轮询中）…"
+            }
+
+            // 3. 轮询 client/login（新版接口 + type=3）。
+            pollLoop: for _ in 0..<90 {
+                if Task.isCancelled { return }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if Task.isCancelled { return }
+                do {
+                    var pollRequest = URLRequest(url: URL(string: "https://interface.music.163.com/api/login/qrcode/client/login")!)
+                    pollRequest.httpMethod = "POST"
+                    pollRequest.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                    pollRequest.httpBody = "key=\(key)&type=3".data(using: .utf8)
+                    let (data, response) = try await urlSession.data(for: pollRequest)
+                    guard let http = response as? HTTPURLResponse,
+                          (200..<300).contains(http.statusCode) else {
+                        continue
+                    }
+                    // 成功时响应可能带 Set-Cookie（会话凭证），先收下来。
+                    captureCookies(from: http)
+                    guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let code = json["code"] as? Int else {
+                        continue
+                    }
+                    switch code {
+                    case 803:
+                        // 803 的响应体里也可能直接带 cookie 串（MUSIC_U=…），一并收进罐子。
+                        if let cookieString = json["cookie"] as? String {
+                            for pair in cookieString.components(separatedBy: ";") {
+                                let kv = pair.components(separatedBy: "=")
+                                if kv.count >= 2 {
+                                    cookieJar[kv[0].trimmingCharacters(in: .whitespaces)] =
+                                        kv[1...].joined(separator: "=").trimmingCharacters(in: .whitespaces)
+                                }
                             }
                         }
+                        let profile = json["profile"] as? [String: Any]
+                        let uid = (profile?["userId"] as? Int).map(String.init)
+                            ?? (profile?["uid"] as? Int).map(String.init)
+                            ?? (profile?["userId"] as? String)
+                            ?? (profile?["uid"] as? String)
+                        let nickname = profile?["nickname"] as? String
+                        await MainActor.run { self.statusDetail = "已确认，正在保存会话…" }
+                        await neteaseFinishLogin(uid: uid, nickname: nickname)
+                        return
+                    case 802:
+                        await MainActor.run {
+                            self.state = .scanned
+                            self.statusDetail = "已扫码，等待在手机上点确认…"
+                        }
+                        continue
+                    case 801:
+                        continue
+                    case 800:
+                        // 二维码过期：跳出内层，外层自动取新码继续。
+                        break pollLoop
+                    case -462, 8810, 8821:
+                        // 风控：网易要求完成验证或换登录方式。不要再静默轮询，给用户明确提示。
+                        return fail("网易要求完成验证，请换个网络重试，或改用账号登录")
+                    default:
+                        continue
                     }
-                    let profile = json["profile"] as? [String: Any]
-                    let uid = (profile?["userId"] as? Int).map(String.init)
-                        ?? (profile?["uid"] as? Int).map(String.init)
-                        ?? (profile?["userId"] as? String)
-                        ?? (profile?["uid"] as? String)
-                    let nickname = profile?["nickname"] as? String
-                    await neteaseFinishLogin(uid: uid, nickname: nickname)
-                    return
-                case 802:
-                    await MainActor.run { self.state = .scanned }
-                    continue
-                case 801:
-                    continue
-                case 800:
-                    await MainActor.run { self.state = .expired }
-                    return
-                case -462, 8810, 8821:
-                    // 风控：网易要求完成验证或换登录方式。不要再静默轮询，给用户明确提示。
-                    return fail("网易要求完成验证，请换个网络重试，或改用账号登录")
-                default:
+                } catch {
                     continue
                 }
-            } catch {
-                continue
             }
+            if Task.isCancelled { return }
+            // 轮询结束（过期或 90 次走完）：外层自动取新码继续。
         }
         await MainActor.run { self.state = .expired }
     }
@@ -530,17 +512,68 @@ final class LoginService: NSObject, ObservableObject {
         await MainActor.run { self.state = .success }
     }
 
+    // MARK: - 网易：手机号+密码直登（v6，不走扫码）
+
+    /// 手机号+密码直接登录，绕开二维码确认链路。
+    /// 接口（本机实测受理明文表单）：POST https://music.163.com/api/w/login/cellphone，
+    /// 表单 phone + password（MD5 十六进制）+ countrycode=86。成功返回 code 200 + profile，
+    /// Set-Cookie 带 MUSIC_U；502 为账号或密码错误；-462/8810/8821 为风控。
+    /// 密码只在本次请求里用一次 MD5，不存 App、不写日志。
+    func neteasePhoneLogin(phone: String, password: String) async {
+        let trimmedPhone = phone.trimmingCharacters(in: .whitespaces)
+        guard !trimmedPhone.isEmpty, !password.isEmpty else {
+            return fail("请输入手机号和密码")
+        }
+        await MainActor.run { self.statusDetail = "正在登录…" }
+        var request = URLRequest(url: URL(string: "https://music.163.com/api/w/login/cellphone")!)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        let body = "phone=\(trimmedPhone)&password=\(MD5.hex(of: password))&countrycode=86"
+        request.httpBody = body.data(using: .utf8)
+        do {
+            let (data, response) = try await urlSession.data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let code = json["code"] as? Int else {
+                return fail("网易云服务不可用，请重试")
+            }
+            captureCookies(from: http)
+            switch code {
+            case 200:
+                let profile = json["profile"] as? [String: Any]
+                let uid = (profile?["userId"] as? Int).map(String.init)
+                    ?? (profile?["uid"] as? Int).map(String.init)
+                    ?? (profile?["userId"] as? String)
+                    ?? (profile?["uid"] as? String)
+                let nickname = profile?["nickname"] as? String
+                await neteaseFinishLogin(uid: uid, nickname: nickname)
+            case 502:
+                return fail("账号或密码错误，请检查后重试")
+            case -462, 8810, 8821:
+                return fail("网易要求完成验证，请换个网络重试（可先关掉 VPN 再试），或改用扫码登录")
+            default:
+                let message = (json["message"] as? String) ?? (json["msg"] as? String)
+                return fail(message?.isEmpty == false ? message! : "登录失败（\(code)），请重试")
+            }
+        } catch {
+            return fail("网络异常，请重试")
+        }
+    }
+
     // MARK: - 工具
 
     private func fail(_ message: String) {
-        Task { @MainActor in self.state = .failed(message) }
+        Task { @MainActor in
+            self.state = .failed(message)
+            self.statusDetail = "上次失败：\(message)"
+        }
     }
 
     /// 把 Cookie 罐拼成 Cookie 请求头。
     static func cookieHeader(from jar: [String: String]) -> String {
         jar.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: "; ")
     }
-
     /// 本地生成二维码图（CoreImage，系统库，无需第三方）。
     static func makeQRCode(from string: String) -> UIImage? {
         guard let data = string.data(using: .utf8) else { return nil }
@@ -553,6 +586,69 @@ final class LoginService: NSObject, ObservableObject {
         let context = CIContext()
         guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
         return UIImage(cgImage: cgImage)
+    }
+}
+
+/// MD5（纯 Swift 实现；CryptoKit 没有 MD5）。只用于网易手机号登录时对密码做一次 MD5，
+/// 不存、不记日志。标准 MD5 算法（RFC 1321）。
+enum MD5 {
+    static func hex(of string: String) -> String {
+        digest(Array(string.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func digest(_ input: [UInt8]) -> [UInt8] {
+        // 填充：补 0x80，再补 0，直到长度 ≡ 56 (mod 64)，最后 8 字节写原始长度（bit，小端）。
+        var message = input
+        let bitLength = UInt64(input.count) * 8
+        message.append(0x80)
+        while message.count % 64 != 56 { message.append(0) }
+        for i in 0..<8 { message.append(UInt8((bitLength >> (8 * i)) & 0xff)) }
+
+        var a0: UInt32 = 0x67452301
+        var b0: UInt32 = 0xefcdab89
+        var c0: UInt32 = 0x98badcfe
+        var d0: UInt32 = 0x10325476
+        let s: [UInt32] = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+                           5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+                           4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+                           6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21]
+        let k: [UInt32] = [
+            0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+            0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+            0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+            0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+            0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+            0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+            0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+            0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391]
+        for chunkStart in stride(from: 0, to: message.count, by: 64) {
+            var m = [UInt32](repeating: 0, count: 16)
+            for i in 0..<16 {
+                let j = chunkStart + i * 4
+                m[i] = UInt32(message[j]) | (UInt32(message[j + 1]) << 8)
+                    | (UInt32(message[j + 2]) << 16) | (UInt32(message[j + 3]) << 24)
+            }
+            var (a, b, c, d) = (a0, b0, c0, d0)
+            for i in 0..<64 {
+                var f: UInt32
+                var g: Int
+                switch i / 16 {
+                case 0: f = (b & c) | (~b & d); g = i
+                case 1: f = (d & b) | (~d & c); g = (5 * i + 1) % 16
+                case 2: f = b ^ c ^ d; g = (3 * i + 5) % 16
+                default: f = c ^ (b | ~d); g = (7 * i) % 16
+                }
+                f = f &+ a &+ k[i] &+ m[g]
+                a = d; d = c; c = b
+                b = b &+ ((f << s[i]) | (f >> (32 - s[i])))
+            }
+            a0 = a0 &+ a; b0 = b0 &+ b; c0 = c0 &+ c; d0 = d0 &+ d
+        }
+        var out = [UInt8]()
+        for v in [a0, b0, c0, d0] {
+            for i in 0..<4 { out.append(UInt8((v >> (8 * i)) & 0xff)) }
+        }
+        return out
     }
 }
 
