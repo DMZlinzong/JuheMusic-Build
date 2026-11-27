@@ -45,5 +45,11 @@
 	<array>
 		<string>audio</string>
 	</array>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>保存登录二维码到相册，方便在 QQ 扫一扫里从相册扫码登录。</string>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>mqq</string>
+	</array>
 </dict>
 </plist>
