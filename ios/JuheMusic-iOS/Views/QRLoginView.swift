@@ -1,8 +1,9 @@
 import SwiftUI
 
 /// 扫码登录弹窗：显示二维码 + 状态文案 + 取消。
-/// QQ 二维码用 QQ App 摄像头扫（同一手机点下方按钮用 QQ 号密码登录）；
-/// 网易二维码用网易云音乐 App 扫（同一手机点下方按钮在网易云 App 里确认）。
+/// QQ 二维码用 QQ App 摄像头扫（同一手机点“打开 QQ App 登录”，在 QQ 里点确认；
+/// 也可点“用 QQ 号密码登录”走网页登录）；网易二维码用网易云音乐 App 扫（同一手机点
+/// “打开网易云 App 确认登录”，在网易云 App 里点确认；也可点“在 Safari 里打开登录页”）。
 /// 登录成功后自动关闭。
 struct QRLoginView: View {
     @ObservedObject var loginService: LoginService
@@ -30,12 +31,12 @@ struct QRLoginView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     if loginService.source == .qq {
-                        Text("二维码过期会自动换一张，不用着急；同一手机也可以点下方按钮用 QQ 号密码登录。")
+                        Text("二维码过期会自动换一张，不用着急；同一手机点“打开 QQ App 登录”，在 QQ 里点确认就行；也可以用 QQ 号密码登录。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     } else {
-                        Text("同一手机点下方按钮，在网易云 App 里确认登录；也可以用另一台设备的网易云扫一扫扫这个二维码。")
+                        Text("同一手机点“打开网易云 App 确认登录”，在网易云 App 里点确认；打不开就点“在 Safari 里打开登录页”；也可以用另一台设备的网易云扫一扫扫这个二维码。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -62,13 +63,21 @@ struct QRLoginView: View {
                 }
                 if case .waitingForScan = loginService.state {
                     if loginService.source == .qq {
+                        Button("打开 QQ App 登录") {
+                            loginService.openQQAppForLogin()
+                        }
+                        .buttonStyle(.borderedProminent)
                         Button("用 QQ 号密码登录") {
                             showWebLogin = true
                         }
                         .buttonStyle(.bordered)
                     } else {
-                        Button("在网易云 App 里确认登录") {
+                        Button("打开网易云 App 确认登录") {
                             loginService.openNeteaseAppForLogin()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("在 Safari 里打开登录页") {
+                            loginService.openNeteaseLoginInSafari()
                         }
                         .buttonStyle(.bordered)
                     }
