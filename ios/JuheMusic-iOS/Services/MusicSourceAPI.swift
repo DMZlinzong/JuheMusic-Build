@@ -107,7 +107,15 @@ protocol MusicSourceAPI {
         session: MusicSession?
     ) async throws -> AudioSource
     func fetchLyrics(song: Song) async throws -> String
-    func recommendations(source: MusicSource) async throws -> [RecommendationSection]
+    func recommendations(
+        source: MusicSource, session: MusicSession?
+    ) async throws -> [RecommendationSection]
+    /// v21：QQ 登录用户的个人数据区（每日推荐 + 我喜欢），按安卓
+    /// QqDirectMusicClient.dailySongs / likedSongs 同款请求。不抛错：
+    /// 每一项的成败与服务端 code 都写进 diagnostic，供首页诊断小字显示。
+    func qqUserSections(
+        session: MusicSession
+    ) async -> (sections: [RecommendationSection], diagnostic: String)
 }
 
 /// 默认实现：URLSession 直连上游。
@@ -178,10 +186,222 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
 
     // MARK: - 推荐
 
-    func recommendations(source: MusicSource) async throws -> [RecommendationSection] {
+    func recommendations(
+        source: MusicSource, session: MusicSession?
+    ) async throws -> [RecommendationSection] {
+        // v21：QQ 已登录走用户数据区（每日推荐 + 我喜欢）；未登录仍抛
+        // notConfigured 走本地兜底（RecommendationsService 会给出诊断文案）。
+        if source == .qq, let session {
+            return await qqUserSections(session: session).sections
+        }
         let request = try SourceEndpoints.recommendationsRequest(source: source, config: config)
         let data = try await perform(request)
         return try SearchResponseDecoder.recommendationSections(from: data, source: source)
+    }
+
+    // MARK: - QQ 用户数据（v21，每日推荐 + 我喜欢）
+
+    /// 安卓 dailySongs + likedSongs 的 iOS 镜像：两项各自独立成败，
+    /// 结果区按 [每日推荐, 我喜欢] 顺序组装，诊断逐项写明成败与原因。
+    func qqUserSections(
+        session: MusicSession
+    ) async -> (sections: [RecommendationSection], diagnostic: String) {
+        var sections: [RecommendationSection] = []
+        var lines: [String] = []
+        let daily = await qqDailySongs(session: session)
+        lines.append(daily.diagnostic)
+        if !daily.songs.isEmpty {
+            sections.append(RecommendationSection(
+                title: "每日推荐",
+                items: daily.songs.map {
+                    RecommendationItem(title: $0.title, subtitle: $0.artist, song: $0, keyword: nil)
+                }
+            ))
+        }
+        let liked = await qqLikedSongs(session: session)
+        lines.append(liked.diagnostic)
+        if !liked.songs.isEmpty {
+            sections.append(RecommendationSection(
+                title: "我喜欢",
+                items: liked.songs.map {
+                    RecommendationItem(title: $0.title, subtitle: $0.artist, song: $0, keyword: nil)
+                }
+            ))
+        }
+        return (sections, lines.joined(separator: "；"))
+    }
+
+    /// 每日推荐（安卓 dailySongs）：先 RecommendFeed 取每日歌单卡的 dissid，
+    /// 再用 DissInfo 拉这个歌单的歌。
+    private func qqDailySongs(
+        session: MusicSession
+    ) async -> (songs: [Song], diagnostic: String) {
+        let feed = await qqCGICall(
+            module: "music.recommend.RecommendFeed", method: "get_recommend_feed",
+            param: [
+                "direction": 0, "page": 1,
+                "v_cache": [Any](), "v_uniq": [Any](), "s_num": 0,
+            ],
+            session: session
+        )
+        guard let feedData = feed.data else {
+            return ([], "每日推荐失败：\(feed.failure ?? "未知原因")")
+        }
+        guard let dissid = Self.qqDailyDissID(from: feedData) else {
+            return ([], "每日推荐失败：推荐流里没找到每日歌单卡")
+        }
+        let diss = await qqDissSongs(disstid: dissid, session: session, limit: 30)
+        guard let songs = diss.songs else {
+            return ([], "每日推荐失败：歌单 \(dissid) \(diss.failure ?? "未知原因")")
+        }
+        if songs.isEmpty {
+            return ([], "每日推荐失败：歌单 \(dissid) 返回 0 首（可能尚未生成或已过期）")
+        }
+        return (songs, "每日推荐成功：\(songs.count) 首（歌单 \(dissid)）")
+    }
+
+    /// 我喜欢（安卓 likedSongs）：DissInfo 的固定目录 dirid=201 就是“我喜欢”，
+    /// disstid=0；enc_host_uin 必须带 encryptUin，缺失时按安卓同款文案报错，
+    /// 不发注定失败的请求。
+    private func qqLikedSongs(
+        session: MusicSession
+    ) async -> (songs: [Song], diagnostic: String) {
+        guard let encryptUin = session.qqEncryptUin, !encryptUin.isEmpty else {
+            return ([], "我喜欢失败：会话缺少加密账号标识（encryptUin），请退出 QQ 后重新扫码登录")
+        }
+        let result = await qqCGICall(
+            module: "music.srfDissInfo.DissInfo", method: "CgiGetDiss",
+            param: [
+                "disstid": 0, "dirid": 201, "tag": true,
+                "song_begin": 0, "song_num": 100,
+                "userinfo": true, "orderlist": true, "onlysonglist": true,
+                "enc_host_uin": encryptUin,
+            ],
+            session: session
+        )
+        guard let data = result.data else {
+            return ([], "我喜欢失败：\(result.failure ?? "未知原因")")
+        }
+        let songs = Self.qqSongs(fromDissData: data)
+        return (songs, "我喜欢成功：\(songs.count) 首")
+    }
+
+    /// 拉一个普通歌单（DissInfo CgiGetDiss，disstid 为歌单号）。
+    /// 参数形状与 likedSongs 相同；encryptUin 有就带（每日歌单在旧会话上
+    /// 没有 encryptUin 时也先试一次不带的）。
+    private func qqDissSongs(
+        disstid: String, session: MusicSession, limit: Int
+    ) async -> (songs: [Song]?, failure: String?) {
+        var param: [String: Any] = [
+            "disstid": Int(disstid) ?? 0, "tag": true,
+            "song_begin": 0, "song_num": limit,
+            "userinfo": true, "orderlist": true, "onlysonglist": true,
+        ]
+        if let encryptUin = session.qqEncryptUin, !encryptUin.isEmpty {
+            param["enc_host_uin"] = encryptUin
+        }
+        let result = await qqCGICall(
+            module: "music.srfDissInfo.DissInfo", method: "CgiGetDiss",
+            param: param, session: session
+        )
+        guard let data = result.data else { return (nil, result.failure) }
+        return (Self.qqSongs(fromDissData: data), nil)
+    }
+
+    /// 一次安卓 cgi 语义的调用：返回 req 对象的 data；失败时 failure 带
+    /// 服务端 code 或具体原因（进诊断行，不吞）。
+    private func qqCGICall(
+        module: String, method: String, param: [String: Any], session: MusicSession
+    ) async -> (data: [String: Any]?, failure: String?) {
+        let request: URLRequest
+        do {
+            request = try SourceEndpoints.qqCGIRequest(
+                module: module, method: method, param: param, session: session
+            )
+        } catch {
+            return (nil, "请求构造失败")
+        }
+        let data: Data
+        do {
+            data = try await perform(request)
+        } catch let error as SourceError {
+            return (nil, error.errorDescription ?? "请求失败")
+        } catch {
+            return (nil, error.localizedDescription)
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (nil, "响应不是 JSON")
+        }
+        let key = "\(module).\(method)"
+        let req = (json[key] as? [String: Any]) ?? (json["req_0"] as? [String: Any])
+        guard let req else {
+            let topCode = (json["code"] as? Int).map { "（顶层 code=\($0)）" } ?? ""
+            return (nil, "响应缺少 \(key)\(topCode)")
+        }
+        let code = (req["code"] as? Int) ?? (req["ret"] as? Int)
+        if let code, code != 0 {
+            return (nil, "服务端 code=\(code)")
+        }
+        guard let reqData = req["data"] as? [String: Any] else {
+            return (nil, "响应缺少 data")
+        }
+        return (reqData, nil)
+    }
+
+    /// DissInfo 响应 data.songlist → [Song]（条目可能是裸歌曲对象，
+    /// 也可能包了一层 "song"，两种都认）。
+    private static func qqSongs(fromDissData data: [String: Any]) -> [Song] {
+        let list = data["songlist"] as? [[String: Any]] ?? []
+        return list.compactMap { entry in
+            Song(from: (entry["song"] as? [String: Any]) ?? entry, source: .qq)
+        }
+    }
+
+    /// 从 RecommendFeed 的 data 里找每日歌单卡的 dissid（安卓 findDailyCard +
+    /// identifier(id/tid/dissid) 的镜像）：遍历 v_shelf → v_niche → v_card，
+    /// 先挑标题含「每日」/subtype 含 daily 的卡，再退到第一张有合法歌单号的卡。
+    /// 合法歌单号 = 匹配 ^[1-9][0-9]{0,19}$。
+    private static func qqDailyDissID(from feedData: [String: Any]) -> String? {
+        var cards: [[String: Any]] = []
+        func collectCards(from dict: [String: Any]) {
+            if let arr = dict["v_card"] as? [[String: Any]] {
+                cards.append(contentsOf: arr)
+            }
+            if let shelves = dict["v_shelf"] as? [[String: Any]] {
+                for shelf in shelves {
+                    if let niches = shelf["v_niche"] as? [[String: Any]] {
+                        for niche in niches { collectCards(from: niche) }
+                    }
+                    collectCards(from: shelf)
+                }
+            }
+        }
+        collectCards(from: feedData)
+        func dissID(of card: [String: Any]) -> String? {
+            for key in ["id", "tid", "dissid"] {
+                if let value = card[key] as? String, Self.isNumericDissID(value) { return value }
+                if let value = card[key] as? Int, value > 0 { return String(value) }
+            }
+            return nil
+        }
+        for card in cards {
+            let title = (card["title"] as? String) ?? ""
+            let subtype = (card["subtype"] as? String) ?? ""
+            if title.contains("每日") || subtype.lowercased().contains("daily"),
+               let id = dissID(of: card) {
+                return id
+            }
+        }
+        for card in cards {
+            if let id = dissID(of: card) { return id }
+        }
+        return nil
+    }
+
+    private static func isNumericDissID(_ value: String) -> Bool {
+        guard !value.isEmpty, value.count <= 20,
+              let first = value.first, first >= "1", first <= "9" else { return false }
+        return value.allSatisfy { $0 >= "0" && $0 <= "9" }
     }
 
     // MARK: - 传输
@@ -388,6 +608,93 @@ enum SourceEndpoints {
         return comm
     }
 
+    /// v21：QQ 用户数据 comm（安卓 QqDirectMusicClient.common(credential) 原样）。
+    /// 与登录 comm 的区别：uid/qq 是账号 musicid、authst 是 musickey、
+    /// tmeLoginType 是 Login 响应原样 loginType——用户数据接口靠这组字段认人，
+    /// 缺了会被当成未登录（v20 之前 iOS 根本没有这组 comm，是每日推荐/我喜欢
+    /// 加载不出来的根因之一）。
+    static func qqUserDataComm(session: MusicSession) -> [String: Any] {
+        var comm: [String: Any] = [
+            "ct": 11,
+            "cv": 7658,
+            "v": 7658,
+            "QIMEI36": "6c9d3cd110abca9b16311cee10001e717614",
+            "tmeAppID": "qqmusic",
+            "format": "json",
+            "inCharset": "utf-8",
+            "outCharset": "utf-8",
+            "uid": session.accountID.isEmpty ? "0" : session.accountID,
+        ]
+        // 安卓：凭证有效（有 musicid + musickey）时才加 qq / authst / tmeLoginType。
+        if !session.accountID.isEmpty, session.accountID != "0",
+           let musicKey = qqMusicKey(from: session) {
+            comm["qq"] = session.accountID
+            comm["authst"] = musicKey
+            if let loginType = qqLoginType(from: session) {
+                comm["tmeLoginType"] = loginType
+            }
+        }
+        return comm
+    }
+
+    /// v21：QQ 用户数据 cgi 请求（安卓 QqDirectMusicClient.cgi 原样）：
+    /// POST musicu.fcg 裸 URL（不带 g_tk），body 键名 "<module>.<method>"，
+    /// Cookie 用会话凭证整串。
+    static func qqCGIRequest(
+        module: String, method: String, param: [String: Any], session: MusicSession
+    ) throws -> URLRequest {
+        let key = "\(module).\(method)"
+        let body: [String: Any] = [
+            "comm": qqUserDataComm(session: session),
+            key: [
+                "module": module,
+                "method": method,
+                "param": param,
+            ] as [String: Any],
+        ]
+        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") else {
+            throw SourceError.notConfigured("无法构造 QQ 用户数据请求")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        request.setValue(QQDevice.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if let credential = session.credential, !credential.isEmpty {
+            request.setValue(credential, forHTTPHeaderField: "Cookie")
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
+    /// 从会话 Cookie 串里取 musickey（qm_keyst 优先，退 qqmusic_key）。
+    private static func qqMusicKey(from session: MusicSession) -> String? {
+        qqCookieValue("qm_keyst", from: session) ?? qqCookieValue("qqmusic_key", from: session)
+    }
+
+    /// comm 的 tmeLoginType：优先会话里存的 Login 响应原样值；
+    /// v20 旧会话没存字段，但它的 Cookie 里 login_type 正是原样值，兜底解析。
+    private static func qqLoginType(from session: MusicSession) -> Int? {
+        if let loginType = session.qqLoginType { return loginType }
+        if let raw = qqCookieValue("login_type", from: session) { return Int(raw) }
+        return nil
+    }
+
+    private static func qqCookieValue(_ name: String, from session: MusicSession) -> String? {
+        guard let credential = session.credential, !credential.isEmpty else { return nil }
+        for pair in credential.components(separatedBy: ";") {
+            let kv = pair.components(separatedBy: "=")
+            if kv.count >= 2,
+               kv[0].trimmingCharacters(in: .whitespaces) == name {
+                let value = kv[1...].joined(separator: "=")
+                    .trimmingCharacters(in: .whitespaces)
+                return value.isEmpty ? nil : value
+            }
+        }
+        return nil
+    }
+
     /// QQ 登录类 musicu.fcg 请求：裸 URL、无 Cookie、Content-Type application/json。
     private static func qqLoginMusicRequest(body: [String: Any]) throws -> URLRequest {
         guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") else {
@@ -433,8 +740,8 @@ enum SourceEndpoints {
     /// 网易：中继 `ncm/personalized/newsong`，实测免登录可用，返回 `{"result":[{"song":{...}}]}`。
     /// 每日推荐（`ncm/recommend/songs`）与歌单推荐（`ncm/recommend/resource`）实测需登录，
     /// 未登录时用新歌推荐兜底，不另外弹错。
-    /// QQ：安卓侧推荐路由（recommend/new-songs 等）挂在哪个 host 上，smali 里没能核实，
-    /// 这里直接抛错走 RecommendationsService 的本地快捷搜索兜底，不发猜测的请求。
+    /// QQ：v21 起已登录走 qqUserSections（RecommendFeed + DissInfo，安卓同款），
+    /// 不经本方法；未登录时仍抛错走 RecommendationsService 的本地快捷搜索兜底。
     static func recommendationsRequest(
         source: MusicSource, config: SourceConfiguration
     ) throws -> URLRequest {
@@ -685,6 +992,11 @@ private extension Song {
         var coverURL: URL?
         if let value = dict["cover"] as? String { coverURL = URL(string: value) }
         else if let value = dict["albumpic"] as? String { coverURL = URL(string: value) }
+        else if let value = dict["albummid"] as? String, !value.isEmpty {
+            // v21：QQ 歌曲（含 DissInfo 歌单条目）封面按 albummid 拼 y.qq.com
+            // 图片地址（安卓同款 T002R300x300M000 前缀）。
+            coverURL = URL(string: "https://y.qq.com/music/photo_new/T002R300x300M000\(value).jpg")
+        }
         else if let value = (dict["al"] as? [String: Any])?["picUrl"] as? String {
             coverURL = URL(string: value)
         }
