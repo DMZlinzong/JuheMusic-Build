@@ -17,7 +17,7 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v22")
+                        Text("iOS 版 v23")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
@@ -85,7 +85,7 @@ struct SettingsView: View {
                 }
 
                 Section("关于") {
-                    Text("聚合音乐 iOS 版 v22：修复两个音源都无法播放——QQ 取址改安卓 songUrl 同款（comm 带 authst 凭证，此前按匿名返回空地址）、共享层 http 地址统一升 https（网易 CDN 默认 http 被 ATS 静默拦截）、播放错误不再静默吞掉（取址与播放器错误都写进播放页底部诊断行）；播放页与歌单页按网易云官方样式改版（封面虚化背景、同步歌词、音质标签、红色播放全部）。此前 v21：修复 QQ 登录后每日推荐与收藏歌单（我喜欢）不加载——审计发现这两个功能此前在 iOS 上根本没实现（QQ 推荐直接抛错走本地兜底、收藏歌单无任何请求），且登录时把 DissInfo 必需的 encryptUin 丢了；现按安卓同款实现 RecommendFeed 每日推荐 + DissInfo（dirid 201）我喜欢，会话 Cookie 改安卓 qqAuthCookieHeader 同款拼法（login_type 映射/wxuin/创建时间），登录后首页自动重拉，逐项成败（含服务端 code）显示在首页推荐区底部小字；v20 及更早的旧会话缺 encryptUin，需退出 QQ 重新扫码登录一次。此前 v20：QQ 扫码授权改容错提取——真机证实 cookies 推送以 commConf 结构下发、不是经典 cookies 形状，现递归提取藏在任意嵌套里的 qqmusic_uin/qqmusic_key（含属性对象的 value 字段），提取过程（键路径/候选/结果）显示在扫码页；此前 v19：QQ 音乐扫码加推送诊断（订阅与每条 MQTT 推送的 type/payload 摘要直接显示在扫码页）、修正 MQTT v5 属性解析跳表、payload 带完整 cookies 时直接认账，定位并绕开扫码确认后卡在“已扫码”；扫码按 MQTT v5 用户属性 type 分流（cookies 授权、scanned 已扫码、loginFailed 授权失败回落、canceled/timeout 换码、无 type 忽略）；搜索框加“取消”按钮（点开搜索后可退出）；修闪退根因（MQTT 报文解析器 ByteReader 下标改 startIndex 相对）；QQ音乐、网易云搜索与播放，推荐，歌词同步，下载三选一，打开 App 继续上次播放；登录只走本机 App 确认（二维码存相册，在对应 App 的扫一扫里从相册选图确认）。QQ 音乐扫码按安卓原样重试连接、失败原因直接显示；底部改手动切换导航栏（不再用系统悬浮 tab bar），播放条与导航栏都做成液态玻璃。")
+                    Text("聚合音乐 iOS 版 v23：QQ 播放定版——根因是歌单歌曲的 mediaMid 藏在 file 对象里没解析出来、文件名把 songmid 拼了两遍，现按安卓同款解析并改候选循环取址（逐候选看 result/purl 并探测），诊断带文件名与 purl 长；网易无登录播放改官方 EAPI 匿名直连（免费歌可播，不再误报「登录已过期」），VIP/无版权与网络错误在诊断里分开写明；QQ 我喜欢改分页拉全（不再截断在 99 首）；QQ 歌词补齐安卓同款参数与 UA；首页改双平台聚合（上部每日推荐+推荐歌单、下部收藏歌曲，逐项标来源，未登录平台显示占位行）；网易登录新增网页端（WEAPI）主路——扫码提示不再是 PC 端，PC/EAPI 保留兜底，扫码页明示当前路径并记录每轮轮询码序。此前 v22：修复两个音源都无法播放——QQ 取址改安卓 songUrl 同款（comm 带 authst 凭证，此前按匿名返回空地址）、共享层 http 地址统一升 https（网易 CDN 默认 http 被 ATS 静默拦截）、播放错误不再静默吞掉（取址与播放器错误都写进播放页底部诊断行）；播放页与歌单页按网易云官方样式改版（封面虚化背景、同步歌词、音质标签、红色播放全部）。此前 v21：修复 QQ 登录后每日推荐与收藏歌单（我喜欢）不加载——审计发现这两个功能此前在 iOS 上根本没实现（QQ 推荐直接抛错走本地兜底、收藏歌单无任何请求），且登录时把 DissInfo 必需的 encryptUin 丢了；现按安卓同款实现 RecommendFeed 每日推荐 + DissInfo（dirid 201）我喜欢，会话 Cookie 改安卓 qqAuthCookieHeader 同款拼法（login_type 映射/wxuin/创建时间），登录后首页自动重拉，逐项成败（含服务端 code）显示在首页推荐区底部小字；v20 及更早的旧会话缺 encryptUin，需退出 QQ 重新扫码登录一次。此前 v20：QQ 扫码授权改容错提取——真机证实 cookies 推送以 commConf 结构下发、不是经典 cookies 形状，现递归提取藏在任意嵌套里的 qqmusic_uin/qqmusic_key（含属性对象的 value 字段），提取过程（键路径/候选/结果）显示在扫码页；此前 v19：QQ 音乐扫码加推送诊断（订阅与每条 MQTT 推送的 type/payload 摘要直接显示在扫码页）、修正 MQTT v5 属性解析跳表、payload 带完整 cookies 时直接认账，定位并绕开扫码确认后卡在“已扫码”；扫码按 MQTT v5 用户属性 type 分流（cookies 授权、scanned 已扫码、loginFailed 授权失败回落、canceled/timeout 换码、无 type 忽略）；搜索框加“取消”按钮（点开搜索后可退出）；修闪退根因（MQTT 报文解析器 ByteReader 下标改 startIndex 相对）；QQ音乐、网易云搜索与播放，推荐，歌词同步，下载三选一，打开 App 继续上次播放；登录只走本机 App 确认（二维码存相册，在对应 App 的扫一扫里从相册选图确认）。QQ 音乐扫码按安卓原样重试连接、失败原因直接显示；底部改手动切换导航栏（不再用系统悬浮 tab bar），播放条与导航栏都做成液态玻璃。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text("不含：方向盘切歌、开机自动播放、车机 HUD——这些是安卓/车机专属，iOS 没有。")
