@@ -51,10 +51,16 @@ struct MiniPlayerBar: View {
     }
 }
 
-/// 全屏播放器。自适应布局：
-/// - 窄屏（iPhone）：纵向滚动——封面、标题、进度条、控制按钮、歌词依次往下；
-/// - 宽屏（iPad）：左右两栏——左栏封面与控制，右栏歌词；横竖屏、分屏都适用，
-///   歌词区最小宽度 280pt，窄到放不下时自动退回纵向布局。
+/// 全屏播放器（v22 按网易云官方播放页改版）：
+/// 封面虚化染色背景 + 居中歌名/歌手头 + 同步歌词（当前行高亮、自动滚动）+
+/// 进度条（已播 / 音质标签 / 总时长）+ 控制行（下载 / 上一曲 / 播放暂停 /
+/// 下一曲 / 队列）。底部一行小字是最近一次播放尝试的诊断（v22 新增，
+/// 播不了时截图这一行即可定位）。
+/// 与参考图的差异（数据/功能不存在，不造假、不放假按钮）：
+/// - 演职员（作词/作曲/编曲…）：Song 模型没有这些数据，整块省略；
+/// - 爱心/评论/分享：iOS 侧没有收藏写接口与评论功能，省略；
+/// - 播放模式（循环/随机）：PlaybackService 没有模式状态，省略。
+/// 宽屏（iPad）内容居中限宽 720pt，背景铺满。
 struct PlayerView: View {
     @EnvironmentObject private var playback: PlaybackService
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -63,119 +69,150 @@ struct PlayerView: View {
     @State private var showDownloadOptions = false
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if horizontalSizeClass == .regular {
-                    HStack(alignment: .top, spacing: 0) {
-                        playerColumn
-                            .frame(maxWidth: 420)
-                            .padding()
-                        Divider()
-                        LyricsView()
-                            .frame(minWidth: 280, maxWidth: .infinity)
-                    }
-                } else {
-                    ScrollView {
-                        VStack(spacing: 0) {
-                            playerColumn
-                                .padding()
-                            Divider()
-                            LyricsView()
-                                .padding(.horizontal)
-                        }
-                    }
+        ZStack {
+            backgroundView
+            VStack(spacing: 0) {
+                header
+                LyricsView(onDarkBackground: true)
+                    .frame(maxHeight: .infinity)
+                progressSection
+                    .padding(.top, 10)
+                transportRow
+                    .padding(.top, 14)
+                if let diagnostic = playback.lastDiagnostic {
+                    Text(diagnostic)
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.55))
+                        .multilineTextAlignment(.center)
+                        .padding(.top, 12)
                 }
             }
-            .navigationTitle("正在播放")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-            }
-            .sheet(isPresented: $showQueue) {
-                QueueView()
-            }
-            .sheet(isPresented: $showDownloadOptions) {
-                if let song = playback.currentSong {
-                    DownloadOptionsSheet(song: song)
-                }
+            .padding(.horizontal, 22)
+            .padding(.top, 6)
+            .padding(.bottom, 14)
+            .frame(maxWidth: horizontalSizeClass == .regular ? 720 : .infinity)
+        }
+        .sheet(isPresented: $showQueue) {
+            QueueView()
+        }
+        .sheet(isPresented: $showDownloadOptions) {
+            if let song = playback.currentSong {
+                DownloadOptionsSheet(song: song)
             }
         }
     }
 
-    private var playerColumn: some View {
-        VStack(spacing: 20) {
-            AsyncImage(url: playback.currentSong?.coverURL) { phase in
-                switch phase {
-                case .success(let image):
-                    image.resizable().scaledToFill()
-                default:
-                    Color.secondary.opacity(0.2)
-                        .overlay {
-                            Image(systemName: "music.note")
-                                .font(.largeTitle)
-                                .foregroundStyle(.secondary)
-                        }
+    /// 封面虚化染色背景：封面图放大虚化 + 暖暗打底 + 黑色渐变压暗，
+    /// 无封面时退到暖灰棕纯色（与参考图的整体色调一致）。
+    private var backgroundView: some View {
+        ZStack {
+            Color(red: 0.23, green: 0.19, blue: 0.17)
+            if let coverURL = playback.currentSong?.coverURL {
+                AsyncImage(url: coverURL) { phase in
+                    if let image = phase.image {
+                        image
+                            .resizable()
+                            .scaledToFill()
+                            .scaleEffect(1.25)
+                            .blur(radius: 55)
+                            .saturation(1.2)
+                    }
                 }
             }
-            .frame(width: 280, height: 280)
-            .clipShape(RoundedRectangle(cornerRadius: 16))
-            .shadow(radius: 8)
+            LinearGradient(
+                colors: [Color.black.opacity(0.28), Color.black.opacity(0.52)],
+                startPoint: .top, endPoint: .bottom
+            )
+        }
+        .ignoresSafeArea()
+    }
 
-            VStack(spacing: 4) {
+    /// 居中歌名/歌手 + 左上角下拉关闭（参考图同款布局）。
+    private var header: some View {
+        ZStack {
+            VStack(spacing: 3) {
                 Text(playback.currentSong?.title ?? "未在播放")
-                    .font(.title3)
+                    .font(.headline)
                     .fontWeight(.semibold)
+                    .foregroundStyle(.white)
                     .lineLimit(1)
                 Text(playback.currentSong?.artist ?? "")
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.white.opacity(0.65))
                     .lineLimit(1)
             }
-
-            VStack(spacing: 4) {
-                Slider(
-                    value: Binding(
-                        get: { playback.position },
-                        set: { playback.seek(to: $0) }
-                    ),
-                    in: 0...(playback.duration > 0 ? playback.duration : 1)
-                )
-                HStack {
-                    Text(formatTime(playback.position))
-                    Spacer()
-                    Text(formatTime(playback.duration))
+            .padding(.horizontal, 52)
+            HStack {
+                Button { dismiss() } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.title3)
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .contentShape(Rectangle())
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
+                Spacer()
             }
-
-            HStack(spacing: 40) {
-                Button { Task { await playback.previous() } } label: {
-                    Image(systemName: "backward.fill").font(.title2)
-                }
-                Button { playback.togglePlayPause() } label: {
-                    Image(systemName: playback.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 64))
-                }
-                Button { Task { await playback.next() } } label: {
-                    Image(systemName: "forward.fill").font(.title2)
-                }
-            }
-            .buttonStyle(.plain)
-
-            HStack(spacing: 24) {
-                Button { showQueue = true } label: {
-                    Label("播放队列", systemImage: "list.bullet")
-                }
-                Button { showDownloadOptions = true } label: {
-                    Label("下载", systemImage: "arrow.down.circle")
-                }
-                .disabled(playback.currentSong == nil)
-            }
-            .font(.subheadline)
         }
+    }
+
+    /// 进度条：已播时间 / 居中音质标签（命中才显示）/ 总时长。
+    private var progressSection: some View {
+        VStack(spacing: 5) {
+            Slider(
+                value: Binding(
+                    get: { playback.position },
+                    set: { playback.seek(to: $0) }
+                ),
+                in: 0...(playback.duration > 0 ? playback.duration : 1)
+            )
+            .tint(.white)
+            HStack {
+                Text(formatTime(playback.position))
+                Spacer()
+                if let quality = playback.currentQualityText {
+                    Text(quality)
+                }
+                Spacer()
+                Text(formatTime(playback.duration))
+            }
+            .font(.caption)
+            .foregroundStyle(.white.opacity(0.6))
+        }
+    }
+
+    /// 控制行：下载 / 上一曲 / 大播放暂停 / 下一曲 / 队列（全部有真实功能）。
+    private var transportRow: some View {
+        HStack {
+            Button { showDownloadOptions = true } label: {
+                Image(systemName: "arrow.down.circle")
+                    .font(.title2)
+            }
+            .disabled(playback.currentSong == nil)
+            Spacer()
+            Button { Task { await playback.previous() } } label: {
+                Image(systemName: "backward.fill")
+                    .font(.title)
+            }
+            Spacer()
+            Button { playback.togglePlayPause() } label: {
+                Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 52))
+            }
+            Spacer()
+            Button { Task { await playback.next() } } label: {
+                Image(systemName: "forward.fill")
+                    .font(.title)
+            }
+            Spacer()
+            Button { showQueue = true } label: {
+                Image(systemName: "music.note.list")
+                    .font(.title2)
+            }
+        }
+        .foregroundStyle(.white)
+        .buttonStyle(.plain)
     }
 
     private func formatTime(_ seconds: TimeInterval) -> String {
