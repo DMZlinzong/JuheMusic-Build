@@ -3,6 +3,21 @@ import Combine
 import Foundation
 import MediaPlayer
 
+/// 播放诊断中转（v22）：取址层（MusicSourceAPI.resolveURL）与播放器层把每次
+/// 播放尝试的结果写一行进来，PlaybackService 订阅后发布到 lastDiagnostic，
+/// 播放页底部小字展示。解决 v21 之前「播不了但全程静默、用户只能报没反应」：
+/// 一行里带音源、服务端 code、是否取到地址、host、播放器错误，截图即可定位。
+final class PlaybackDiagnosticCenter {
+    static let shared = PlaybackDiagnosticCenter()
+    private(set) var lastLine: String = ""
+    var onUpdate: ((String) -> Void)?
+
+    func record(_ line: String) {
+        lastLine = line
+        onUpdate?(line)
+    }
+}
+
 /// 播放服务：AVPlayer 封装 + 播放队列 + 续播恢复 + 锁屏/控制中心。
 /// 对标安卓 MusicService（MediaSessionService）+ PlayerController：
 /// - 播放/暂停/上一曲/下一曲/进度条；
@@ -22,6 +37,10 @@ final class PlaybackService: NSObject, ObservableObject {
     @Published private(set) var duration: TimeInterval = 0
     @Published private(set) var lyrics: ParsedLyrics = .empty
     @Published private(set) var isLoading = false
+    /// v22：最近一次播放尝试的诊断行（取址结果 / 播放器错误），播放页小字展示。
+    @Published private(set) var lastDiagnostic: String?
+    /// v22：当前歌曲实际命中的音质文案（进度条中间的质量标签用，如「极高音质」）。
+    @Published private(set) var currentQualityText: String?
 
     private let player = AVPlayer()
     private let resolver: AudioSourceResolver
@@ -48,6 +67,11 @@ final class PlaybackService: NSObject, ObservableObject {
         self.sessionStore = sessionStore
         self.queueStore = queueStore
         super.init()
+        PlaybackDiagnosticCenter.shared.onUpdate = { [weak self] line in
+            Task { @MainActor [weak self] in
+                self?.lastDiagnostic = line
+            }
+        }
         configureAudioSession()
         configureRemoteCommands()
         configureObservers()
@@ -88,6 +112,9 @@ final class PlaybackService: NSObject, ObservableObject {
             let session = sessionStore.session(for: song.source)
             let source = try await resolver.resolve(song: song, quality: .auto, session: session)
             await MainActor.run {
+                self.currentQualityText = source.isFromCache
+                    ? "本地缓存"
+                    : Self.qualityText(for: source.quality)
                 self.startItem(url: source.url, song: song, startAt: startAt)
             }
             await loadLyrics(for: song)
@@ -175,7 +202,22 @@ final class PlaybackService: NSObject, ObservableObject {
         pendingSeek = startAt > 0 ? startAt : nil
         statusObservation?.invalidate()
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
-            guard let self, observed.status == .readyToPlay else { return }
+            guard let self else { return }
+            // v22：item 加载失败（地址失效 / ATS / 格式不支持等）以前无人处理，
+            // 界面停在假播放态还不报错。现在写诊断行并复位播放态。
+            if observed.status == .failed {
+                let message = observed.error?.localizedDescription ?? "未知播放错误"
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isPlaying = false
+                    PlaybackDiagnosticCenter.shared.record(
+                        "播放器错误（\(song.source.displayName)）：\(message)"
+                    )
+                    self.updateNowPlaying()
+                }
+                return
+            }
+            guard observed.status == .readyToPlay else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if let seek = self.pendingSeek {
@@ -194,6 +236,16 @@ final class PlaybackService: NSObject, ObservableObject {
         duration = song.duration
         position = startAt
         updateNowPlaying()
+    }
+
+    /// 进度条中间的质量标签文案（网易云官方样式：标准音质 / 极高音质…）。
+    private static func qualityText(for quality: AudioQuality) -> String {
+        switch quality {
+        case .standard: return "标准音质"
+        case .exhigh: return "极高音质"
+        case .dolby: return "杜比音质"
+        case .auto: return "自动最高"
+        }
     }
 
     private func loadLyrics(for song: Song) async {
