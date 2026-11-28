@@ -19,6 +19,15 @@ struct MusicSession: Codable, Equatable {
     var expiresAt: Date?
     /// 登录后拿到的昵称（网易 profile.nickname / QQ 昵称），仅用于设置页显示。
     var displayName: String? = nil
+    /// v21：QQ 用户数据接口（DissInfo 的 enc_host_uin）要的加密账号标识，
+    /// 来自 QQ 音乐扫码 Login 响应的 encryptUin。安卓 likedSongs 缺它直接报
+    /// 「凭证缺少加密账号标识，请重新登录」；v20 及更早的会话没存这个字段，
+    /// 解码兼容为 nil，收藏接口会提示退出后重新扫码登录。
+    var qqEncryptUin: String? = nil
+    /// v21：QQ Login 响应原样的 loginType（用户数据 comm 的 tmeLoginType 用）。
+    /// 注意 Cookie 里的 login_type 是安卓映射后的值（与原样值不同），不能混用；
+    /// 旧会话为 nil，此时从 Cookie 的 login_type 解析（v20 存的正是原样值）。
+    var qqLoginType: Int? = nil
 
     var isExpired: Bool {
         guard let expiresAt else { return false }
