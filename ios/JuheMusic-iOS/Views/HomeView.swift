@@ -8,6 +8,7 @@ import SwiftUI
 ///   内容居中、最大宽度限制在 720pt，保证横竖屏都好看。
 struct HomeView: View {
     @EnvironmentObject private var playback: PlaybackService
+    @EnvironmentObject private var sessionStore: SessionStore
     @StateObject private var viewModel = HomeViewModel()
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var selectedRecommendationSong: Song?
@@ -23,6 +24,12 @@ struct HomeView: View {
                 }
                 .onChange(of: viewModel.selectedSource) { _, _ in
                     viewModel.sourceChanged()
+                }
+                // v21：登录态变化（登录成功/退出）后自动重拉推荐——v20 之前
+                // 只在首页出现与切音源时拉一次，在设置页登录完回到首页，
+                // 每日推荐/我喜欢永远不刷新。
+                .onChange(of: sessionStore.sessions) { _, _ in
+                    Task { await viewModel.loadRecommendations() }
                 }
                 .task {
                     await viewModel.loadRecommendations()
@@ -143,23 +150,39 @@ struct HomeView: View {
                         ) {
                             ForEach(section.items) { item in
                                 RecommendationCard(item: item) {
-                                    handleRecommendationTap(item)
+                                    handleRecommendationTap(item, in: section)
                                 }
                             }
                         }
                     } else {
                         AdaptiveRecommendationRow(items: section.items) {
-                            handleRecommendationTap($0)
+                            handleRecommendationTap($0, in: section)
                         }
                     }
                 }
             }
+            // v21 诊断：QQ 每日推荐/我喜欢的逐项成败（含服务端 code）小字显示，
+            // 失败时截图这一行就能定位，不再静默兜底。
+            if let diagnostic = viewModel.recommendationsService.lastDiagnostic {
+                Text(diagnostic)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
-    private func handleRecommendationTap(_ item: RecommendationItem) {
+    private func handleRecommendationTap(
+        _ item: RecommendationItem, in section: RecommendationSection
+    ) {
         if let song = item.song {
-            Task { await playback.playQueue([song], startingAt: 0) }
+            // v21：整区入队从点中的这首开始（每日推荐/我喜欢是歌单，
+            // 只播一首就停不对）；单首区退回原行为。
+            let songs = section.items.compactMap { $0.song }
+            if songs.count > 1, let index = songs.firstIndex(of: song) {
+                Task { await playback.playQueue(songs, startingAt: index) }
+            } else {
+                Task { await playback.playQueue([song], startingAt: 0) }
+            }
         } else if let keyword = item.keyword {
             viewModel.keyword = keyword
             viewModel.searchKeywordChanged()
