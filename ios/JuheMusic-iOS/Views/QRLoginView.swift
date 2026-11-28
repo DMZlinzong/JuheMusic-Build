@@ -15,6 +15,15 @@ struct QRLoginView: View {
             VStack(spacing: 20) {
                 Text("用\(loginService.source.displayName) App 扫码登录")
                     .font(.headline)
+                // v23（工作流 G）：网易登录路径明示——网页端（WEAPI）为主路，
+                // 失败自动回落 PC 端（EAPI）；扫码时网易云里提示的登录设备
+                // 类型也随路径不同，用户据此分辨当前是哪条路。
+                if loginService.source == .netease,
+                   !loginService.neteasePathName.isEmpty {
+                    Text("当前路径：\(loginService.neteasePathName)（网页端失败会自动切 PC 端）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 switch loginService.state {
                 case .loadingKey:
                     ProgressView("正在生成二维码…")
