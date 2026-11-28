@@ -344,18 +344,25 @@ final class LoginService: NSObject, ObservableObject {
     }
 
     /// 按 cookieJar 里的 Cookie 存 QQ 会话（扫码登录用）。
-    private func qqSaveSession(nickname: String?) async {
+    /// v21：QQ 音乐扫码路径额外带 encryptUin 与 Login 响应原样 loginType——
+    /// 用户数据接口（每日推荐 / 我喜欢）的硬前提，见 qqMusicQRLogin。
+    /// ptlogin 兜底路径没有这两个值，保持 nil（收藏会提示重新登录）。
+    private func qqSaveSession(
+        nickname: String?, encryptUin: String? = nil, loginType: Int? = nil
+    ) async {
         let accountID = cookieJar["uin"] ?? ""
         guard !accountID.isEmpty else {
             return fail("登录成功，但没拿到账号信息，请重试")
         }
         let credential = Self.cookieHeader(from: cookieJar)
-        let session = MusicSession(
+        var session = MusicSession(
             source: .qq, accountID: accountID, server: nil,
             provider: "qqmusic", revision: 0,
             credential: credential.isEmpty ? nil : credential,
             expiresAt: nil, displayName: nickname
         )
+        session.qqEncryptUin = encryptUin
+        session.qqLoginType = loginType
         sessionStore.save(session)
         await MainActor.run { self.state = .success }
     }
@@ -583,20 +590,41 @@ final class LoginService: NSObject, ObservableObject {
                 ?? ""
             let musicKey = (reqData["musickey"] as? String) ?? ""
             guard !musicIdString.isEmpty, !musicKey.isEmpty else { return false }
+            // v21：Cookie 罐改按安卓 qqAuthCookieHeader 同款拼装（v20 之前存的是
+            // Login 响应原样 login_type，与安卓映射值可能正好相反，用户数据接口
+            // 可能因此被拒）。同时把 v20 丢弃的 encryptUin 存进会话——DissInfo
+            // 的 enc_host_uin 就是它，缺了它安卓直接报「凭证缺少加密账号标识」，
+            // 这正是登录后每日推荐/我喜欢加载不出来的根因之一。
+            let loginType = reqData["loginType"] as? Int
+            let encryptUin = (reqData["encryptUin"] as? String) ?? ""
+            let openId = (reqData["openid"] as? String) ?? ""
+            let refreshToken = (reqData["refresh_token"] as? String) ?? ""
+            let unionId = (reqData["unionid"] as? String) ?? ""
             cookieJar["uin"] = musicIdString
             cookieJar["qqmusic_uin"] = musicIdString
             cookieJar["qm_keyst"] = musicKey
             cookieJar["qqmusic_key"] = musicKey
-            if let loginType = reqData["loginType"] as? Int {
-                cookieJar["login_type"] = String(loginType)
+            if loginType == 1 {
+                // 安卓微信分支：login_type=2 + wxuin（"o" + uin 左补 0 至 10 位）。
+                cookieJar["login_type"] = "2"
+                let padding = String(repeating: "0", count: max(0, 10 - musicIdString.count))
+                cookieJar["wxuin"] = "o" + padding + musicIdString
+                if !openId.isEmpty { cookieJar["wxopenid"] = openId }
+                if !unionId.isEmpty { cookieJar["wxunionid"] = unionId }
+                if !refreshToken.isEmpty { cookieJar["wxrefresh_token"] = refreshToken }
+            } else {
+                // 安卓 QQ 分支：login_type=1 + psrf_qqopenid / psrf_qqrefresh_token。
+                cookieJar["login_type"] = "1"
+                if !openId.isEmpty { cookieJar["psrf_qqopenid"] = openId }
+                if !refreshToken.isEmpty { cookieJar["psrf_qqrefresh_token"] = refreshToken }
             }
-            if let value = reqData["openid"] as? String, !value.isEmpty {
-                cookieJar["psrf_qqopenid"] = value
-            }
-            if let value = reqData["refresh_token"] as? String, !value.isEmpty {
-                cookieJar["psrf_qqrefresh_token"] = value
-            }
-            await qqSaveSession(nickname: nil)
+            cookieJar["psrf_musickey_createtime"] =
+                String(Int(Date().timeIntervalSince1970))
+            await qqSaveSession(
+                nickname: nil,
+                encryptUin: encryptUin.isEmpty ? nil : encryptUin,
+                loginType: loginType
+            )
             return await MainActor.run { self.state == .success }
         } catch {
             return false
