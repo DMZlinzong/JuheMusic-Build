@@ -48,9 +48,15 @@ enum NeteaseEAPI {
     static let desktopOSVersion = "Microsoft-Windows-10-Professional-build-19045-64bit"
 
     /// 组装明文 JSON 并算出 params。path 用完整 api path（如 "/api/login/qrcode/unikey"）。
+    /// v23（工作流 F 对齐）：新增 cookies 参数——安卓 NeteaseTransport 会把
+    /// 会话 Cookie 整体并入 header JSON（profile 字段 + deviceId/channel/
+    /// __remember_me 之后、__csrf 之前），且 __csrf 取 Cookie 里的同名值
+    /// （没有则 ""）。v22 及之前 iOS 的 header 从不带 Cookie，是与安卓
+    /// 线上构造唯一找出的字段级差异，现补齐。
     static func params(
         path: String, payload: [String: Any], headerBusiness: [String: String],
-        deviceId: String, requestId: String
+        deviceId: String, requestId: String,
+        cookies: [String: String] = [:]
     ) -> String? {
         var header: [String: Any] = [
             "os": "pc",
@@ -61,7 +67,8 @@ enum NeteaseEAPI {
             "__remember_me": "true",
         ]
         for (key, value) in headerBusiness { header[key] = value }
-        header["__csrf"] = ""
+        for (key, value) in cookies { header[key] = value }
+        header["__csrf"] = cookies["__csrf"] ?? ""
         header["requestId"] = requestId
         var body: [String: Any] = payload
         body["e_r"] = false
@@ -108,12 +115,99 @@ enum NeteaseEAPI {
     }
 }
 
+/// 网易 WEAPI 加密（v23 工作流 G）：网页端构造，直连 music.163.com/weapi/。
+/// 按公开标准 + 安卓 NeteaseCrypto.weapi 同常量复现：
+/// - 明文 JSON = 业务参数 + "e_r": false + "csrf_token"（安卓 transport 的
+///   WEB 编码正是这个形状，不带 EAPI 的 header 对象）；
+/// - params = AES-128-CBC 两次：先用预设 key "0CoJUm6Qyw8W8jud" 加密后
+///   base64，再用随机 16 位 secret key 加密再 base64；IV 固定
+///   "0102030405060708"，PKCS7 填充；
+/// - encSecKey = secret 反转后做无填充 RSA（公钥即下方 base64 DER，
+///   与安卓 NeteaseCrypto 里的公钥串逐字一致），结果 128 字节转小写 hex。
+/// RSA 走 Security 框架的 .rsaEncryptionRaw（无填充，与 weapi 的裸 RSA
+/// 一致）；若系统拒绝（返回 nil），网页端整体失败、按设计回落 PC/EAPI 路。
+enum NeteaseWEAPI {
+    static let presetKey = "0CoJUm6Qyw8W8jud"
+    static let iv = "0102030405060708"
+    static let rsaPublicKeyBase64 =
+        "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDgtQn2JZ34ZC28NWYpAUd98iZ37BUrX/aKzmFbt7clFSs6sXqHauqKWqdtLkF2KexO40H1YTX8z2lSgBBOAxLsvaklV8k4cBFK9snQXE9/DDaFt6Rr7iVZMldczhC0JNgTz+SHXT6CBHuX3e9SdB1Ua44oncaTWz7OBGLbCiK45wIDAQAB"
+    static let secretAlphabet =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+    static func params(
+        payload: [String: Any], csrf: String
+    ) -> (params: String, encSecKey: String)? {
+        var body: [String: Any] = payload
+        body["e_r"] = false
+        body["csrf_token"] = csrf
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: body, options: []),
+              let json = String(data: jsonData, encoding: .utf8) else { return nil }
+        let secret = String((0..<16).map { _ in secretAlphabet.randomElement() ?? "a" })
+        guard let first = aesCBCBase64(json, key: presetKey),
+              let second = aesCBCBase64(first, key: secret),
+              let encSecKey = rsaRawEncryptHex(String(secret.reversed())) else {
+            return nil
+        }
+        return (second, encSecKey)
+    }
+
+    /// AES-128-CBC + PKCS7，输出 base64（WEAPI 两段加密共用）。
+    static func aesCBCBase64(_ text: String, key: String) -> String? {
+        guard let keyData = key.data(using: .utf8), keyData.count == kCCKeySizeAES128,
+              let ivData = iv.data(using: .utf8),
+              let plainData = text.data(using: .utf8) else { return nil }
+        let cryptLength = plainData.count + kCCBlockSizeAES128
+        var cryptData = Data(count: cryptLength)
+        var numBytesEncrypted: size_t = 0
+        let status = keyData.withUnsafeBytes { keyPtr in
+            ivData.withUnsafeBytes { ivPtr in
+                plainData.withUnsafeBytes { dataPtr in
+                    cryptData.withUnsafeMutableBytes { cryptPtr in
+                        CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES128),
+                                CCOptions(kCCOptionPKCS7Padding),
+                                keyPtr.baseAddress, kCCKeySizeAES128,
+                                ivPtr.baseAddress,
+                                dataPtr.baseAddress, plainData.count,
+                                cryptPtr.baseAddress, cryptLength,
+                                &numBytesEncrypted)
+                    }
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        cryptData.count = numBytesEncrypted
+        return cryptData.base64EncodedString()
+    }
+
+    /// 无填充 RSA 加密（weapi encSecKey）：输入为反转后的 secret（16 字节），
+    /// 输出 128 字节密文的小写 hex（256 字符）。
+    static func rsaRawEncryptHex(_ text: String) -> String? {
+        guard let der = Data(base64Encoded: rsaPublicKeyBase64),
+              let plain = text.data(using: .utf8) else { return nil }
+        let attributes: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPublic,
+        ]
+        guard let publicKey = SecKeyCreateWithData(
+            der as CFData, attributes as CFDictionary, nil
+        ) else { return nil }
+        var error: Unmanaged<CFError>?
+        guard let encrypted = SecKeyCreateEncryptedData(
+            publicKey, .rsaEncryptionRaw, plain as CFData, &error
+        ) as Data? else { return nil }
+        return encrypted.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 /// 网易 EAPI deviceId：首次生成 UUID（小写）存 Keychain，之后一直用同一个（R3，
 /// 取 key 与轮询必须同一 deviceId；不随启动重生）。
 /// v10：service 名加了代际后缀（device → device2），v10 首次启动即生成一个全新的
 /// deviceId——v8/v9 那个用了很多次、反复报 -462，很可能已被风控标记。旧 Keychain
 /// 条目留在原 service 名下，不再被读。
-private enum NeteaseDeviceID {
+/// v23：去掉 private——工作流 B 的网易匿名取址（MusicSourceAPI）要共用
+/// 同一个 deviceId（与登录共用一个设备身份，和安卓 gateway 共用 session
+/// deviceId 同理）。
+enum NeteaseDeviceID {
     private static let service = "com.example.juhemusic.ios.netease.device2"
     private static let account = "deviceId"
 
@@ -182,6 +276,9 @@ final class LoginService: NSObject, ObservableObject {
     /// v19 诊断：QQ 音乐扫码的 MQTT 推送摘要（每条一行，最多留最后 6 行），
     /// 扫码页小字显示——定位“点确认后没反应”到底是没收到推送还是推送被误分。
     @Published private(set) var qqDebugLog: String = ""
+    /// v23（工作流 G）：网易当前登录路径名（"网页端" / "PC 端"），扫码页
+    /// 明示——用户一眼能分辨这张码走的是哪条构造；网页端失败自动回落 PC 端。
+    @Published private(set) var neteasePathName: String = ""
 
     private let sessionStore: SessionStore
     private var pollTask: Task<Void, Never>?
@@ -850,12 +947,28 @@ final class LoginService: NSObject, ObservableObject {
     /// v11：主路用安卓同款 EAPI header（不含业务参数，见 V11-NOTES.md Step 2）；
     /// 若取 key 失败，兜底用旧 EAPI（header 含业务参数）再跑一次。跑满 6 张码仍未登上
     /// 时不再重复烧请求（网易限流到 2026-11-28 12:30 才能测，新路径记为未测试）。
+    /// v23（工作流 F）：与安卓 v33 逐项 diff 定版——unikey type=3（整数）、
+    /// 轮询 type="3"（字符串）、二维码内容、EAPI 加密、URL、UA/Referer、
+    /// deviceId（UUID 小写持久化）、-462 等未知码继续轮询同 key——全部一致；
+    /// 唯一字段级差异是安卓 transport 把会话 Cookie 并入 EAPI header JSON，
+    /// 本版已补齐（见 NeteaseEAPI.params 的 cookies 参数）。
+    /// v23（工作流 G）：新增网页端（WEAPI 直连 music.163.com）为新主路——
+    /// 扫码 App 里提示的不再是 PC 端登录；PC/EAPI 降为兜底：网页端取 key
+    /// 失败或轮询终局失败才回落。扫码页文案带路径名（neteasePathName 与
+    /// statusDetail 的【网页端】/【PC 端】前缀），每轮 poll code 追加进
+    /// statusDetail 的「码序」（F 的诊断要求），截图即可定版卡在哪一步。
     private func neteaseLoginFlow() async {
-        switch await neteaseLoginRun(useAndroidHeader: true) {
+        // G：网页端主路（最多 3 张码，失败尽快回落 PC 端做 A/B）。
+        if await neteaseLoginRun(kind: .web, maxCodes: 3) == .loggedIn {
+            return
+        }
+        if Task.isCancelled { return }
+        // PC/EAPI 兜底：先安卓同款 header，取 key 失败再用旧 header 变体。
+        switch await neteaseLoginRun(kind: .pcMain, maxCodes: 6) {
         case .loggedIn:
             return
         case .keyFetchFailed:
-            _ = await neteaseLoginRun(useAndroidHeader: false)
+            _ = await neteaseLoginRun(kind: .pcLegacyHeader, maxCodes: 6)
         case .exhausted:
             return
         }
@@ -867,17 +980,68 @@ final class LoginService: NSObject, ObservableObject {
         case exhausted
     }
 
-    private func neteaseLoginRun(useAndroidHeader: Bool) async -> NeteaseRunResult {
+    /// 登录路径种类：网页端（WEAPI）/ PC 端安卓 header / PC 端旧 header 变体。
+    private enum NeteasePathKind {
+        case web
+        case pcMain
+        case pcLegacyHeader
+
+        var label: String {
+            switch self {
+            case .web: return "网页端"
+            case .pcMain, .pcLegacyHeader: return "PC 端"
+            }
+        }
+    }
+
+    /// 按当前路径构造一条网易登录请求（unikey / client/login 共用）。
+    private func neteaseLoginRequest(
+        kind: NeteasePathKind, apiPath: String,
+        payload: [String: Any], legacyBusiness: [String: String],
+        deviceId: String
+    ) -> URLRequest? {
+        switch kind {
+        case .web:
+            return neteaseWEAPIRequest(apiPath: apiPath, payload: payload)
+        case .pcMain:
+            return neteaseEAPIRequest(
+                apiPath: apiPath, payload: payload,
+                headerBusiness: [:], deviceId: deviceId
+            )
+        case .pcLegacyHeader:
+            return neteaseEAPIRequest(
+                apiPath: apiPath, payload: payload,
+                headerBusiness: legacyBusiness, deviceId: deviceId
+            )
+        }
+    }
+
+    /// 状态文案统一格式：【路径名】正文（码序：最近 10 个 poll code）。
+    private func neteaseStatusText(
+        kind: NeteasePathKind, _ base: String, codes: [Int]
+    ) -> String {
+        var text = "【\(kind.label)】\(base)"
+        if !codes.isEmpty {
+            text += "（码序：" + codes.suffix(10).map(String.init).joined(separator: " ") + "）"
+        }
+        return text
+    }
+
+    private func neteaseLoginRun(
+        kind: NeteasePathKind, maxCodes: Int
+    ) async -> NeteaseRunResult {
         let deviceId = NeteaseDeviceID.current()
-        for _ in 0..<6 {
+        await MainActor.run { self.neteasePathName = kind.label }
+        for _ in 0..<maxCodes {
             if Task.isCancelled { return .exhausted }
-            // 1. 取 key（EAPI）。
+            // 1. 取 key。
             let key: String
             do {
-                guard let keyRequest = neteaseEAPIRequest(
+                guard let keyRequest = neteaseLoginRequest(
+                    kind: kind,
                     apiPath: "/api/login/qrcode/unikey",
                     payload: ["type": 3],
-                    headerBusiness: useAndroidHeader ? [:] : ["type": "3"],
+                    legacyBusiness: ["type": "3"],
                     deviceId: deviceId
                 ) else {
                     fail("网易云服务不可用，请重试")
@@ -886,8 +1050,15 @@ final class LoginService: NSObject, ObservableObject {
                 let (data, response) = try await urlSession.data(for: keyRequest)
                 guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      (json["code"] as? Int) == 200,
-                      let value = json["unikey"] as? String, !value.isEmpty else {
+                      (json["code"] as? Int) == 200 else {
+                    fail("网易云服务不可用，请重试")
+                    return .keyFetchFailed
+                }
+                // 安卓 gateway 同款：unikey 先取顶层，没有再看嵌套 data 对象
+                // （网页端 WEAPI 的 unikey 响应正是 {code:200, data:{unikey}}）。
+                let value = (json["unikey"] as? String)
+                    ?? ((json["data"] as? [String: Any])?["unikey"] as? String)
+                guard let value, !value.isEmpty else {
                     fail("网易云服务不可用，请重试")
                     return .keyFetchFailed
                 }
@@ -897,7 +1068,7 @@ final class LoginService: NSObject, ObservableObject {
                 fail("网络异常，请重试")
                 return .keyFetchFailed
             }
-            // 2. 本地生成二维码（内容与安卓侧一致）。
+            // 2. 本地生成二维码（内容与安卓侧一致，两条路径共用）。
             let qrContent = "https://music.163.com/login?codekey=\(key)"
             guard let qrImage = Self.makeQRCode(from: qrContent) else {
                 fail("二维码生成失败，请重试")
@@ -905,21 +1076,27 @@ final class LoginService: NSObject, ObservableObject {
             }
             await MainActor.run {
                 self.state = .waitingForScan(image: qrImage, key: key)
-                self.statusDetail = "等待扫码（轮询中）…"
+                self.statusDetail = self.neteaseStatusText(
+                    kind: kind, "等待扫码（轮询中）…", codes: []
+                )
             }
 
-            // 3. 轮询 client/login（EAPI；单张码最多 150 次 ≈ 5 分钟，给相册交接留足时间）。
+            // 3. 轮询 client/login（单张码最多 150 次 ≈ 5 分钟，给相册交接留足时间）。
+            // v23（F 诊断）：每轮 code 追加进 pollCodes 并写进状态文案的
+            // 「码序」，用户截图即可看到卡在哪个码、序列如何变化。
             var sawScanned = false
             var riskControlNote: String? = nil
+            var pollCodes: [Int] = []
             pollLoop: for pollIndex in 0..<150 {
                 if Task.isCancelled { return .exhausted }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 if Task.isCancelled { return .exhausted }
                 do {
-                    guard let pollRequest = neteaseEAPIRequest(
+                    guard let pollRequest = neteaseLoginRequest(
+                        kind: kind,
                         apiPath: "/api/login/qrcode/client/login",
                         payload: ["key": key, "type": "3"],
-                        headerBusiness: useAndroidHeader ? [:] : ["key": key, "type": "3"],
+                        legacyBusiness: ["key": key, "type": "3"],
                         deviceId: deviceId
                     ) else {
                         continue
@@ -935,6 +1112,7 @@ final class LoginService: NSObject, ObservableObject {
                           let code = json["code"] as? Int else {
                         continue
                     }
+                    pollCodes.append(code)
                     switch code {
                     case 803:
                         // 803 的响应体里也可能直接带 cookie 串（MUSIC_U=…），一并收进罐子。
@@ -953,17 +1131,28 @@ final class LoginService: NSObject, ObservableObject {
                             ?? (profile?["userId"] as? String)
                             ?? (profile?["uid"] as? String)
                         let nickname = profile?["nickname"] as? String
-                        await MainActor.run { self.statusDetail = "已确认，正在保存会话…" }
+                        await MainActor.run {
+                            self.statusDetail = self.neteaseStatusText(
+                                kind: kind, "已确认，正在保存会话…", codes: pollCodes
+                            )
+                        }
                         await neteaseFinishLogin(uid: uid, nickname: nickname)
                         return await MainActor.run { self.state == .success } ? .loggedIn : .exhausted
                     case 802:
                         sawScanned = true
                         await MainActor.run {
                             self.state = .scanned
-                            self.statusDetail = "已扫码，等待在手机上点确认…"
+                            self.statusDetail = self.neteaseStatusText(
+                                kind: kind, "已扫码，等待在手机上点确认…", codes: pollCodes
+                            )
                         }
                         continue
                     case 801:
+                        await MainActor.run {
+                            self.statusDetail = self.neteaseStatusText(
+                                kind: kind, "等待扫码（轮询中）…", codes: pollCodes
+                            )
+                        }
                         continue
                     case 800:
                         // 二维码过期：跳出内层，外层自动取新码继续。
@@ -971,15 +1160,29 @@ final class LoginService: NSObject, ObservableObject {
                     case -462, 8810, 8821:
                         // v9：风控不是终局错误，不 fail，继续轮询。用户在网易云音乐里点确认并
                         // 完成验证后，轮询会返 803 成功。R4：首次出现时记下轮询次数与是否到过 802。
+                        // v23（F）：安卓 BindingViewModel 对 800–803 之外的码同样是
+                        // 「保持同 key 继续轮询」，与此处一致；码序诊断能直接证明
+                        // 服务端到底回了什么序列。
                         if riskControlNote == nil {
                             riskControlNote = "（第 \(pollIndex + 1) 次轮询，\(sawScanned ? "已扫码待确认" : "未扫码")）"
                         }
                         await MainActor.run {
                             if sawScanned { self.state = .scanned }
-                            self.statusDetail = "网易要求完成验证，请在网易云音乐里点确认并完成验证\(riskControlNote ?? "")"
+                            self.statusDetail = self.neteaseStatusText(
+                                kind: kind,
+                                "网易要求完成验证，请在网易云音乐里点确认并完成验证\(riskControlNote ?? "")",
+                                codes: pollCodes
+                            )
                         }
                         continue
                     default:
+                        // 安卓同款：未知码不终局，保持同 key 继续轮询。
+                        await MainActor.run {
+                            self.statusDetail = self.neteaseStatusText(
+                                kind: kind, "等待确认（服务端返回 \(code)，继续轮询）…",
+                                codes: pollCodes
+                            )
+                        }
                         continue
                     }
                 } catch {
@@ -1007,7 +1210,8 @@ final class LoginService: NSObject, ObservableObject {
         let requestId = "\(Int(Date().timeIntervalSince1970 * 1000))_\(Int.random(in: 1000...9999))"
         guard let params = NeteaseEAPI.params(
             path: apiPath, payload: payload, headerBusiness: headerBusiness,
-            deviceId: deviceId, requestId: requestId
+            deviceId: deviceId, requestId: requestId,
+            cookies: cookieJar
         ) else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -1020,6 +1224,39 @@ final class LoginService: NSObject, ObservableObject {
             request.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
         request.httpBody = "params=\(params)".data(using: .utf8)
+        return request
+    }
+
+    /// 组装一条网易 WEAPI 请求（v23 工作流 G）：URL 为 music.163.com +
+    /// "weapi/" + apiPath 去掉 "/api/" 前缀；body 为表单
+    /// params=<WEAPI 密文>&encSecKey=<RSA hex>；头与 EAPI 同款
+    /// （Accept、Referer、桌面 Chrome UA、Cookie 罐）。csrf_token 取 Cookie
+    /// 罐里的 __csrf（没有则 ""，与安卓 transport 的 WEB 编码一致）。
+    private func neteaseWEAPIRequest(
+        apiPath: String, payload: [String: Any]
+    ) -> URLRequest? {
+        guard apiPath.hasPrefix("/api/") else { return nil }
+        let urlPath = String(apiPath.dropFirst("/api/".count))
+        guard let url = URL(string: "https://music.163.com/weapi/" + urlPath) else { return nil }
+        guard let pair = NeteaseWEAPI.params(
+            payload: payload, csrf: cookieJar["__csrf"] ?? ""
+        ) else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        request.setValue(NeteaseEAPI.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+        let cookie = Self.cookieHeader(from: cookieJar)
+        if !cookie.isEmpty {
+            request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let encodedParams = pair.params.addingPercentEncoding(
+            withAllowedCharacters: allowed
+        ) ?? pair.params
+        request.httpBody = "params=\(encodedParams)&encSecKey=\(pair.encSecKey)"
+            .data(using: .utf8)
         return request
     }
 
