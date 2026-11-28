@@ -116,6 +116,15 @@ protocol MusicSourceAPI {
     func qqUserSections(
         session: MusicSession
     ) async -> (sections: [RecommendationSection], diagnostic: String)
+    /// v23（工作流 D）：双平台聚合首页——每日推荐 + 推荐歌单 + 收藏歌曲，
+    /// 每项带来源；需登录而未登录的平台给占位行。不抛错，逐项诊断带回。
+    func homeFeed(
+        qqSession: MusicSession?, neteaseSession: MusicSession?
+    ) async -> (sections: [RecommendationSection], diagnostic: String)
+    /// v23（工作流 D）：拉一个推荐歌单的全部歌曲（点开推荐歌单时用）。
+    func playlistSongs(
+        ref: PlaylistRef, qqSession: MusicSession?, neteaseSession: MusicSession?
+    ) async -> [Song]
 }
 
 /// 默认实现：URLSession 直连上游。
@@ -159,6 +168,24 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         // v22：全程写播放诊断（音源 / 服务端 code / 是否取到地址 / host / 失败
         // 原因）到 PlaybackDiagnosticCenter，播放页小字展示——v21 之前取址失败
         // 被 PlaybackService 静默吞掉，用户只能报「没反应」。
+        // v23（工作流 A）：QQ 改走候选循环取址（安卓 songUrl 原样：按档位
+        // 候选列表逐个 filename 请求，逐个看 midurlinfo 的 result 与 purl，
+        // sip 过滤 + Range 探测），不再只发一个候选。
+        if song.source == .qq {
+            return try await qqResolve(
+                song: song, quality: quality, allowDolby: allowDolby, session: session
+            )
+        }
+        // v23（工作流 B）：网易无会话时改走官方 EAPI 直连匿名取址
+        // （/api/song/enhance/player/url/v1，安卓 gateway 同款），不再走
+        // 中继——中继对未登录的 ncm/song/url 返回 401，v22 真机误报
+        // 「登录已过期」。有会话时保留原中继路径。
+        if song.source == .netease,
+           (session?.credential ?? "").isEmpty {
+            return try await neteaseAnonymousResolve(
+                song: song, quality: quality, allowDolby: allowDolby
+            )
+        }
         let request: URLRequest
         do {
             request = try SourceEndpoints.resolveRequest(
@@ -222,6 +249,282 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return "\(sourceName) 取址 \(codeText)，未取到地址"
     }
 
+    // MARK: - QQ 候选循环取址（v23 工作流 A，安卓 songUrl 原样）
+
+    /// 安卓 QqMusicStreamQuality.candidates(level) + candidates("standard")
+    /// 的 iOS 可播子集：ogg 候选（O800/O601/O801）AVPlayer 播不了，剔除，
+    /// 其余保持安卓顺序；末尾统一并上 standard 候选并去重（安卓原样）。
+    private static func qqCandidates(
+        quality: AudioQuality, allowDolby: Bool
+    ) -> [(prefix: String, ext: String)] {
+        let level: [(String, String)]
+        switch quality {
+        case .standard:
+            level = [("M500", "mp3"), ("C400", "m4a")]
+        case .exhigh:
+            // 安卓 exhigh 原序：O800(ogg) / M800 / O601(ogg) / C600。
+            level = [("M800", "mp3"), ("C600", "m4a")]
+        case .dolby:
+            // 安卓 dolby 仅在 supportsDolby 时给 D008/D004，否则回本档列表。
+            level = allowDolby
+                ? [("D008", "mp4"), ("D004", "mp4")]
+                : [("M500", "mp3"), ("C400", "m4a"), ("M800", "mp3"),
+                   ("F000", "flac"), ("RS01", "flac"), ("Q000", "flac"),
+                   ("AI00", "flac")]
+        case .auto:
+            // 安卓 auto 原序：M500 / C400 / M800 / O800(ogg) / F000 / RS01 /
+            // Q000 / AI00。
+            level = [("M500", "mp3"), ("C400", "m4a"), ("M800", "mp3"),
+                     ("F000", "flac"), ("RS01", "flac"), ("Q000", "flac"),
+                     ("AI00", "flac")]
+        }
+        var seen = Set<String>()
+        return (level + [("M500", "mp3"), ("C400", "m4a")]).filter {
+            seen.insert("\($0.0).\($0.1)").inserted
+        }.map { (prefix: $0.0, ext: $0.1) }
+    }
+
+    /// 安卓 songUrl 主循环：逐候选发 UrlGetVkey → 看 midurlinfo[0] 的
+    /// result 与 purl/wifiurl/flowurl → sip 过滤拼接 → Range 探测首个
+    /// 非 404。每一步都写进诊断行（文件名 / mid 来源 / result / purl 长），
+    /// 下次截图即可定版，不再只有一句「code=0，未取到地址」。
+    private func qqResolve(
+        song: Song, quality: AudioQuality, allowDolby: Bool, session: MusicSession?
+    ) async throws -> AudioSource {
+        // 安卓：mediaMid 不合 [A-Za-z0-9]{1,64} 时回退用 songmid 本身。
+        let midPattern = "^[A-Za-z0-9]{1,64}$"
+        let midIsValid = song.mediaMid.map {
+            $0.range(of: midPattern, options: .regularExpression) != nil
+        } ?? false
+        let fileMid = midIsValid ? (song.mediaMid ?? song.id) : song.id
+        let midLabel = song.mediaMid == nil
+            ? "无mediaMid,用songmid"
+            : (midIsValid ? "mediaMid" : "mediaMid非法,用songmid")
+        var attempts: [String] = []
+        var lastTopCode: Int?
+        for candidate in Self.qqCandidates(quality: quality, allowDolby: allowDolby) {
+            if Task.isCancelled { throw CancellationError() }
+            let filename = "\(candidate.prefix)\(song.id)\(fileMid).\(candidate.ext)"
+            let request: URLRequest
+            do {
+                request = try SourceEndpoints.qqResolveRequest(
+                    song: song, filename: filename, session: session
+                )
+            } catch {
+                attempts.append("\(filename):请求构造失败")
+                continue
+            }
+            let data: Data
+            do {
+                data = try await perform(request)
+            } catch let error as SourceError {
+                attempts.append("\(filename):\(error.errorDescription ?? "请求失败")")
+                continue
+            } catch {
+                attempts.append("\(filename):\(error.localizedDescription)")
+                continue
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: data)
+                    as? [String: Any] else {
+                attempts.append("\(filename):响应非JSON")
+                continue
+            }
+            let req = (json["music.vkey.GetVkey.UrlGetVkey"] as? [String: Any])
+                ?? (json["req_0"] as? [String: Any])
+            if let code = (req?["code"] as? Int) ?? (json["code"] as? Int) {
+                lastTopCode = code
+            }
+            guard let reqData = req?["data"] as? [String: Any],
+                  let infos = reqData["midurlinfo"] as? [[String: Any]],
+                  let info = infos.first else {
+                attempts.append("\(filename):无midurlinfo")
+                continue
+            }
+            let result = (info["result"] as? Int) ?? -1
+            var part = ""
+            for key in ["purl", "wifiurl", "flowurl"] {
+                if let value = info[key] as? String, !value.isEmpty {
+                    part = value
+                    break
+                }
+            }
+            if part.isEmpty {
+                attempts.append("\(filename):result=\(result) purl长=0")
+                continue
+            }
+            // purl 本身是完整 http 地址时直接用（安卓原样）。
+            var candidateURLs: [String] = []
+            if part.hasPrefix("http") {
+                candidateURLs = [part]
+            } else {
+                var sips: [String] = []
+                for raw in (reqData["sip"] as? [String]) ?? [] {
+                    guard var components = URLComponents(string: raw),
+                          let host = components.host?.lowercased(),
+                          host == "qq.com" || host.hasSuffix(".qq.com")
+                            || host == "gtimg.cn" || host.hasSuffix(".gtimg.cn"),
+                          components.user == nil, components.password == nil
+                    else { continue }
+                    components.scheme = "https"
+                    guard var sip = components.string else { continue }
+                    if !sip.hasSuffix("/") { sip += "/" }
+                    if !sips.contains(sip) { sips.append(sip) }
+                }
+                sips = Array(sips.prefix(2))
+                sips.append("https://isure.stream.qqmusic.qq.com/")
+                candidateURLs = sips.map { $0 + part }
+            }
+            if let urlString = await firstPlayableQQURL(from: candidateURLs),
+               let url = URL(string: urlString) {
+                PlaybackDiagnosticCenter.shared.record(
+                    "QQ音乐 取址 code=\(lastTopCode ?? 0) 成功：\(filename)"
+                    + "（mid=\(midLabel)）result=\(result) purl长=\(part.count)"
+                    + " host=\(url.host ?? "?")"
+                )
+                return AudioSource(
+                    url: url, md5: nil, format: candidate.ext,
+                    quality: quality, isDolby: allowDolby && quality == .dolby,
+                    isFromCache: false, cacheKey: nil
+                )
+            }
+            attempts.append("\(filename):result=\(result) purl长=\(part.count) 探测全404")
+        }
+        PlaybackDiagnosticCenter.shared.record(
+            "QQ音乐 取址 code=\(lastTopCode ?? -1) 未取到地址（mid=\(midLabel)）："
+            + attempts.joined(separator: "；")
+        )
+        throw SourceError.noURLReturned
+    }
+
+    /// 安卓 firstNonMissingQqUrl：逐个 Range 探测（bytes=0-0），
+    /// qq/gtimg 域名才真探测（网络异常视为可用、非 404 即命中），
+    /// 其它域名直接接受；最多探测 6 个。
+    private func firstPlayableQQURL(from urls: [String]) async -> String? {
+        var probes = 0
+        for urlString in urls {
+            guard let url = URL(string: urlString) else { continue }
+            let host = url.host?.lowercased() ?? ""
+            let isQQHost = host == "qq.com" || host.hasSuffix(".qq.com")
+                || host == "gtimg.cn" || host.hasSuffix(".gtimg.cn")
+            if !isQQHost { return urlString }
+            if probes >= 6 { break }
+            probes += 1
+            var request = URLRequest(url: url)
+            request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+            do {
+                let (_, response) = try await session.data(for: request)
+                if let http = response as? HTTPURLResponse, http.statusCode == 404 {
+                    continue
+                }
+                return urlString
+            } catch {
+                // 安卓：IOException → 接受该地址（探测失败不等于资源不存在）。
+                return urlString
+            }
+        }
+        return nil
+    }
+
+    // MARK: - 网易无会话匿名取址（v23 工作流 B，安卓 gateway 同款 EAPI 直连）
+
+    /// 安卓 MusicRepository.source → NeteaseGateway.request("ncm/song/url")
+    /// 的直连形状：EAPI POST /api/song/enhance/player/url/v1，
+    /// payload {ids: "[<id>]", level, encodeType: "flac"}（level=sky 时加
+    /// immerseType: "c51"），header 为桌面指纹 + 本机 deviceId、无登录 Cookie。
+    /// 官方接口对免费歌曲匿名即返回地址；VIP/无版权歌曲返回 data[0].url
+    /// 为空——诊断行把这两种情况与网络/服务端错误分开写明，不再误报
+    /// 「登录已过期」。
+    private func neteaseAnonymousResolve(
+        song: Song, quality: AudioQuality, allowDolby: Bool
+    ) async throws -> AudioSource {
+        let level: String
+        switch quality {
+        case .standard: level = "standard"
+        case .exhigh, .auto: level = "exhigh"
+        case .dolby: level = "sky"
+        }
+        var payload: [String: Any] = [
+            "ids": "[\(song.id)]",
+            "level": level,
+            "encodeType": "flac",
+        ]
+        if level == "sky" { payload["immerseType"] = "c51" }
+        let apiPath = "/api/song/enhance/player/url/v1"
+        guard let params = NeteaseEAPI.params(
+            path: apiPath, payload: payload, headerBusiness: [:],
+            deviceId: NeteaseDeviceID.current(),
+            requestId: "\(Int(Date().timeIntervalSince1970 * 1000))_\(Int.random(in: 1000...9999))"
+        ) else {
+            PlaybackDiagnosticCenter.shared.record("网易云音乐 取址失败：请求构造失败")
+            throw SourceError.invalidResponse
+        }
+        var request = URLRequest(
+            url: URL(string: "https://interfacepc.music.163.com/eapi/song/enhance/player/url/v1")!
+        )
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        request.setValue(NeteaseEAPI.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+        request.httpBody = "params=\(params)".data(using: .utf8)
+        let data: Data
+        let http: HTTPURLResponse
+        do {
+            let (rawData, response) = try await session.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse else {
+                PlaybackDiagnosticCenter.shared.record("网易云音乐 取址失败：无 HTTP 响应")
+                throw SourceError.invalidResponse
+            }
+            data = rawData
+            http = httpResponse
+        } catch let error as SourceError {
+            throw error
+        } catch {
+            PlaybackDiagnosticCenter.shared.record(
+                "网易云音乐 取址失败：网络异常（\(error.localizedDescription)）"
+            )
+            throw SourceError.network(error)
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            PlaybackDiagnosticCenter.shared.record(
+                "网易云音乐 取址失败：服务端 HTTP \(http.statusCode)"
+            )
+            throw SourceError.httpStatus(http.statusCode)
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            PlaybackDiagnosticCenter.shared.record("网易云音乐 取址失败：响应不是 JSON")
+            throw SourceError.invalidResponse
+        }
+        let code = (json["code"] as? Int) ?? -1
+        let items = (json["data"] as? [[String: Any]]) ?? []
+        let first = items.first
+        if let rawURL = first?["url"] as? String, !rawURL.isEmpty {
+            var urlString = rawURL
+            if urlString.hasPrefix("http://") {
+                urlString = "https://" + String(urlString.dropFirst("http://".count))
+            }
+            if let url = URL(string: urlString) {
+                PlaybackDiagnosticCenter.shared.record(
+                    "网易云音乐 取址 code=\(code)，已取到地址（\(url.host ?? "?")，匿名直连）"
+                )
+                return AudioSource(
+                    url: url,
+                    md5: first?["md5"] as? String,
+                    format: first?["type"] as? String,
+                    quality: quality, isDolby: allowDolby && quality == .dolby,
+                    isFromCache: false, cacheKey: nil
+                )
+            }
+        }
+        // 服务端应答了但没给地址：多为 VIP/无版权/需登录——与传输错误分开。
+        let itemCode = (first?["code"] as? Int) ?? code
+        PlaybackDiagnosticCenter.shared.record(
+            "网易云音乐 取址 code=\(code)：此歌未登录取不到地址（条目 code=\(itemCode)，"
+            + "多为 VIP 或无版权歌曲，登录网易云后可播）"
+        )
+        throw SourceError.noURLReturned
+    }
+
     // MARK: - 歌词
 
     func fetchLyrics(song: Song) async throws -> String {
@@ -283,6 +586,269 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return (sections, lines.joined(separator: "；"))
     }
 
+    // MARK: - 双平台聚合首页（v23 工作流 D）
+
+    /// 首页三区：每日推荐（双平台歌曲合并）/ 推荐歌单（双平台歌单合并）/
+    /// 收藏歌曲（双平台喜欢合并）。每项自带来源（song/playlist 的 source），
+    /// 视图层据此打标签。需登录而未登录的平台在对应区放占位行明示，
+    /// 不拿别的内容冒充。
+    func homeFeed(
+        qqSession: MusicSession?, neteaseSession: MusicSession?
+    ) async -> (sections: [RecommendationSection], diagnostic: String) {
+        var diagnostics: [String] = []
+
+        // 每日推荐
+        var dailyItems: [RecommendationItem] = []
+        if let qqSession {
+            let daily = await qqDailySongs(session: qqSession)
+            diagnostics.append("QQ " + daily.diagnostic)
+            dailyItems += daily.songs.map {
+                RecommendationItem(title: $0.title, subtitle: $0.artist, song: $0, keyword: nil)
+            }
+        } else {
+            dailyItems.append(Self.loginPlaceholder(source: .qq, area: "每日推荐"))
+        }
+        if let neteaseSession {
+            let daily = await neteaseDailySongs(session: neteaseSession)
+            diagnostics.append("网易 " + daily.diagnostic)
+            dailyItems += daily.songs.map {
+                RecommendationItem(title: $0.title, subtitle: $0.artist, song: $0, keyword: nil)
+            }
+        } else {
+            dailyItems.append(Self.loginPlaceholder(source: .netease, area: "每日推荐"))
+        }
+
+        // 推荐歌单
+        var playlistItems: [RecommendationItem] = []
+        if let qqSession {
+            let playlists = await qqRecommendedPlaylists(session: qqSession)
+            diagnostics.append("QQ " + playlists.diagnostic)
+            playlistItems += playlists.items
+        } else {
+            playlistItems.append(Self.loginPlaceholder(source: .qq, area: "推荐歌单"))
+        }
+        let nePlaylists = await neteaseRecommendedPlaylists()
+        diagnostics.append("网易 " + nePlaylists.diagnostic)
+        playlistItems += nePlaylists.items
+
+        // 收藏歌曲（显示上限 60 项，完整列表放 allSongs 供「全部 >」）
+        var likedSongs: [Song] = []
+        var likedItems: [RecommendationItem] = []
+        if let qqSession {
+            let liked = await qqLikedSongs(session: qqSession)
+            diagnostics.append("QQ " + liked.diagnostic)
+            likedSongs += liked.songs
+        } else {
+            likedItems.append(Self.loginPlaceholder(source: .qq, area: "收藏歌曲"))
+        }
+        if let neteaseSession {
+            let liked = await neteaseLikedSongs(session: neteaseSession)
+            diagnostics.append("网易 " + liked.diagnostic)
+            likedSongs += liked.songs
+        } else {
+            likedItems.append(Self.loginPlaceholder(source: .netease, area: "收藏歌曲"))
+        }
+        likedItems += likedSongs.prefix(60).map {
+            RecommendationItem(title: $0.title, subtitle: $0.artist, song: $0, keyword: nil)
+        }
+
+        let sections = [
+            RecommendationSection(title: "每日推荐", items: dailyItems),
+            RecommendationSection(title: "推荐歌单", items: playlistItems),
+            RecommendationSection(
+                title: "收藏歌曲", items: likedItems,
+                allSongs: likedSongs.isEmpty ? nil : likedSongs
+            ),
+        ]
+        return (sections, diagnostics.joined(separator: "；"))
+    }
+
+    /// 占位行：某平台某区内容需登录而未登录时明示（点按无动作）。
+    private static func loginPlaceholder(
+        source: MusicSource, area: String
+    ) -> RecommendationItem {
+        RecommendationItem(
+            title: "\(area)（\(source.displayName)）",
+            subtitle: "登录\(source.displayName)后可见",
+            song: nil, keyword: nil, playlist: nil,
+            isPlaceholder: true, sourceTag: source.displayName
+        )
+    }
+
+    /// 拉一个推荐歌单的全部歌曲（点开推荐歌单时调用）。
+    func playlistSongs(
+        ref: PlaylistRef, qqSession: MusicSession?, neteaseSession: MusicSession?
+    ) async -> [Song] {
+        switch ref.source {
+        case .qq:
+            guard let qqSession else { return [] }
+            var collected: [Song] = []
+            var begin = 0
+            for _ in 0..<10 {
+                var param: [String: Any] = [
+                    "disstid": Int(ref.id) ?? 0, "tag": true,
+                    "song_begin": begin, "song_num": 100,
+                    "userinfo": true, "orderlist": true, "onlysonglist": true,
+                ]
+                if let encryptUin = qqSession.qqEncryptUin, !encryptUin.isEmpty {
+                    param["enc_host_uin"] = encryptUin
+                }
+                let result = await qqCGICall(
+                    module: "music.srfDissInfo.DissInfo", method: "CgiGetDiss",
+                    param: param, session: qqSession
+                )
+                guard let data = result.data else { break }
+                let page = Self.qqSongs(fromDissData: data)
+                collected += page
+                begin += 100
+                if page.count < 100 { break }
+            }
+            return collected
+        case .netease:
+            guard let json = await neteaseRelayJSON(
+                path: "ncm/playlist/detail",
+                query: ["id": ref.id], session: neteaseSession
+            ), let playlist = json["playlist"] as? [String: Any],
+               let tracks = playlist["tracks"] as? [[String: Any]] else {
+                return []
+            }
+            return tracks.compactMap { Song(from: $0, source: .netease) }
+        }
+    }
+
+    /// QQ 推荐歌单（安卓 recommendedPlaylists 原样）：cgi
+    /// music.playlist.PlaylistSquare / GetRecommendFeed，param
+    /// {From: 0, Size: 20}；响应 data 的 List/songlists/v_playlist/playlists
+    /// 任一数组为歌单列表，条目按 normalizeFeedPlaylist 同款字段归一。
+    private func qqRecommendedPlaylists(
+        session: MusicSession
+    ) async -> (items: [RecommendationItem], diagnostic: String) {
+        let result = await qqCGICall(
+            module: "music.playlist.PlaylistSquare", method: "GetRecommendFeed",
+            param: ["From": 0, "Size": 20],
+            session: session
+        )
+        guard let data = result.data else {
+            return ([], "推荐歌单失败：\(result.failure ?? "未知原因")")
+        }
+        var rawList: [[String: Any]] = []
+        for key in ["List", "songlists", "v_playlist", "playlists"] {
+            if let arr = data[key] as? [[String: Any]] { rawList = arr; break }
+        }
+        let items = rawList.compactMap { entry -> RecommendationItem? in
+            let dict = (entry["Playlist"] as? [String: Any])
+                ?? (entry["basic"] as? [String: Any]) ?? entry
+            var id: String?
+            for key in ["tid", "id", "dissid"] {
+                if let value = dict[key] as? String, !value.isEmpty { id = value; break }
+                if let value = dict[key] as? Int, value > 0 { id = String(value); break }
+            }
+            let title = (dict["title"] as? String) ?? (dict["name"] as? String) ?? ""
+            guard let id, !title.isEmpty else { return nil }
+            var subtitle = (dict["subtitle"] as? String)
+                ?? (dict["description"] as? String)
+            if subtitle == nil,
+               let creator = dict["creator"] as? [String: Any] {
+                subtitle = (creator["nick"] as? String)
+                    ?? (creator["nickname"] as? String)
+            }
+            return RecommendationItem(
+                title: title, subtitle: subtitle, song: nil, keyword: nil,
+                playlist: PlaylistRef(source: .qq, id: id, title: title)
+            )
+        }
+        return (items, "推荐歌单成功：\(items.count) 个")
+    }
+
+    /// 网易中继 GET（JSON 对象）；失败返回 nil（调用方写诊断，不抛错）。
+    private func neteaseRelayJSON(
+        path: String, query: [String: String], session: MusicSession?
+    ) async -> [String: Any]? {
+        var components = URLComponents(
+            url: config.neteaseRelayBaseURL, resolvingAgainstBaseURL: false
+        )
+        let basePath = components?.path ?? ""
+        var joined = (basePath as NSString).appendingPathComponent(path)
+        if !joined.hasPrefix("/") { joined = "/" + joined }
+        components?.path = joined
+        components?.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
+        guard let url = components?.url else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if let credential = session?.credential, !credential.isEmpty {
+            request.setValue(credential, forHTTPHeaderField: "Cookie")
+        }
+        guard let data = try? await perform(request) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    /// 网易每日推荐（需登录）：中继 ncm/recommend/songs 带会话 Cookie。
+    private func neteaseDailySongs(
+        session: MusicSession
+    ) async -> (songs: [Song], diagnostic: String) {
+        guard let json = await neteaseRelayJSON(
+            path: "ncm/recommend/songs", query: [:], session: session
+        ), let data = json["data"] as? [String: Any],
+           let daily = data["dailySongs"] as? [[String: Any]] else {
+            return ([], "每日推荐失败：中继未返回数据（会话可能已失效）")
+        }
+        let songs = daily.compactMap { Song(from: $0, source: .netease) }
+        return (songs, "每日推荐成功：\(songs.count) 首")
+    }
+
+    /// 网易推荐歌单（免登录）：中继 ncm/personalized（与 personalized/newsong
+    /// 同族的公开推荐流）。
+    private func neteaseRecommendedPlaylists(
+    ) async -> (items: [RecommendationItem], diagnostic: String) {
+        guard let json = await neteaseRelayJSON(
+            path: "ncm/personalized", query: ["limit": "12"], session: nil
+        ), let result = json["result"] as? [[String: Any]] else {
+            return ([], "推荐歌单失败：中继未返回数据")
+        }
+        let items = result.compactMap { entry -> RecommendationItem? in
+            var id: String?
+            if let value = entry["id"] as? Int { id = String(value) }
+            else if let value = entry["id"] as? String { id = value }
+            let title = (entry["name"] as? String) ?? ""
+            guard let id, !title.isEmpty else { return nil }
+            let subtitle = (entry["copywriter"] as? String)
+                ?? (entry["playCount"] as? Int).map { "\($0) 次播放" }
+            return RecommendationItem(
+                title: title, subtitle: subtitle, song: nil, keyword: nil,
+                playlist: PlaylistRef(source: .netease, id: id, title: title)
+            )
+        }
+        return (items, "推荐歌单成功：\(items.count) 个")
+    }
+
+    /// 网易我喜欢（需登录）：中继 ncm/user/playlist 取用户歌单第一张
+    /// （惯例即「我喜欢的音乐」），再 ncm/playlist/detail 拉歌。
+    private func neteaseLikedSongs(
+        session: MusicSession
+    ) async -> (songs: [Song], diagnostic: String) {
+        let uid = session.accountID
+        guard !uid.isEmpty, uid != "netease" else {
+            return ([], "我喜欢失败：会话缺少用户 id，请重新登录网易云")
+        }
+        guard let listJSON = await neteaseRelayJSON(
+            path: "ncm/user/playlist", query: ["uid": uid], session: session
+        ), let playlists = listJSON["playlist"] as? [[String: Any]],
+           let first = playlists.first,
+           let playlistID = (first["id"] as? Int).map(String.init)
+            ?? (first["id"] as? String) else {
+            return ([], "我喜欢失败：未取到用户歌单（会话可能已失效）")
+        }
+        guard let json = await neteaseRelayJSON(
+            path: "ncm/playlist/detail", query: ["id": playlistID], session: session
+        ), let playlist = json["playlist"] as? [String: Any],
+           let tracks = playlist["tracks"] as? [[String: Any]] else {
+            return ([], "我喜欢失败：歌单详情未返回数据")
+        }
+        let songs = tracks.compactMap { Song(from: $0, source: .netease) }
+        return (songs, "我喜欢成功：\(songs.count) 首")
+    }
+
     /// 每日推荐（安卓 dailySongs）：先 RecommendFeed 取每日歌单卡的 dissid，
     /// 再用 DissInfo 拉这个歌单的歌。
     private func qqDailySongs(
@@ -315,27 +881,56 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 我喜欢（安卓 likedSongs）：DissInfo 的固定目录 dirid=201 就是“我喜欢”，
     /// disstid=0；enc_host_uin 必须带 encryptUin，缺失时按安卓同款文案报错，
     /// 不发注定失败的请求。
+    /// v23（工作流 C）：分页拉全——安卓 QqMusicRepository.likedSongs 以
+    /// offset/limit=100 分页、读第一页的 total（DissInfo data.total_song_num）
+    /// 直到收满，最多 100 页。v21 只拉第一页 100 首，真机上用户歌单超过
+    /// 100 首时永远只显示 99 首。
     private func qqLikedSongs(
         session: MusicSession
     ) async -> (songs: [Song], diagnostic: String) {
         guard let encryptUin = session.qqEncryptUin, !encryptUin.isEmpty else {
             return ([], "我喜欢失败：会话缺少加密账号标识（encryptUin），请退出 QQ 后重新扫码登录")
         }
-        let result = await qqCGICall(
-            module: "music.srfDissInfo.DissInfo", method: "CgiGetDiss",
-            param: [
-                "disstid": 0, "dirid": 201, "tag": true,
-                "song_begin": 0, "song_num": 100,
-                "userinfo": true, "orderlist": true, "onlysonglist": true,
-                "enc_host_uin": encryptUin,
-            ],
-            session: session
-        )
-        guard let data = result.data else {
-            return ([], "我喜欢失败：\(result.failure ?? "未知原因")")
+        let pageSize = 100
+        var collected: [Song] = []
+        var seenIDs = Set<String>()
+        var total: Int?
+        var begin = 0
+        for _ in 0..<100 {
+            let result = await qqCGICall(
+                module: "music.srfDissInfo.DissInfo", method: "CgiGetDiss",
+                param: [
+                    "disstid": 0, "dirid": 201, "tag": true,
+                    "song_begin": begin, "song_num": pageSize,
+                    "userinfo": true, "orderlist": true, "onlysonglist": true,
+                    "enc_host_uin": encryptUin,
+                ],
+                session: session
+            )
+            guard let data = result.data else {
+                if collected.isEmpty {
+                    return ([], "我喜欢失败：\(result.failure ?? "未知原因")")
+                }
+                return (collected, "我喜欢部分成功：已拉 \(collected.count) 首，"
+                    + "第 \(begin / pageSize + 1) 页失败（\(result.failure ?? "未知原因")）")
+            }
+            if total == nil {
+                total = (data["total_song_num"] as? Int)
+                    ?? (data["total"] as? Int)
+                    ?? (data["songnum"] as? Int)
+            }
+            let page = Self.qqSongs(fromDissData: data)
+            for song in page where seenIDs.insert(song.id).inserted {
+                collected.append(song)
+            }
+            begin += pageSize
+            if page.count < pageSize { break }
+            if let total, collected.count >= total { break }
         }
-        let songs = Self.qqSongs(fromDissData: data)
-        return (songs, "我喜欢成功：\(songs.count) 首")
+        if let total {
+            return (collected, "我喜欢成功：\(collected.count) 首（服务端共 \(total) 首）")
+        }
+        return (collected, "我喜欢成功：\(collected.count) 首")
     }
 
     /// 拉一个普通歌单（DissInfo CgiGetDiss，disstid 为歌单号）。
@@ -559,6 +1154,14 @@ enum SourceEndpoints {
         }()
         let mediaMid = song.mediaMid ?? song.id
         let filename = "\(prefix)\(song.id)\(mediaMid).\(ext)"
+        return try qqResolveRequest(song: song, filename: filename, session: session)
+    }
+
+    /// v23（工作流 A）：按指定 filename 构造一次 UrlGetVkey 请求——候选
+    /// 循环在 DefaultMusicSourceAPI.qqResolve 里逐个调用本方法。
+    static func qqResolveRequest(
+        song: Song, filename: String, session: MusicSession?
+    ) throws -> URLRequest {
         let uin = session?.accountID ?? "0"
         let body: [String: Any] = [
             "comm": qqVkeyComm(session: session),
@@ -799,6 +1402,12 @@ enum SourceEndpoints {
     /// 歌词请求。
     /// QQ：实测必须带 `Referer: https://y.qq.com/portal/player.html` 与 g_tk=5381，
     /// 否则返回 retcode -1310；v1 缺这两个，已补。
+    /// v23（工作流 E）：按安卓 QqDirectMusicClient 歌词请求原样补齐参数与
+    /// UA——v22 只带 songmid/format/g_tk 三个参数且无 User-Agent（get 只带
+    /// Accept-Encoding），服务端对这种“裸”请求返回空歌词/拒单，真机上
+    /// 主流歌也显示「暂无歌词」。安卓全套：songmid、g_tk=5381、loginUin=0、
+    /// hostUin=0、format=json、inCharset=utf8、outCharset=utf-8、
+    /// platform=yqq，头带 Referer 与 UA "QQMusic 2005000982(android 15) (Phone)"。
     /// 网易：中继 ncm/lyric，实测返回结构化歌词 `{"lines":[{"t":毫秒,"txt":"..."}]}`，
     /// 解码见 SourceResponseDecoder.lyricText。
     static func lyricsRequest(song: Song, config: SourceConfiguration) throws -> URLRequest {
@@ -806,12 +1415,18 @@ enum SourceEndpoints {
         case .qq:
             var request = try get(
                 base: config.qqLyricURL, path: "",
-                query: ["songmid": song.id, "format": "json", "g_tk": "5381"],
+                query: [
+                    "songmid": song.id, "g_tk": "5381",
+                    "loginUin": "0", "hostUin": "0",
+                    "format": "json", "inCharset": "utf8",
+                    "outCharset": "utf-8", "platform": "yqq",
+                ],
                 session: nil
             )
             request.setValue(
                 "https://y.qq.com/portal/player.html", forHTTPHeaderField: "Referer"
             )
+            request.setValue(QQDevice.userAgent, forHTTPHeaderField: "User-Agent")
             return request
         case .netease:
             // 已核实：中继 ncm/lyric，实测返回结构化歌词 {"lines":[...]}。
@@ -1112,7 +1727,19 @@ private extension Song {
         }
 
         // QQ 的 mediaMid（取播放地址的文件名用；网易没有）。
-        let mediaMid = (dict["media_mid"] as? String)
+        // v23（工作流 A）：按安卓 QqMusicParsing 原样——先读嵌套 file 对象
+        // 里的 media_mid / mediaMid / strMediaMid，再退顶层
+        // qq_media_mid / media_mid / mediaMid / strMediaMid。v22 及之前只读
+        // 顶层 media_mid / strMediaMid，而 DissInfo 歌单条目（每日推荐 /
+        // 我喜欢）的 media_mid 藏在 file 对象里 → mediaMid 恒为 nil →
+        // filename 用 songmid 拼两遍 → 服务端 code=0 但 purl 为空、播不了。
+        let fileDict = dict["file"] as? [String: Any]
+        let mediaMid = (fileDict?["media_mid"] as? String)
+            ?? (fileDict?["mediaMid"] as? String)
+            ?? (fileDict?["strMediaMid"] as? String)
+            ?? (dict["qq_media_mid"] as? String)
+            ?? (dict["media_mid"] as? String)
+            ?? (dict["mediaMid"] as? String)
             ?? (dict["strMediaMid"] as? String)
 
         self.init(
