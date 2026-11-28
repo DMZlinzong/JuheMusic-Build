@@ -57,11 +57,22 @@ final class HomeViewModel: ObservableObject {
         Task { await loadRecommendations() }
     }
 
+    /// v23（工作流 D）：首页是双平台聚合，与搜索用的 selectedSource 无关，
+    /// 两边会话都传给推荐服务合并加载。
     func loadRecommendations() async {
         await recommendationsService.load(
-            source: selectedSource,
-            session: sessionStore.session(for: selectedSource),
-            api: api
+            api: api,
+            qqSession: sessionStore.session(for: .qq),
+            neteaseSession: sessionStore.session(for: .netease)
+        )
+    }
+
+    /// v23（工作流 D）：点开一个推荐歌单时拉它的全部歌曲（打开歌单页用）。
+    func fetchPlaylistSongs(_ ref: PlaylistRef) async -> [Song] {
+        await api.playlistSongs(
+            ref: ref,
+            qqSession: sessionStore.session(for: .qq),
+            neteaseSession: sessionStore.session(for: .netease)
         )
     }
 
