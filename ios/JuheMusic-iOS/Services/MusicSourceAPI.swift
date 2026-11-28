@@ -152,22 +152,74 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         allowDolby: Bool,
         session: MusicSession?
     ) async throws -> AudioSource {
-        // QQ：QqMusicRepository.source(song, AUTO) 只有一个候选 "auto"，
-        // 调 song/url（level=auto）。网易：ncm/song/url，level=auto。
+        // QQ：v22 走 musicu.fcg UrlGetVkey 安卓同款（见 qqResolveRequest）。
+        // 网易：中继 ncm/song/url，level=auto。
         // allowDolby 对应安卓侧的 supportsDolby：AUTO/DOLBY 时播放侧为 true，
         // 下载侧此前恒 false 是 v2 之前下载失败的原因之一；iOS 侧与播放侧一致。
-        let request = try SourceEndpoints.resolveRequest(
-            song: song, quality: quality, allowDolby: allowDolby,
-            session: session, config: config
-        )
-        let data = try await perform(request)
-        guard let audio = try SourceResponseDecoder.audioSource(
+        // v22：全程写播放诊断（音源 / 服务端 code / 是否取到地址 / host / 失败
+        // 原因）到 PlaybackDiagnosticCenter，播放页小字展示——v21 之前取址失败
+        // 被 PlaybackService 静默吞掉，用户只能报「没反应」。
+        let request: URLRequest
+        do {
+            request = try SourceEndpoints.resolveRequest(
+                song: song, quality: quality, allowDolby: allowDolby,
+                session: session, config: config
+            )
+        } catch {
+            PlaybackDiagnosticCenter.shared.record(
+                "\(song.source.displayName) 取址失败：请求构造失败（\(error.localizedDescription)）"
+            )
+            throw error
+        }
+        let data: Data
+        do {
+            data = try await perform(request)
+        } catch {
+            PlaybackDiagnosticCenter.shared.record(
+                "\(song.source.displayName) 取址失败：\(error.localizedDescription)"
+            )
+            throw error
+        }
+        let audio = try SourceResponseDecoder.audioSource(
             from: data, song: song, quality: quality, allowDolby: allowDolby
-        ) else {
+        )
+        PlaybackDiagnosticCenter.shared.record(
+            Self.resolveDiagnostic(song: song, data: data, audio: audio)
+        )
+        guard let audio else {
             // 响应里没有可用地址：对标安卓 url 为空抛出的无 message 异常。
             throw SourceError.noURLReturned
         }
         return audio
+    }
+
+    /// v22：一次取址尝试的诊断行：音源 + 服务端 code + 是否取到地址（+host）。
+    private static func resolveDiagnostic(
+        song: Song, data: Data, audio: AudioSource?
+    ) -> String {
+        let sourceName = song.source.displayName
+        guard let json = try? JSONSerialization.jsonObject(with: data)
+                as? [String: Any] else {
+            return "\(sourceName) 取址：响应不是 JSON"
+        }
+        var codeText = "code=?"
+        switch song.source {
+        case .qq:
+            let req = (json["music.vkey.GetVkey.UrlGetVkey"] as? [String: Any])
+                ?? (json["req_0"] as? [String: Any])
+            if let code = (req?["code"] as? Int) ?? (json["code"] as? Int) {
+                codeText = "code=\(code)"
+            }
+        case .netease:
+            if let code = json["code"] as? Int {
+                codeText = "code=\(code)"
+            }
+        }
+        if let audio {
+            let host = audio.url.host ?? "本地文件"
+            return "\(sourceName) 取址 \(codeText)，已取到地址（\(host)）"
+        }
+        return "\(sourceName) 取址 \(codeText)，未取到地址"
     }
 
     // MARK: - 歌词
@@ -483,57 +535,92 @@ enum SourceEndpoints {
         }
     }
 
-    /// QQ 取播放地址：musicu.fcg POST（按安卓 QqDirectMusicClient.songUrl 原样构造）。
-    /// filename = prefix + songmid + mediaMid + "." + ext（QqMusicStreamQuality.filename，smali 核实）；
-    /// 档位：standard → C400(.m4a)，exhigh → C600，dolby/auto 先按 standard 取（回退链会再试）。
+    /// QQ 取播放地址：musicu.fcg POST（v22 改安卓 QqDirectMusicClient.songUrl 原样）。
+    /// v21 及之前是网页版拼凑形状：键名 req_0、filename 传字符串、URL 带
+    /// g_tk=5381、comm 用 QQDevice.comm（ct=24/cv="0"/platform=yqq.json）且没有
+    /// authst——服务端按匿名处理，返回 code=0 但 purl 为空（v2 实测匿名即此
+    /// 表现），真机上就是播不了。安卓形状（smali 核实）：
+    /// - body 键名 "music.vkey.GetVkey.UrlGetVkey"，裸 URL 无 query；
+    /// - param：uin / filename（单元素数组）/ guid / songmid / songtype / ctx；
+    /// - comm = 带凭证 common + songUrl 专用 override（见 qqVkeyComm）；
+    /// - UA "QQMusic 14090008(android 15)"。
+    /// filename = prefix + songmid + mediaMid + "." + ext（QqMusicStreamQuality.filename
+    /// 不变）；档位取 AVPlayer 可播子集（安卓含 ogg 候选，iOS 播不了 ogg）：
+    /// standard → M500(.mp3)，exhigh/auto → M800(.mp3)，dolby → C400(.m4a)。
     static func qqResolveRequest(
         song: Song, quality: AudioQuality, session: MusicSession?
     ) throws -> URLRequest {
         let (prefix, ext): (String, String) = {
             switch quality {
-            case .exhigh: return ("C600", "m4a")
+            case .exhigh, .auto: return ("M800", "mp3")
             case .dolby: return ("C400", "m4a")
-            default: return ("C400", "m4a")
+            default: return ("M500", "mp3")
             }
         }()
         let mediaMid = song.mediaMid ?? song.id
         let filename = "\(prefix)\(song.id)\(mediaMid).\(ext)"
-        let guid = QQDevice.randomGUID()
         let uin = session?.accountID ?? "0"
         let body: [String: Any] = [
-            "comm": QQDevice.comm(uin: uin),
-            "req_0": [
+            "comm": qqVkeyComm(session: session),
+            "music.vkey.GetVkey.UrlGetVkey": [
                 "module": "music.vkey.GetVkey",
                 "method": "UrlGetVkey",
                 "param": [
                     "uin": uin,
-                    "filename": filename,
-                    "guid": guid,
+                    "filename": [filename],
+                    "guid": QQDevice.randomGUID(),
                     "songmid": [song.id],
                     "songtype": [0],
                     "ctx": 0,
                 ] as [String: Any],
             ] as [String: Any],
         ]
-        var components = URLComponents(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!
-        components.queryItems = [
-            URLQueryItem(name: "format", value: "json"),
-            URLQueryItem(name: "g_tk", value: "5381"),
-        ]
-        guard let url = components.url else {
+        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") else {
             throw SourceError.notConfigured("无法构造 QQ 播放地址请求")
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
-        request.setValue(QQDevice.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("QQMusic 14090008(android 15)", forHTTPHeaderField: "User-Agent")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if let credential = session?.credential, !credential.isEmpty {
             request.setValue(credential, forHTTPHeaderField: "Cookie")
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         return request
+    }
+
+    /// v22：songUrl 专用 comm（安卓 common(credential) + songUrl override，smali 核实）。
+    /// 基础 comm 与用户数据同款（有会话时带 qq/authst/tmeLoginType——缺 authst 会被
+    /// 当匿名、purl 为空），再覆盖 cv/v=14090008、chid、QIMEI=""、OpenUDID 系列、
+    /// aid 与机型字段（安卓 .line 875–888 的 override 对象逐项对齐）。
+    static func qqVkeyComm(session: MusicSession?) -> [String: Any] {
+        var comm: [String: Any]
+        if let session {
+            comm = qqUserDataComm(session: session)
+        } else {
+            comm = [
+                "ct": 11, "cv": 7658, "v": 7658,
+                "QIMEI36": "6c9d3cd110abca9b16311cee10001e717614",
+                "tmeAppID": "qqmusic", "format": "json",
+                "inCharset": "utf-8", "outCharset": "utf-8", "uid": "0",
+            ]
+        }
+        comm["cv"] = 14090008
+        comm["v"] = 14090008
+        comm["chid"] = "10003505"
+        comm["QIMEI"] = ""
+        comm["OpenUDID"] = "abcdef1234567890abcdef1234567890"
+        comm["udid"] = "abcdef1234567890abcdef1234567890"
+        comm["OpenUDID2"] = "abcdef1234567890abcdef1234567890"
+        comm["aid"] = "abcdef1234567890"
+        comm["os_ver"] = "15"
+        comm["phonetype"] = "MI 6"
+        comm["devicelevel"] = "29"
+        comm["newdevicelevel"] = "29"
+        comm["rom"] = "xiaomi/iarim/sagit:10/eomam.200122.001/7654321:user/release-keys"
+        return comm
     }
 
     /// QQ 音乐扫码登录：CreateQRCode 请求（v11，安卓 QqDirectMusicClient.createMusicAppQr 原样）。
@@ -871,8 +958,17 @@ enum SourceResponseDecoder {
         from data: Data, song: Song, quality: AudioQuality, allowDolby: Bool
     ) throws -> AudioSource? {
         let json = try JSONSerialization.jsonObject(with: data)
-        guard let urlString = extractURL(from: json),
-              let url = URL(string: urlString),
+        guard var urlString = extractURL(from: json) else {
+            return nil
+        }
+        // v22（共享播放层）：Info.plist 无 ATS 例外，http 明文地址会被
+        // AVPlayer 静默拦截（item 直接 .failed）——网易 CDN（music.126.net）
+        // 默认下发的就是 http 地址，取到址也播不了；QQ sip 同理可为 http。
+        // 两家 CDN 都支持 https，统一在解码出口升 https，一处覆盖两边。
+        if urlString.hasPrefix("http://") {
+            urlString = "https://" + String(urlString.dropFirst("http://".count))
+        }
+        guard let url = URL(string: urlString),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
             return nil
@@ -941,13 +1037,27 @@ enum SourceResponseDecoder {
                let url = dataDict["url"] as? String, !url.isEmpty { return url }
             if let dataArray = dict["data"] as? [[String: Any]],
                let url = dataArray.first?["url"] as? String, !url.isEmpty { return url }
-            // 3. QQ song/url 的包法：req_0.data.sip + midurlinfo[0].purl
-            if let req = dict["req_0"] as? [String: Any],
-               let reqData = req["data"] as? [String: Any],
-               let sip = (reqData["sip"] as? [String])?.first,
+            // 3. QQ vkey 的包法：req.data.sip + midurlinfo[0].purl。
+            // v22：键名与安卓同款 "music.vkey.GetVkey.UrlGetVkey"（兼容旧 req_0）；
+            // purl 为空时按安卓顺序退 wifiurl / flowurl；sip 优先取 https 条目，
+            // 拼出的地址若是 http 升 https（Info.plist 无 ATS 例外，http 会被
+            // AVPlayer 静默拦截）。
+            let req = (dict["music.vkey.GetVkey.UrlGetVkey"] as? [String: Any])
+                ?? (dict["req_0"] as? [String: Any])
+            if let reqData = req?["data"] as? [String: Any],
+               let sips = reqData["sip"] as? [String],
+               let sip = sips.first(where: { $0.hasPrefix("https://") }) ?? sips.first,
                let midurlinfo = reqData["midurlinfo"] as? [[String: Any]],
-               let purl = midurlinfo.first?["purl"] as? String, !purl.isEmpty {
-                return sip + purl
+               let firstInfo = midurlinfo.first {
+                for key in ["purl", "wifiurl", "flowurl"] {
+                    if let part = firstInfo[key] as? String, !part.isEmpty {
+                        var full = sip + part
+                        if full.hasPrefix("http://") {
+                            full = "https://" + String(full.dropFirst("http://".count))
+                        }
+                        return full
+                    }
+                }
             }
         }
         return nil
