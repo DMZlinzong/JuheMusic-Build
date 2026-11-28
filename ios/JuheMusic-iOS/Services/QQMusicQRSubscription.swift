@@ -10,6 +10,10 @@ import Foundation
 /// v19：v18 真机确认后仍卡“已扫码”——修正 parseUserProperties 跳表
 /// （v18 多处错分类/漏项会把 type 静默丢掉）+ onDebug 把每条推送打到
 /// 扫码页 + payload 完整 cookies 先于 type 分流认账。见 V19-NOTES.md。
+/// v20：v19 真机证实 type=cookies 推送确实到达，但 payload 以
+/// {"commConf":…} 开头、不是经典 {"cookies":…} 形状，旧解析器不认、
+/// 仍不登录——parseAuthorizationPayload 改容错递归提取（凭证藏在任意
+/// 嵌套里都找）+ cookies 提取诊断上屏。见 V20-NOTES.md。
 /// v14（本机实测 + smali 核实）：CONNACK 原因码 0x9C（Server unavailable）/0x9D
 /// （Server moved）是该端点的固定行为——首次连接必被重定向。安卓 `connect()`
 /// 对这两码**重试连接最多 3 次**才成功；iOS 之前把任意非零 CONNACK 都当
@@ -173,7 +177,10 @@ final class QQMusicQRSubscription {
             let preview = String(String(decoding: publish.payload, as: UTF8.self).prefix(80))
             onDebug?("推送#\(publishCount) type=\(typeValue ?? "无") 长度=\(publish.payload.count) \(preview)")
             // v19 稳健性：完整 cookies payload 只会在真授权时到达，先于 type 分流认账。
-            if let auth = Self.parseAuthorizationPayload(publish.payload) { return auth }
+            // v20：type=cookies 时把提取诊断（键路径/候选/结果）一并打到扫码页；
+            // 其余推送仍走静默预检，不刷屏。
+            let extractDebug: ((String) -> Void)? = typeValue == "cookies" ? onDebug : nil
+            if let auth = Self.parseAuthorizationPayload(publish.payload, debug: extractDebug) { return auth }
             switch typeValue {
             case "cookies":
                 // type 说是 cookies、但 payload 没解析出授权（不完整）：不当已扫码，继续等。
@@ -377,23 +384,135 @@ final class QQMusicQRSubscription {
         return result
     }
 
-    /// 授权 payload：{"cookies": {"qqmusic_uin": "<uin>", "qqmusic_key": "<key>"}}。
-    private static func parseAuthorizationPayload(_ payload: Data) -> Authorization? {
-        guard let json = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
-              let cookies = json["cookies"] as? [String: Any],
-              let key = cookies["qqmusic_key"] as? String, !key.isEmpty else { return nil }
-        let uin: Int64?
-        if let s = cookies["qqmusic_uin"] as? String {
-            uin = Int64(s)
-        } else if let n = cookies["qqmusic_uin"] as? Int64 {
-            uin = n
-        } else if let n = cookies["qqmusic_uin"] as? Int {
-            uin = Int64(n)
-        } else {
-            uin = nil
+    /// 授权 payload 解析（v20 容错化，单点：payload 预检与 type=cookies 分支共用）。
+    /// v19 及之前只认经典形状 {"cookies": {"qqmusic_uin": …, "qqmusic_key": …}}；
+    /// v19 真机证实服务端实际推的是以 {"commConf": {…cookie 属性…}} 开头的
+    /// 1202 字节 payload，凭证藏在结构深处、经典形状对不上，所以不登录。
+    /// 现在按顺序提取：
+    /// a. 经典形状：只在顶层 "cookies" 字典内收集候选；
+    /// b. 递归提取：没集齐的凭证再对整棵 JSON 树递归收集（任意深度，含
+    ///    commConf 内部与数组元素）。收集规则与值的取法见 collectCredentials /
+    ///    scalarValue。成功条件不变：uin 解析为 Int64 且 > 0、key 非空字符串；
+    /// 成功即返回 Authorization，走原有 Login 换会话（LoginService 未动）。
+    /// debug 非 nil 时（调用方仅对 type=cookies 推送传入）回诊断行：键路径
+    /// 摘要、每个候选的来源步骤/路径与值长（绝不回值本身）、成功或失败原因。
+    private static func parseAuthorizationPayload(_ payload: Data, debug: ((String) -> Void)? = nil) -> Authorization? {
+        guard let root = try? JSONSerialization.jsonObject(with: payload) else {
+            debug?("提取失败: 非JSON 长度=\(payload.count)")
+            return nil
         }
-        guard let musicId = uin else { return nil }
-        return Authorization(musicId: musicId, token: key)
+        if debug != nil {
+            debug?("解析 cookies 长度=\(payload.count) 键: \(String(Self.keyPathSummary(root).prefix(220)))")
+        }
+        var uin: (value: Any, path: String, step: String)?
+        var key: (value: Any, path: String, step: String)?
+        // a. 经典形状：先只在顶层 cookies 字典里找。
+        if let cookies = (root as? [String: Any])?["cookies"] as? [String: Any] {
+            Self.collectCredentials(cookies, path: "cookies", step: "a", uin: &uin, key: &key)
+        }
+        // b. 递归提取：缺哪个再整棵树找哪个（先到先得，只填空缺）。
+        if uin == nil || key == nil {
+            Self.collectCredentials(root, path: "", step: "b", uin: &uin, key: &key)
+        }
+        if let u = uin { debug?("候选 uin 步骤\(u.step)@\(u.path) 值长=\(Self.valueLength(u.value))") }
+        if let k = key { debug?("候选 key 步骤\(k.step)@\(k.path) 值长=\(Self.valueLength(k.value))") }
+        guard let u = uin else {
+            debug?("提取失败: 未找到uin")
+            return nil
+        }
+        guard let musicId = Self.int64Value(u.value), musicId > 0 else {
+            debug?("提取失败: uin不大于0")
+            return nil
+        }
+        guard let k = key else {
+            debug?("提取失败: 未找到key")
+            return nil
+        }
+        guard let token = k.value as? String, !token.isEmpty else {
+            debug?("提取失败: key为空")
+            return nil
+        }
+        debug?("提取成功 uin位数=\(String(musicId).count) key长=\(token.count)")
+        return Authorization(musicId: musicId, token: token)
+    }
+
+    /// 递归收集 qqmusic_uin / qqmusic_key 候选（只填空缺，先到先得）。
+    /// 命中方式：① 字典中直接以 qqmusic_uin / qqmusic_key 为键；
+    /// ② cookie 条目对象 {"name": "qqmusic_uin", "value": …}（数组元素或
+    /// 字典嵌套都算）。命中后仍继续下钻其余子树，找另一个凭证。
+    private static func collectCredentials(
+        _ node: Any, path: String, step: String,
+        uin: inout (value: Any, path: String, step: String)?,
+        key: inout (value: Any, path: String, step: String)?
+    ) {
+        if let dict = node as? [String: Any] {
+            if let name = dict["name"] as? String, let raw = dict["value"], let v = Self.scalarValue(raw) {
+                if name == "qqmusic_uin", uin == nil { uin = (v, path, step) }
+                if name == "qqmusic_key", key == nil { key = (v, path, step) }
+            }
+            for (k, v) in dict {
+                let childPath = path.isEmpty ? k : "\(path).\(k)"
+                if k == "qqmusic_uin", uin == nil, let s = Self.scalarValue(v) { uin = (s, childPath, step) }
+                if k == "qqmusic_key", key == nil, let s = Self.scalarValue(v) { key = (s, childPath, step) }
+                Self.collectCredentials(v, path: childPath, step: step, uin: &uin, key: &key)
+            }
+        } else if let array = node as? [Any] {
+            for (index, element) in array.enumerated() {
+                Self.collectCredentials(element, path: "\(path)[\(index)]", step: step, uin: &uin, key: &key)
+            }
+        }
+    }
+
+    /// 凭证值的取法：字符串/数字直接用；对象取其 "value" 字段（仍须是字符串
+    /// 或数字）——覆盖 cookie 名→属性对象映射 {"qqmusic_key": {"value": "…",
+    /// "domain": …}} 与 commConf 形态；扁平 name→字符串映射即标量情形。
+    private static func scalarValue(_ raw: Any) -> Any? {
+        if raw is String || raw is NSNumber { return raw }
+        if let dict = raw as? [String: Any], let v = dict["value"], v is String || v is NSNumber { return v }
+        return nil
+    }
+
+    /// uin 原始值 → Int64：字符串按十进制解析，数字直接取。
+    private static func int64Value(_ raw: Any) -> Int64? {
+        if let s = raw as? String { return Int64(s) }
+        if let n = raw as? NSNumber { return n.int64Value }
+        return nil
+    }
+
+    /// 候选值的“长度”（诊断用，绝不输出值本身）：字符串按字符数，数字按位数。
+    private static func valueLength(_ raw: Any) -> Int {
+        if let s = raw as? String { return s.count }
+        if let n = raw as? NSNumber { return String(n.int64Value).count }
+        return 0
+    }
+
+    /// JSON 键路径摘要（诊断用）：只列键名、不列任何值；字典递归到第 3 层，
+    /// 数组记 [×n] 并下钻第一个元素。例：commConf{value,domain,expires,httpOnly}。
+    private static func keyPathSummary(_ root: Any) -> String {
+        guard let dict = root as? [String: Any] else { return "(顶层非对象)" }
+        return dict.keys.sorted().map { name in
+            Self.keySummaryEntry(key: name, value: dict[name]!, depth: 1)
+        }.joined(separator: " ")
+    }
+
+    private static func keySummaryEntry(key: String, value: Any, depth: Int) -> String {
+        if let dict = value as? [String: Any] {
+            guard depth < 3 else { return "\(key){…}" }
+            let inner = dict.keys.sorted().map {
+                Self.keySummaryEntry(key: $0, value: dict[$0]!, depth: depth + 1)
+            }.joined(separator: ",")
+            return "\(key){\(inner)}"
+        }
+        if let array = value as? [Any] {
+            if depth < 3, let firstDict = array.first as? [String: Any] {
+                let inner = firstDict.keys.sorted().map {
+                    Self.keySummaryEntry(key: $0, value: firstDict[$0]!, depth: depth + 1)
+                }.joined(separator: ",")
+                return "\(key)[×\(array.count){\(inner)}]"
+            }
+            return "\(key)[×\(array.count)]"
+        }
+        return key
     }
 }
 
