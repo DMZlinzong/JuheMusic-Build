@@ -12,10 +12,13 @@ final class HomeViewModel: ObservableObject {
     let recommendationsService = RecommendationsService()
 
     private let api: MusicSourceAPI
+    /// v21：推荐加载要带当前音源的会话（QQ 每日推荐/我喜欢是登录用户数据）。
+    private let sessionStore: SessionStore
     private var searchTask: Task<Void, Never>?
 
-    init(api: MusicSourceAPI = DefaultMusicSourceAPI()) {
+    init(api: MusicSourceAPI = DefaultMusicSourceAPI(), sessionStore: SessionStore = .shared) {
         self.api = api
+        self.sessionStore = sessionStore
     }
 
     /// 关键词变化时调用：400ms 防抖后搜索。
@@ -55,7 +58,11 @@ final class HomeViewModel: ObservableObject {
     }
 
     func loadRecommendations() async {
-        await recommendationsService.load(source: selectedSource, api: api)
+        await recommendationsService.load(
+            source: selectedSource,
+            session: sessionStore.session(for: selectedSource),
+            api: api
+        )
     }
 
     /// 播搜索结果中的一首（整组结果进队列，从该下标开始）。
