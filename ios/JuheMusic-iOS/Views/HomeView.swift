@@ -50,8 +50,10 @@ struct HomeView: View {
                 // TextField 放在 VStack 第一个，位置由顺序定死：标题 → 搜索框 →
                 // 音源切换 → 推荐/搜索结果；底部只留播放条 + 导航栏。
                 searchField
-                sourcePicker
+                // v23（工作流 D）：首页内容已改双平台聚合，音源切换只对
+                // 搜索有意义——只在搜索态显示切换，推荐态不再出现。
                 if !viewModel.keyword.trimmingCharacters(in: .whitespaces).isEmpty {
+                    sourcePicker
                     searchResultsSection
                 } else {
                     recommendationsSection
@@ -151,7 +153,9 @@ struct HomeView: View {
                             .font(.headline)
                         Spacer()
                         // v22：整区有歌时给「全部 >」入口打开歌单页。
-                        let sectionSongs = section.items.compactMap { $0.song }
+                        // v23：收藏歌曲区显示有上限，「全部 >」用完整列表。
+                        let sectionSongs = section.allSongs
+                            ?? section.items.compactMap { $0.song }
                         if !sectionSongs.isEmpty {
                             Button {
                                 playlistRoute = PlaylistRoute(
@@ -199,10 +203,23 @@ struct HomeView: View {
     private func handleRecommendationTap(
         _ item: RecommendationItem, in section: RecommendationSection
     ) {
+        // v23：占位行（登录后可见）点按无动作。
+        if item.isPlaceholder { return }
+        // v23：推荐歌单项——现拉该歌单的歌再打开歌单页。
+        if let ref = item.playlist {
+            Task {
+                let songs = await viewModel.fetchPlaylistSongs(ref)
+                if !songs.isEmpty {
+                    playlistRoute = PlaylistRoute(title: ref.title, songs: songs)
+                }
+            }
+            return
+        }
         if item.song != nil {
             // v22：整区是歌单（每日推荐/我喜欢）——点芯片/卡片先打开歌单页，
             // 在歌单页里点行或「播放全部」才入队播放（网易云同款路径）。
-            let songs = section.items.compactMap { $0.song }
+            // v23：收藏歌曲区用完整列表（allSongs），不止显示的那几十项。
+            let songs = section.allSongs ?? section.items.compactMap { $0.song }
             if !songs.isEmpty {
                 playlistRoute = PlaylistRoute(title: section.title, songs: songs)
                 return
@@ -377,6 +394,12 @@ struct RecommendationCard: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
+                // v23：来源标签（双平台聚合后每项标明出自哪个平台）。
+                if let tag = item.displaySourceTag {
+                    Text(tag)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
@@ -388,18 +411,28 @@ struct RecommendationCard: View {
 }
 
 /// 推荐小芯片（窄屏横向行用）。
+/// v23：标题下加一行小号来源标签（QQ音乐/网易云音乐），双平台聚合后
+/// 不标来源分不清哪首歌出自哪个平台。
 struct RecommendationChip: View {
     var item: RecommendationItem
     var onSelect: () -> Void
 
     var body: some View {
         Button(action: onSelect) {
-            Text(item.title)
-                .font(.subheadline)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Color.accentColor.opacity(0.12))
-                .clipShape(Capsule())
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title)
+                    .font(.subheadline)
+                    .lineLimit(1)
+                if let tag = item.displaySourceTag {
+                    Text(tag)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Color.accentColor.opacity(0.12))
+            .clipShape(RoundedRectangle(cornerRadius: 16))
         }
         .buttonStyle(.plain)
     }
