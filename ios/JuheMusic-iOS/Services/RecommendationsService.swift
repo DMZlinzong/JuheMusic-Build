@@ -22,17 +22,42 @@ struct RecommendationSection: Identifiable {
 final class RecommendationsService: ObservableObject {
     @Published private(set) var sections: [RecommendationSection] = []
     @Published private(set) var isLoading = false
+    /// v21：最近一次加载的诊断（QQ 用户数据的逐项成败与服务端 code）。
+    /// 首页推荐区底部小字显示——失败时不再像 v20 之前那样静默换成本地兜底、
+    /// 用户和开发都看不到原因。
+    @Published private(set) var lastDiagnostic: String?
 
-    func load(source: MusicSource, api: MusicSourceAPI) async {
+    func load(source: MusicSource, session: MusicSession?, api: MusicSourceAPI) async {
         await MainActor.run { isLoading = true }
         defer { Task { await MainActor.run { isLoading = false } } }
+        // v21：QQ 已登录直接走用户数据区，诊断逐项带回。
+        if source == .qq, let session {
+            let result = await api.qqUserSections(session: session)
+            let resolved = result.sections.isEmpty
+                ? Self.localFallback(source: source) : result.sections
+            await MainActor.run {
+                self.sections = resolved
+                self.lastDiagnostic = result.diagnostic
+            }
+            return
+        }
         do {
-            let remote = try await api.recommendations(source: source)
+            let remote = try await api.recommendations(source: source, session: session)
             let resolved = remote.isEmpty ? Self.localFallback(source: source) : remote
-            await MainActor.run { self.sections = resolved }
+            await MainActor.run {
+                self.sections = resolved
+                self.lastDiagnostic = source == .qq
+                    ? "QQ 未登录，已显示本地快捷搜索（登录后自动加载每日推荐与我喜欢）"
+                    : nil
+            }
         } catch {
             let fallback = Self.localFallback(source: source)
-            await MainActor.run { self.sections = fallback }
+            await MainActor.run {
+                self.sections = fallback
+                self.lastDiagnostic = source == .qq
+                    ? "QQ 未登录，已显示本地快捷搜索（登录后自动加载每日推荐与我喜欢）"
+                    : nil
+            }
         }
     }
 
