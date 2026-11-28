@@ -12,6 +12,8 @@ struct HomeView: View {
     @StateObject private var viewModel = HomeViewModel()
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var selectedRecommendationSong: Song?
+    /// v22：歌单页路由（每日推荐 / 我喜欢整区打开 PlaylistDetailView）。
+    @State private var playlistRoute: PlaylistRoute?
     /// v17：搜索框聚焦状态——聚焦中（或有关键词）时在搜索框右侧显示“取消”。
     @FocusState private var searchFocused: Bool
 
@@ -33,6 +35,9 @@ struct HomeView: View {
                 }
                 .task {
                     await viewModel.loadRecommendations()
+                }
+                .navigationDestination(item: $playlistRoute) { route in
+                    PlaylistDetailView(title: route.title, songs: route.songs)
                 }
         }
     }
@@ -141,8 +146,28 @@ struct HomeView: View {
             }
             ForEach(viewModel.recommendationsService.sections) { section in
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(section.title)
-                        .font(.headline)
+                    HStack {
+                        Text(section.title)
+                            .font(.headline)
+                        Spacer()
+                        // v22：整区有歌时给「全部 >」入口打开歌单页。
+                        let sectionSongs = section.items.compactMap { $0.song }
+                        if !sectionSongs.isEmpty {
+                            Button {
+                                playlistRoute = PlaylistRoute(
+                                    title: section.title, songs: sectionSongs
+                                )
+                            } label: {
+                                HStack(spacing: 2) {
+                                    Text("全部")
+                                    Image(systemName: "chevron.right")
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                     if horizontalSizeClass == .regular {
                         LazyVGrid(
                             columns: [GridItem(.adaptive(minimum: 160), spacing: 12)],
@@ -174,19 +199,138 @@ struct HomeView: View {
     private func handleRecommendationTap(
         _ item: RecommendationItem, in section: RecommendationSection
     ) {
-        if let song = item.song {
-            // v21：整区入队从点中的这首开始（每日推荐/我喜欢是歌单，
-            // 只播一首就停不对）；单首区退回原行为。
+        if item.song != nil {
+            // v22：整区是歌单（每日推荐/我喜欢）——点芯片/卡片先打开歌单页，
+            // 在歌单页里点行或「播放全部」才入队播放（网易云同款路径）。
             let songs = section.items.compactMap { $0.song }
-            if songs.count > 1, let index = songs.firstIndex(of: song) {
-                Task { await playback.playQueue(songs, startingAt: index) }
-            } else {
-                Task { await playback.playQueue([song], startingAt: 0) }
+            if !songs.isEmpty {
+                playlistRoute = PlaylistRoute(title: section.title, songs: songs)
+                return
             }
-        } else if let keyword = item.keyword {
+        }
+        if let keyword = item.keyword {
             viewModel.keyword = keyword
             viewModel.searchKeywordChanged()
         }
+    }
+}
+
+/// v22：歌单页路由参数（每日推荐 / 我喜欢整区共用一页）。
+struct PlaylistRoute: Hashable {
+    var title: String
+    var songs: [Song]
+}
+
+/// v22：歌单页，按网易云「我喜欢的音乐」页样式：红色圆钮 + 播放全部 +
+/// 「N首 · 大于X小时」，行 = 封面 + 标题 + 歌手 - 专辑，点行入队从该首播。
+/// 与参考图的差异：行上的 VIP/超清母带标签与行尾 ⋮ 菜单没有数据/功能支撑
+/// （Song 模型不带版权与音质标签，也没有逐行菜单功能），不造假、不放。
+struct PlaylistDetailView: View {
+    var title: String
+    var songs: [Song]
+    @EnvironmentObject private var playback: PlaybackService
+
+    private var totalDuration: TimeInterval {
+        songs.reduce(0) { $0 + $1.duration }
+    }
+
+    /// 「958首 · 大于5小时」同款副标题；总时长算不出（时长未知）时只报首数。
+    private var subtitleText: String {
+        var text = "\(songs.count)首"
+        if totalDuration > 0 {
+            let hours = totalDuration / 3600
+            if hours >= 1 {
+                text += " · 大于\(Int(hours))小时"
+            } else {
+                text += " · 共\(max(1, Int(totalDuration / 60)))分钟"
+            }
+        }
+        return text
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            playAllHeader
+            Divider()
+            List {
+                ForEach(Array(songs.enumerated()), id: \.element.id) { pair in
+                    let song = pair.element
+                    let isCurrent = playback.currentSong == song
+                    Button {
+                        Task { await playback.playQueue(songs, startingAt: pair.offset) }
+                    } label: {
+                        HStack(spacing: 12) {
+                            AsyncImage(url: song.coverURL) { phase in
+                                switch phase {
+                                case .success(let image):
+                                    image.resizable().scaledToFill()
+                                default:
+                                    Color.secondary.opacity(0.2)
+                                }
+                            }
+                            .frame(width: 52, height: 52)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(song.title)
+                                    .font(.body)
+                                    .fontWeight(isCurrent ? .semibold : .regular)
+                                    .lineLimit(1)
+                                Text(artistLine(of: song))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if isCurrent {
+                                Image(systemName: "waveform")
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .listStyle(.plain)
+        }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var playAllHeader: some View {
+        HStack(spacing: 14) {
+            Button {
+                Task { await playback.playQueue(songs, startingAt: 0) }
+            } label: {
+                Image(systemName: "play.fill")
+                    .font(.title3)
+                    .foregroundStyle(.white)
+                    .frame(width: 52, height: 52)
+                    .background(Color.red, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(songs.isEmpty)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("播放全部")
+                    .font(.title3)
+                    .fontWeight(.semibold)
+                Text(subtitleText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    /// 参考图行副标题格式：歌手 - 专辑（无专辑时只显示歌手）。
+    private func artistLine(of song: Song) -> String {
+        if let album = song.album, !album.isEmpty {
+            return "\(song.artist) - \(album)"
+        }
+        return song.artist
     }
 }
 
