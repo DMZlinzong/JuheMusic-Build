@@ -29,8 +29,83 @@ struct RecommendationItem: Identifiable {
     var sourceTag: String?
 
     /// 显示用来源标签：QQ音乐 / 网易云音乐 / 汽水音乐。
+    /// v35（ITEM K）：歌曲带 sourceLabel（如「网易云盘」）时优先用它。
     var displaySourceTag: String? {
-        song?.source.displayName ?? playlist?.source.displayName ?? sourceTag
+        song?.sourceLabel ?? song?.source.displayName
+            ?? playlist?.source.displayName ?? sourceTag
+    }
+}
+
+/// v35（ITEM I）：全 App 共享的「真收藏」状态——首页加载把合并
+/// 收藏（不含云盘歌，云盘不是点赞收藏）灌进来，播放页爱心据此
+/// 显示状态、点击乐观翻转、写接口失败再回滚。键 = source|id
+/// （与 HomeView.favoriteKeySet 同口径）。
+final class FavoritesState: ObservableObject {
+    static let shared = FavoritesState()
+
+    @Published private(set) var songs: [Song] = []
+
+    private init() {}
+
+    private static func key(_ song: Song) -> String {
+        "\(song.source.rawValue)|\(song.id)"
+    }
+
+    func contains(_ song: Song) -> Bool {
+        songs.contains { Self.key($0) == Self.key(song) }
+    }
+
+    /// 首页每次拿到真实合并收藏后整份替换（云盘歌滤掉：它们进
+    /// 合并列表只是展示与排序口径，不代表已点赞）。
+    func replace(_ merged: [Song]) {
+        let likes = merged.filter { $0.sourceLabel == nil }
+        if Thread.isMainThread {
+            songs = likes
+        } else {
+            Task { @MainActor in self.songs = likes }
+        }
+    }
+
+    /// 乐观翻转（爱心点击立刻调用；写接口失败由调用方再翻回来）。
+    func set(_ song: Song, collected: Bool) {
+        let apply = {
+            if collected {
+                if !self.contains(song) { self.songs.insert(song, at: 0) }
+            } else {
+                self.songs.removeAll { Self.key($0) == Self.key(song) }
+            }
+        }
+        if Thread.isMainThread { apply() } else {
+            Task { @MainActor in apply() }
+        }
+    }
+}
+
+/// v35（ITEM J/K）：网易云盘最近一次拉取的共享快照——homeFeed
+/// 拉到的那一份同时供云盘页复用，云盘页打开时不再重复请求；
+/// 云盘页自己刷新（下拉/重进）时更新这里，首页合并列表下次
+/// homeFeed 时再同步。
+final class NeteaseCloudStore: ObservableObject {
+    static let shared = NeteaseCloudStore()
+
+    @Published private(set) var songs: [Song] = []
+    @Published private(set) var failure: String?
+    @Published private(set) var loaded = false
+
+    private init() {}
+
+    func replace(songs newSongs: [Song], failure newFailure: String?) {
+        if Thread.isMainThread {
+            songs = newSongs
+            failure = newFailure
+            loaded = true
+        } else {
+            Task { @MainActor in
+                self.songs = newSongs
+                self.failure = newFailure
+                self.loaded = true
+            }
+        }
     }
 }
 
@@ -78,6 +153,11 @@ final class RecommendationsService: ObservableObject {
             lastDiagnostic = cached.diagnostic
             lastAccountKey = key
             lastRefreshAt = cached.savedAt
+            // v35（ITEM I）：缓存渲染时也把收藏态先灌上，
+            // 播放页爱心不等网络回来就有正确状态。
+            FavoritesState.shared.replace(
+                cached.sections.first { $0.title == "收藏歌曲" }?.allSongs ?? []
+            )
         }
     }
 
@@ -149,6 +229,11 @@ final class RecommendationsService: ObservableObject {
             if hasRealContent {
                 self.sections = result.sections
                 self.lastDiagnostic = result.diagnostic
+                // v35（ITEM I）：合并收藏同步进共享收藏态，
+                // 播放页爱心据此显示/翻转。
+                FavoritesState.shared.replace(
+                    result.sections.first { $0.title == "收藏歌曲" }?.allSongs ?? []
+                )
                 // 只有真实内容才落盘（本地兜底不进缓存，免得把
                 // 快捷搜索当数据缓存下来）。
                 HomeFeedCacheStore.save(
