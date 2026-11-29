@@ -107,6 +107,23 @@ final class NeteaseCloudStore: ObservableObject {
             }
         }
     }
+
+    /// v36（ITEM P2）：拉取失败时只记原因、绝不动已有歌曲——此前
+    /// homeFeed 失败也整份 replace(songs: [])，云盘入口徽标变 0 首，
+    /// 与收藏列表里仍在的云盘歌自相矛盾（录屏实证）。已有歌曲时
+    /// 连 failure 也不覆盖（列表是好的，别挂过期错误）；仅在商店
+    /// 还没有歌时记下原因，供云盘页显示。
+    func noteFailure(_ newFailure: String?) {
+        guard let newFailure else { return }
+        let apply = {
+            guard self.songs.isEmpty else { return }
+            self.failure = newFailure
+            self.loaded = true
+        }
+        if Thread.isMainThread { apply() } else {
+            Task { @MainActor in apply() }
+        }
+    }
 }
 
 struct RecommendationSection: Identifiable {
@@ -128,6 +145,13 @@ final class RecommendationsService: ObservableObject {
     /// 首页推荐区底部小字显示——失败时不再像 v20 之前那样静默换成本地兜底、
     /// 用户和开发都看不到原因。
     @Published private(set) var lastDiagnostic: String?
+
+    /// v36（ITEM P2）：加载代次——每次真正发起拉取 +1，只有最新
+    /// 一代的结果允许发布。旧版无任何串行化：.task / 下拉刷新 /
+    /// sessions 变更三路可并发或互相取消，慢的那次（常是被取消、
+    /// 全槽失败的那次）反而最后落地，把失败墙 + 清零计数盖到好
+    /// 数据上（录屏实证）。被取消或被取代的加载一律不发布。
+    private var loadGeneration = 0
 
     /// v28（用户 11-29 11:39 追加）：缓存的账号键与刷新时间（内存侧）。
     /// 账号键 = 三平台 accountID 拼串（汽水 accountID 即 uid）；任一
@@ -221,7 +245,26 @@ final class RecommendationsService: ObservableObject {
         if !state.hasContent {
             await MainActor.run { isLoading = true }
         }
+        // v36（ITEM P2）：领一代号；拉取回来后只有「仍是最新一代
+        // 且本任务未被取消」才允许发布——被 SwiftUI 取消的那次
+        // （.task/.refreshable 取消会让整条链以「已取消」收场）
+        // 结果整份丢弃，界面保留此前的好数据，绝不再出现失败墙
+        // 覆盖 + 计数清零。
+        let generation = await MainActor.run { () -> Int in
+            loadGeneration += 1
+            return loadGeneration
+        }
         let result = await api.homeFeed(qqSession: qqSession, neteaseSession: neteaseSession, qishuiSession: qishuiSession)
+        let mayPublish = await MainActor.run {
+            generation == loadGeneration
+        }
+        guard mayPublish, !Task.isCancelled else {
+            if mayPublish {
+                // 仍是最新一代但任务被取消：只收加载态，不发布。
+                await MainActor.run { isLoading = false }
+            }
+            return
+        }
         let hasRealContent = result.sections.contains { section in
             section.items.contains { $0.song != nil || $0.playlist != nil }
         }
