@@ -122,6 +122,14 @@ protocol MusicSourceAPI {
         qqSession: MusicSession?, neteaseSession: MusicSession?,
         qishuiSession: MusicSession?
     ) async -> (sections: [RecommendationSection], diagnostic: String)
+    /// v43（ITEM W2）：前台重验专用——只拉三平台喜欢槽，组装新的
+    /// 「收藏歌曲」分区（云盘不重拉，调用方传上次快照并入网易列）；
+    /// 任一已登录槽失败且无上次好数据时 anySuccess=false。
+    func likedOnlyFeed(
+        qqSession: MusicSession?, neteaseSession: MusicSession?,
+        qishuiSession: MusicSession?, cloudSongs: [Song]
+    ) async -> (section: RecommendationSection,
+                likedDiagnostics: [String], anySuccess: Bool)
     /// v23（工作流 D）：拉一个推荐歌单的全部歌曲（点开推荐歌单时用）。
     /// v28：汽水歌单走 QishuiClient（需 qishuiSession）。
     func playlistSongs(
@@ -1292,6 +1300,149 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return (sections, diagnostics.joined(separator: "；"))
     }
 
+    /// v43（ITEM W2）：前台重验专用——只并发三喜欢槽（QQ 我喜欢 /
+    /// 网易资料库 liked / 汽水我喜欢），槽内重试与上次好数据回退
+    /// 与 homeFeed 同口径（共用 homeAttempt / homeLastGood、同一
+    /// 账号键隔离）；云盘不重拉，调用方传的上次快照并入网易列
+    /// （同 homeFeed ITEM K 的组装）。产出新的「收藏歌曲」分区与
+    /// 三槽诊断（QQ 行带分区计数回填，同 homeFeed）。任一已登录
+    /// 槽失败且无上次好数据 → anySuccess=false，调用方保持现状
+    /// 不发布，绝不拿带洞的结果覆盖好列表。
+    func likedOnlyFeed(
+        qqSession: MusicSession?, neteaseSession: MusicSession?,
+        qishuiSession: MusicSession?, cloudSongs: [Song]
+    ) async -> (section: RecommendationSection,
+                likedDiagnostics: [String], anySuccess: Bool) {
+        let accountKey = RecommendationsService.accountKey(
+            qq: qqSession, netease: neteaseSession, qishui: qishuiSession
+        )
+        if homeLastGood.accountKey != accountKey {
+            homeLastGood = HomeFeedLastGood()
+            homeLastGood.accountKey = accountKey
+        }
+        var results: [HomeSlotID: HomeSlotResult] = [:]
+        await withTaskGroup(of: HomeSlotResult.self) { group in
+            if let qqSession {
+                group.addTask {
+                    let r = await Self.homeAttempt(
+                        { let x = await self.qqLikedSongs(session: qqSession)
+                          return (x.songs, x.diagnostic) },
+                        isFailed: { songs, diag in
+                            songs.isEmpty && !diag.contains("成功") }
+                    )
+                    return HomeSlotResult(
+                        id: .qqLiked, value: .songs(r.value),
+                        diagnostic: "QQ " + r.diagnostic, failed: r.failed)
+                }
+            }
+            if let neteaseSession {
+                group.addTask {
+                    let r = await Self.homeAttempt(
+                        { let x = await self.neteaseLibrary(session: neteaseSession)
+                          return ((x.likedSongs, x.likedDiagnostic,
+                                   x.collectedItems, x.collectedDiagnostic),
+                                  x.likedDiagnostic) },
+                        isFailed: { _, diag in diag.contains("失败") }
+                    )
+                    return HomeSlotResult(
+                        id: .neLibrary,
+                        value: .library(liked: r.value.0,
+                                        collected: r.value.2),
+                        diagnostic: "网易 " + r.diagnostic, failed: r.failed)
+                }
+            }
+            if let qishuiSession {
+                group.addTask {
+                    let r = await Self.homeAttempt(
+                        { let x = await self.qishuiLikedSongs(session: qishuiSession)
+                          return (x.songs, x.diagnostic) },
+                        isFailed: { songs, diag in
+                            songs.isEmpty && !diag.contains("成功") }
+                    )
+                    return HomeSlotResult(
+                        id: .qsLiked, value: .songs(r.value),
+                        diagnostic: "汽水 " + r.diagnostic, failed: r.failed)
+                }
+            }
+            for await result in group {
+                results[result.id] = result
+            }
+        }
+
+        var diagnostics: [String] = []
+        var anyHole = false
+        var qqLikedDiagIndex: Int?
+        var qqLikedList: [Song] = []
+        if qqSession != nil, let r = results[.qqLiked],
+           case .songs(let songs) = r.value {
+            if r.failed, let good = homeLastGood.qqLiked {
+                qqLikedList = good
+                diagnostics.append(r.diagnostic + "（已保留上次数据）")
+            } else {
+                qqLikedList = songs
+                if !r.failed { homeLastGood.qqLiked = songs }
+                else { anyHole = true }
+                diagnostics.append(r.diagnostic)
+            }
+            qqLikedDiagIndex = diagnostics.count - 1
+        }
+        var neLikedList: [Song] = []
+        if neteaseSession != nil, let r = results[.neLibrary],
+           case .library(let liked, _) = r.value {
+            var likedList = liked
+            if r.failed, let good = homeLastGood.neLiked {
+                likedList = good
+                diagnostics.append(r.diagnostic + "（已保留上次数据）")
+            } else {
+                if !r.failed { homeLastGood.neLiked = liked }
+                else { anyHole = true }
+                diagnostics.append(r.diagnostic)
+            }
+            neLikedList = likedList + cloudSongs
+        }
+        var qsLikedList: [Song] = []
+        if qishuiSession != nil, let r = results[.qsLiked],
+           case .songs(let songs) = r.value {
+            if r.failed, let good = homeLastGood.qsLiked {
+                qsLikedList = good
+                diagnostics.append(r.diagnostic + "（已保留上次数据）")
+            } else {
+                qsLikedList = songs
+                if !r.failed { homeLastGood.qsLiked = songs }
+                else { anyHole = true }
+                diagnostics.append(r.diagnostic)
+            }
+        }
+
+        var likedItems: [RecommendationItem] = []
+        if qqSession == nil {
+            likedItems.append(Self.loginPlaceholder(source: .qq, area: "收藏歌曲"))
+        }
+        if neteaseSession == nil {
+            likedItems.append(Self.loginPlaceholder(source: .netease, area: "收藏歌曲"))
+        }
+        if qishuiSession == nil {
+            likedItems.append(Self.loginPlaceholder(source: .qishui, area: "收藏歌曲"))
+        }
+        let likedSongs = Self.mergeFavoritesByTime(
+            [qqLikedList, neLikedList, qsLikedList]
+        )
+        likedItems += likedSongs.prefix(60).map {
+            RecommendationItem(title: $0.title, subtitle: $0.artist, song: $0, keyword: nil)
+        }
+        if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
+            let inSection = likedSongs.filter { $0.source == .qq }.count
+            diagnostics[idx] += "（分区 \(inSection) 首）"
+        }
+        let section = RecommendationSection(
+            title: "收藏歌曲", items: likedItems,
+            allSongs: likedSongs.isEmpty ? nil : likedSongs
+        )
+        let anySession = qqSession != nil || neteaseSession != nil
+            || qishuiSession != nil
+        return (section, diagnostics, anySession && !anyHole)
+    }
+
     /// v28：三平台收藏按收藏时间交错合并（对标安卓 FavoriteTime 的
     /// 用法）：favoriteTime 降序（新收藏在前）；Swift sorted 稳定，
     /// 时间相同/同为 0（拿不到时间）的条目保持输入相对顺序——
@@ -1343,17 +1494,25 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     private func qishuiLikedSongs(
         session: MusicSession
     ) async -> (songs: [Song], diagnostic: String) {
+        // v43（ITEM W1）：上次取消收藏的发法探针读后清空、拼进本行，
+        // 设备截图可核对取消到底发了几发。
+        let uncollectProbe = QishuiClient.shared.lastUncollectProbe
+        QishuiClient.shared.lastUncollectProbe = ""
+        let uncollectSuffix = uncollectProbe.isEmpty
+            ? "" : "；\(uncollectProbe)"
         do {
             let songs = try await QishuiClient.shared.likedSongs(
                 record: QishuiRecord(session: session)
             )
             let probe = QishuiClient.shared.lastCollectionProbe
             return (songs, "我喜欢成功：\(songs.count) 首"
-                + (probe.isEmpty ? "" : "（\(probe)）"))
+                + (probe.isEmpty ? "" : "（\(probe)）")
+                + uncollectSuffix)
         } catch {
             let probe = QishuiClient.shared.lastCollectionProbe
             return ([], Self.qishuiFailureDiagnostic(error, area: "我喜欢")
-                + (probe.isEmpty ? "" : "（\(probe)）"))
+                + (probe.isEmpty ? "" : "（\(probe)）")
+                + uncollectSuffix)
         }
     }
 
@@ -1476,8 +1635,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                         "未登录\(song.source.displayName)，请先在设置页登录"]
                 ))
             }
+            // v43（ITEM W1）：传整首歌——取消时除 track id 外还要
+            // 歌上挂的条目 media_id 补发一发（见 QishuiClient）。
             try await QishuiClient.shared.setCollected(
-                songID: song.id, collected: collected,
+                song: song, collected: collected,
                 record: QishuiRecord(session: session)
             )
         }
