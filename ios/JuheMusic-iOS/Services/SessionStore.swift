@@ -55,14 +55,35 @@ struct MusicSession: Codable, Equatable {
     }
 }
 
+/// v26（审计 §1）：聚合音乐服务器（CurrentMusic）账号会话——与音源
+/// 会话是两回事：中继 ncmbind 通道先验服务器账号会话（无会话连
+/// ncmbind/qr/key 都回 401「未登录」，V26 审计本机实测），安卓
+/// AuthRepository 用 auth/login（账号+密码）或 auth/login/email
+/// （邮箱+验证码）换 Bearer 令牌、AuthInterceptor 统一带头。令牌
+/// 只存 Keychain，绝不写进日志与诊断（诊断只许报长度）。
+struct ServerAccountSession: Codable, Equatable {
+    /// 登录名（用户名或邮箱，仅用于设置页显示）。
+    var accountID: String
+    /// Bearer 令牌（auth/login 响应 LoginDto.token）。
+    var token: String
+    /// 昵称（LoginDto.user.nickname），仅用于设置页显示。
+    var displayName: String? = nil
+    /// 服务器基址（固定 cm.bileizhen.top/cm，与中继同台）。
+    var server: String
+}
+
 /// 登录态存储：每个音源一份会话，整份 JSON 存在 Keychain 里。
 /// Keychain 项：service = bundleID + ".session"，account = 音源 rawValue。
 final class SessionStore: ObservableObject {
     static let shared = SessionStore()
 
     @Published private(set) var sessions: [MusicSource: MusicSession] = [:]
+    /// v26：服务器账号会话（与 sessions 并列，独立 Keychain 项）。
+    @Published private(set) var serverAccount: ServerAccountSession?
 
     private let service = "com.example.juhemusic.ios.session"
+    private let serverAccountService = "com.example.juhemusic.ios.serveraccount"
+    private let serverAccountKey = "currentmusic"
 
     /// v16：sessions 字典的读写锁。v14 只把写（save/clear）改走 MainActor，但
     /// 读（session(for:)）仍被下载任务在后台线程直接读——下载进行中恰好登录
@@ -75,6 +96,54 @@ final class SessionStore: ObservableObject {
         for source in MusicSource.allCases {
             if let session = loadFromKeychain(source: source) {
                 sessions[source] = session
+            }
+        }
+        serverAccount = loadServerAccountFromKeychain()
+    }
+
+    // MARK: - 服务器账号会话（v26）
+
+    /// 读服务器账号会话（加锁读，与 sessions 同规矩：登录流程在
+    /// 后台任务里读令牌拼 Bearer 头，与主线程写并发要串行化）。
+    func currentServerAccount() -> ServerAccountSession? {
+        sessionsLock.lock()
+        defer { sessionsLock.unlock() }
+        return serverAccount
+    }
+
+    /// ncmbind 请求用的 Bearer 令牌；未登录服务器账号时为 nil。
+    var serverBearerToken: String? {
+        currentServerAccount()?.token
+    }
+
+    func saveServerAccount(_ account: ServerAccountSession) {
+        saveServerAccountToKeychain(account)
+        if Thread.isMainThread {
+            sessionsLock.lock()
+            serverAccount = account
+            sessionsLock.unlock()
+        } else {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.sessionsLock.lock()
+                self.serverAccount = account
+                self.sessionsLock.unlock()
+            }
+        }
+    }
+
+    func clearServerAccount() {
+        deleteServerAccountFromKeychain()
+        if Thread.isMainThread {
+            sessionsLock.lock()
+            serverAccount = nil
+            sessionsLock.unlock()
+        } else {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.sessionsLock.lock()
+                self.serverAccount = nil
+                self.sessionsLock.unlock()
             }
         }
     }
@@ -169,6 +238,48 @@ final class SessionStore: ObservableObject {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: source.rawValue,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    // MARK: - 服务器账号 Keychain（v26，与音源会话同写法、独立项）
+
+    private func saveServerAccountToKeychain(_ account: ServerAccountSession) {
+        guard let data = try? JSONEncoder().encode(account) else { return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serverAccountService,
+            kSecAttrAccount as String: serverAccountKey,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        let attributes: [String: Any] = [kSecValueData as String: data]
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            SecItemAdd(addQuery as CFDictionary, nil)
+        }
+    }
+
+    private func loadServerAccountFromKeychain() -> ServerAccountSession? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serverAccountService,
+            kSecAttrAccount as String: serverAccountKey,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else { return nil }
+        return try? JSONDecoder().decode(ServerAccountSession.self, from: data)
+    }
+
+    private func deleteServerAccountFromKeychain() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serverAccountService,
+            kSecAttrAccount as String: serverAccountKey,
         ]
         SecItemDelete(query as CFDictionary)
     }
