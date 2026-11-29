@@ -258,6 +258,126 @@ enum NeteaseDeviceID {
     }
 }
 
+/// 网易专用持久 Cookie 罐（v29，V29-AUDIT §3.1 关 G1）：与 deviceId
+/// 同生命周期、同存 Keychain（JSON 字典）。安卓 NeteaseCredential.cookies
+/// 是全 App 生命周期持久罐——平时浏览/搜索/游客取址的回包都在攒罐，
+/// 登录开始不清空；iOS 此前 cookieJar 在每次 startLogin 被倒空、且
+/// MusicSourceAPI 的游客 EAPI 调用根本不收 Set-Cookie，开扫码页时罐子
+/// 必然是冷的，这是直连构造与安卓唯一未关的字段级差距。
+/// 本罐规矩：LoginService 与 MusicSourceAPI 的**全部**网易请求（登录
+/// 轮询、游客 EAPI、带会话 EAPI、WEAPI）共用一份；每发响应都把
+/// Set-Cookie 并入并落盘；startLogin 永不清空。QQ 的罐子（LoginService
+/// 的 cookieJar）与本罐分开，互不清、互不写。
+/// 内存里留一份缓存（NSLock 串行化，登录流程/URLSession 回调/
+/// MusicSourceAPI 后台任务都会碰），Keychain 只在 merge 时写。
+enum NeteaseCookieJar {
+    private static let service = "com.example.juhemusic.ios.netease.cookiejar"
+    private static let account = "cookies"
+    private static let lock = NSLock()
+    private static var cache: [String: String]?
+
+    /// 当前罐内容快照（独立副本）。
+    static func all() -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadLocked()
+    }
+
+    /// 罐内 cookie 名（排序后）——只供诊断记名取证，绝不记值。
+    static func names() -> [String] {
+        all().keys.sorted()
+    }
+
+    /// 并入一批 cookie 并落盘（空批直接返回，不写 Keychain）。
+    static func merge(_ newCookies: [String: String]) {
+        guard !newCookies.isEmpty else { return }
+        lock.lock()
+        var jar = loadLocked()
+        for (name, value) in newCookies { jar[name] = value }
+        cache = jar
+        lock.unlock()
+        save(jar)
+    }
+
+    /// 从一发 HTTP 响应里解析 Set-Cookie 并入罐（标准 HTTPCookie 解析
+    /// + Set-Cookie 头兜底拆分，与 LoginService.captureCookies 旧解析
+    /// 同款）。LoginService（登录路）与 MusicSourceAPI（读路/取址）
+    /// 的全部网易响应都经这里入罐。
+    static func capture(from response: HTTPURLResponse) {
+        merge(parseSetCookies(from: response))
+    }
+
+    /// 解析一发响应的 Set-Cookie 为名值字典（不入罐，供 captureCookies
+    /// 按域名分流时复用同一套解析）。
+    static func parseSetCookies(from response: HTTPURLResponse) -> [String: String] {
+        guard let url = response.url else { return [:] }
+        var parsed: [String: String] = [:]
+        let fields = response.allHeaderFields
+        let stringFields: [String: String] = fields.reduce(into: [:]) { result, pair in
+            if let key = pair.key as? String, let value = pair.value as? String {
+                result[key] = value
+            }
+        }
+        for cookie in HTTPCookie.cookies(
+            withResponseHeaderFields: stringFields, for: url
+        ) {
+            parsed[cookie.name] = cookie.value
+        }
+        // 兜底：直接解析 Set-Cookie 头（有的网关不走标准解析）。
+        if let setCookie = fields["Set-Cookie"] as? String {
+            for part in setCookie.components(separatedBy: ",") {
+                let pair = part.components(separatedBy: ";").first ?? ""
+                let kv = pair.components(separatedBy: "=")
+                if kv.count >= 2 {
+                    parsed[kv[0].trimmingCharacters(in: .whitespaces)] =
+                        kv[1...].joined(separator: "=").trimmingCharacters(in: .whitespaces)
+                }
+            }
+        }
+        return parsed
+    }
+
+    /// 调用前须持有 lock。
+    private static func loadLocked() -> [String: String] {
+        if let cache { return cache }
+        let loaded = read()
+        cache = loaded
+        return loaded
+    }
+
+    private static func read() -> [String: String] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data,
+              let jar = try? JSONDecoder().decode([String: String].self, from: data)
+        else { return [:] }
+        return jar
+    }
+
+    private static func save(_ jar: [String: String]) {
+        guard let data = try? JSONEncoder().encode(jar) else { return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        let attributes: [String: Any] = [kSecValueData as String: data]
+        if SecItemUpdate(query as CFDictionary, attributes as CFDictionary) == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            SecItemAdd(addQuery as CFDictionary, nil)
+        }
+    }
+}
+
 /// 扫码登录服务：QQ（ptlogin2）与网易（官方直连）。
 /// 流程全部按安卓侧 smali 核实的实现复现；会话只存 Keychain，不存账号密码。
 /// 未登录 / 登录失败时不抛到上层崩溃，只把状态机置为 failed/expired，由 UI 提示。
@@ -300,6 +420,10 @@ final class LoginService: NSObject, ObservableObject {
     private let sessionStore: SessionStore
     private var pollTask: Task<Void, Never>?
     /// 本次登录过程中收到的 Cookie（Set-Cookie 累积），登录成功时写进会话。
+    /// v29：本罐自此只是 **QQ 的罐子**（ptlogin 的 qrsig、QQ 音乐码的
+    /// uin/key）；网易改走 NeteaseCookieJar 持久罐（见文件上方定义），
+    /// 两罐分开、互不清、互不写——此前共用一罐且 startLogin 无条件
+    /// 倒空，正是审计 G1 的冷罐成因。
     /// v13：必须加锁——cookieJar 被三条线程同时碰：主线程（startLogin/cancel 的
     /// `cookieJar = [:]`）、登录流程任务（协作池线程：qqPollOnce 读 qrsig、qqMusicQRLogin
     /// 写 uin/key、803 回调写 cookie）、URLSession delegate 回调（captureCookies，
@@ -313,6 +437,8 @@ final class LoginService: NSObject, ObservableObject {
         get { cookieLock.lock(); defer { cookieLock.unlock() }; return _cookieJar }
         set { cookieLock.lock(); defer { cookieLock.unlock() }; _cookieJar = newValue }
     }
+    /// v29：网易持久罐快照（读一律经它，写一律经 NeteaseCookieJar.merge）。
+    private var neteaseJar: [String: String] { NeteaseCookieJar.all() }
     private lazy var urlSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.httpCookieAcceptPolicy = .always
@@ -349,7 +475,10 @@ final class LoginService: NSObject, ObservableObject {
         pollTask = nil
         previous?.cancel()
         self.source = source
-        cookieJar = [:]
+        // v29（审计 §3.1）：只有 QQ 登录才倒空 QQ 罐；网易持久罐
+        // 永不在此清空（安卓登录开始不清空罐，正是 G1 的修法）；
+        // 汽水不经任何罐子。
+        if source == .qq { cookieJar = [:] }
         Task { @MainActor in
             self.state = .loadingKey
             self.sameDeviceNote = nil
@@ -1029,26 +1158,53 @@ final class LoginService: NSObject, ObservableObject {
         // 不再静默回落；② 有令牌时只跑中继主路（请求带 Bearer），
         // 未登成时停下亮出路径记录与手动次选，PC/网页只作扫码页上
         // 的手动按钮，不再自动串联回落。
+        // v29（V29-AUDIT §1/§3.2）：**方向更正**——ncmbind 是安卓网关
+        // 的本地路由名，安卓登录本就设备直连官方 EAPI（unikey +
+        // client/login type=3），服务器只在登录之后收一份凭证同步
+        // 备份、从不下发会话；v25/v26 把顺序读反了。本版改法：
+        // ① 删除服务器令牌前置门（登录不再需要服务器账号）；
+        // ② 自动主路改回直连 PC/EAPI（pcMain，取 key 失败时同属
+        // PC 一路的 pcLegacyHeader 再试），且全程带着 v29 的持久
+        // 热罐（§3.1）；③ 中继与网页端降为扫码页手动次选（中继
+        // 仍需服务器令牌，只在用户手动点它且没令牌时才亮服务器
+        // 账号入口，见 neteaseUseRelayPath）。
         neteaseAttempts = []
-        guard let token = sessionStore.serverBearerToken, !token.isEmpty else {
-            await MainActor.run {
-                self.neteaseNeedsServerLogin = true
-                self.neteasePathName = "中继"
-                self.neteasePathAttempts = ""
-                self.state = .failed("需先登录服务器账号")
-                self.statusDetail = "网易扫码登录由聚合音乐服务器代办（中继 ncmbind），中继要求先登录服务器账号。请点下方「登录服务器账号」，登完回来点「重试」。"
-            }
+        let first = await neteaseLoginRun(kind: .pcMain, maxCodes: 3)
+        let result: NeteaseRunResult
+        switch first {
+        case .loggedIn:
             return
+        case .keyFetchFailed:
+            if Task.isCancelled { return }
+            result = await neteaseLoginRun(kind: .pcLegacyHeader, maxCodes: 3)
+            if result == .loggedIn || Task.isCancelled { return }
+        case .exhausted, .terminal:
+            result = first
         }
-        let result = await neteaseLoginRun(kind: .relay, maxCodes: 3)
-        if result == .loggedIn || Task.isCancelled { return }
         await MainActor.run {
             self.neteaseShowFallbackChoices = true
             // 终局裁决（8821）时状态文案已是服务端原文，不覆盖。
             if result != .terminal {
-                self.state = .failed("中继登录未完成")
-                self.statusDetail = "中继路没能登上，原因见下方路径记录。可以点「重试」，或改用下面的 PC 端 / 网页端手动再试。"
+                self.state = .failed("直连登录未完成")
+                self.statusDetail = "直连（PC 端）没能登上，原因见下方路径记录。可以点「重试」，或改用下面的中继 / 网页端手动再试。"
             }
+        }
+    }
+
+    /// v29：扫码页手动次选——中继代办（ncmbind）。中继通道本身仍
+    /// 先验服务器账号令牌：没令牌时只明示并亮出「登录服务器账号」
+    /// 入口（neteaseNeedsServerLogin），不跑中继、不拦直连主路；
+    /// 有令牌才经 startNeteaseManualPath 真跑。
+    func neteaseUseRelayPath() {
+        guard let token = sessionStore.serverBearerToken, !token.isEmpty else {
+            Task { @MainActor in
+                self.neteaseNeedsServerLogin = true
+                self.statusDetail = "中继路需要先登录聚合音乐服务器账号。请点下方「登录服务器账号」，登完回来再点「改用中继登录」。直连主路不需要服务器账号，点「重试」即可。"
+            }
+            return
+        }
+        startNeteaseManualPath {
+            await self.neteaseLoginRun(kind: .relay, maxCodes: 3)
         }
     }
 
@@ -1095,7 +1251,7 @@ final class LoginService: NSObject, ObservableObject {
             await MainActor.run {
                 self.neteaseShowFallbackChoices = true
                 if result != .terminal {
-                    self.statusDetail = "这条路也没能登上，原因见下方路径记录。可以换另一条路，或点「重试」从中继再来。"
+                    self.statusDetail = "这条路也没能登上，原因见下方路径记录。可以换另一条路，或点「重试」从直连再来。"
                 }
             }
         }
@@ -1232,9 +1388,10 @@ final class LoginService: NSObject, ObservableObject {
                     // unikey；二维码内容仍是官方 login?codekey=
                     // （qrUrl 同款，在下方共用构造）。
                     // v26（审计 §1）：请求带服务器账号 Bearer 令牌
-                    // （安卓 AuthInterceptor 同款）——没令牌时流程
-                    // 在 neteaseLoginFlow 已前置拦截明示，进不到这里；
-                    // 这里仍按「有才带」防御。失败时 HTTP 状态与
+                    // （安卓 AuthInterceptor 同款）——v29 起中继只是
+                    // 手动次选，没令牌时 neteaseUseRelayPath 已明示
+                    // 拦下、进不到这里；这里仍按「有才带」防御。
+                    // 失败时 HTTP 状态与
                     // 服务端原文摘要记进路径记录（审计 B2），不再
                     // 只留一句泛化文案被下一路覆盖。
                     guard let keyURL = neteaseRelayURL("ncmbind/qr/key") else {
@@ -1314,6 +1471,16 @@ final class LoginService: NSObject, ObservableObject {
                     }
                     if let http { captureCookies(from: http) }
                     key = value
+                    // v29（审计 §3.4）：取码时罐温取证——只记 cookie
+                    // 名、绝不记值。失败截图据此一眼判定开扫码页时
+                    // 罐子是热是冷（停损规则的判定依据）。
+                    let jarNames = NeteaseCookieJar.names()
+                    await recordNeteaseAttempt(
+                        "取码时罐内 cookie：\(jarNames.count) 枚"
+                        + (jarNames.isEmpty
+                            ? "（冷罐）"
+                            : "（\(jarNames.joined(separator: ", "))）")
+                    )
                 }
             } catch {
                 await recordNeteaseAttempt("\(kind.label) 取key 网络异常")
@@ -1400,7 +1567,22 @@ final class LoginService: NSObject, ObservableObject {
                         continue
                     }
                     // 成功时响应可能带 Set-Cookie（会话凭证），先收下来。
+                    // v29（审计 §3.4）：直连路把本轮新入罐的 cookie 名
+                    // 记进路径记录（只记名不记值），与取码时的罐温一行
+                    // 合起来，截图即可判定罐子全程的冷热变化。
+                    let jarNamesBefore = kind == .relay
+                        ? [String]() : NeteaseCookieJar.names()
                     captureCookies(from: http)
+                    if kind != .relay {
+                        let newNames = NeteaseCookieJar.names()
+                            .filter { !jarNamesBefore.contains($0) }
+                        if !newNames.isEmpty {
+                            await recordNeteaseAttempt(
+                                "轮询#\(pollIndex + 1) 新增 cookie："
+                                + newNames.joined(separator: ", ")
+                            )
+                        }
+                    }
                     guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                           let code = json["code"] as? Int else {
                         continue
@@ -1408,22 +1590,36 @@ final class LoginService: NSObject, ObservableObject {
                     pollCodes.append(code)
                     switch code {
                     case 803:
-                        // 803 的响应体里也可能直接带 cookie 串（MUSIC_U=…），一并收进罐子。
+                        // 803 的响应体里也可能直接带 cookie 串（MUSIC_U=…），
+                        // 一并收进网易持久罐（v29：不再写 QQ 罐）。
                         if let cookieString = json["cookie"] as? String {
+                            var harvested: [String: String] = [:]
                             for pair in cookieString.components(separatedBy: ";") {
                                 let kv = pair.components(separatedBy: "=")
                                 if kv.count >= 2 {
-                                    cookieJar[kv[0].trimmingCharacters(in: .whitespaces)] =
+                                    harvested[kv[0].trimmingCharacters(in: .whitespaces)] =
                                         kv[1...].joined(separator: "=").trimmingCharacters(in: .whitespaces)
                                 }
                             }
+                            NeteaseCookieJar.merge(harvested)
                         }
                         let profile = json["profile"] as? [String: Any]
-                        let uid = (profile?["userId"] as? Int).map(String.init)
+                        var uid = (profile?["userId"] as? Int).map(String.init)
                             ?? (profile?["uid"] as? Int).map(String.init)
                             ?? (profile?["userId"] as? String)
                             ?? (profile?["uid"] as? String)
-                        let nickname = profile?["nickname"] as? String
+                        var nickname = profile?["nickname"] as? String
+                        // v29（审计 §1.3/G2）：803 只给 cookie 不给
+                        // profile 时，安卓 acceptLogin 以 WEB 编码带刚
+                        // 收的 cookie 补调 /api/w/nuser/account/get 再
+                        // 落盘——此前 iOS 直接 uid=nil 落盘（能登但
+                        // accountID 退化成 "netease"、昵称缺失）。
+                        if uid == nil {
+                            if let fetched = await neteaseFetchAccountProfile() {
+                                uid = fetched.uid
+                                if nickname == nil { nickname = fetched.nickname }
+                            }
+                        }
                         await MainActor.run {
                             self.statusDetail = self.neteaseStatusText(
                                 kind: kind, "已确认，正在保存会话…", codes: pollCodes
@@ -1536,6 +1732,33 @@ final class LoginService: NSObject, ObservableObject {
         return runResult
     }
 
+    /// v29（审计 §1.3/G2）：803 缺 profile 时的补调——以 WEB 编码
+    /// （WEAPI，csrf 取持久罐 __csrf、Cookie 头带全罐）调
+    /// /api/w/nuser/account/get，profile 取 userId/nickname，
+    /// profile 再缺时 uid 兜底看 account.id。响应 Set-Cookie 照常
+    /// 入罐。失败返回 nil：落盘走 neteaseFinishLogin 的 MUSIC_U
+    /// 兜底，不阻断登录成功。
+    private func neteaseFetchAccountProfile() async -> (uid: String?, nickname: String?)? {
+        guard let request = neteaseWEAPIRequest(
+            apiPath: "/api/w/nuser/account/get", payload: [:]
+        ) else { return nil }
+        guard let (data, response) = try? await urlSession.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else { return nil }
+        captureCookies(from: http)
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        let profile = json["profile"] as? [String: Any]
+        let account = json["account"] as? [String: Any]
+        let uid = (profile?["userId"] as? Int).map(String.init)
+            ?? (profile?["uid"] as? Int).map(String.init)
+            ?? (profile?["userId"] as? String)
+            ?? (profile?["uid"] as? String)
+            ?? (account?["id"] as? Int).map(String.init)
+            ?? (account?["id"] as? String)
+        return (uid, profile?["nickname"] as? String)
+    }
+
     /// 组装一条网易 EAPI 请求：URL 为 interfacepc + "eapi/" + apiPath 去掉 "/api/" 前缀；
     /// body 只发 params=<EAPI 密文>；头按安卓 transport 原样加（Accept、Referer、桌面 Chrome UA、
     /// Cookie 罐）。requestId 每次现算（<毫秒>_<1000–9999>）。
@@ -1551,7 +1774,7 @@ final class LoginService: NSObject, ObservableObject {
         guard let params = NeteaseEAPI.params(
             path: apiPath, payload: payload, headerBusiness: headerBusiness,
             deviceId: deviceId, requestId: requestId,
-            cookies: cookieJar
+            cookies: neteaseJar
         ) else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -1559,7 +1782,7 @@ final class LoginService: NSObject, ObservableObject {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         request.setValue(NeteaseEAPI.desktopUserAgent, forHTTPHeaderField: "User-Agent")
-        let cookie = Self.cookieHeader(from: cookieJar)
+        let cookie = Self.cookieHeader(from: neteaseJar)
         if !cookie.isEmpty {
             request.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
@@ -1579,7 +1802,7 @@ final class LoginService: NSObject, ObservableObject {
         let urlPath = String(apiPath.dropFirst("/api/".count))
         guard let url = URL(string: "https://music.163.com/weapi/" + urlPath) else { return nil }
         guard let pair = NeteaseWEAPI.params(
-            payload: payload, csrf: cookieJar["__csrf"] ?? ""
+            payload: payload, csrf: neteaseJar["__csrf"] ?? ""
         ) else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -1587,7 +1810,7 @@ final class LoginService: NSObject, ObservableObject {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         request.setValue(NeteaseEAPI.desktopUserAgent, forHTTPHeaderField: "User-Agent")
-        let cookie = Self.cookieHeader(from: cookieJar)
+        let cookie = Self.cookieHeader(from: neteaseJar)
         if !cookie.isEmpty {
             request.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
@@ -1606,12 +1829,14 @@ final class LoginService: NSObject, ObservableObject {
         let accountID: String
         if let uid, !uid.isEmpty {
             accountID = uid
-        } else if cookieJar["MUSIC_U"] != nil {
+        } else if neteaseJar["MUSIC_U"] != nil {
             accountID = "netease"
         } else {
             return fail("登录成功，但没拿到账号信息，请重试")
         }
-        let credential = Self.cookieHeader(from: cookieJar)
+        // v29：会话凭证 = 网易持久罐全量（安卓 acceptLogin 同款——
+        // 803 的会话就是罐子本身，MUSIC_U 经 Set-Cookie 落在罐里）。
+        let credential = Self.cookieHeader(from: neteaseJar)
         let session = MusicSession(
             source: .netease, accountID: accountID, server: nil,
             provider: "ncmbind", revision: 0,
@@ -1981,28 +2206,23 @@ extension LoginService: URLSessionDelegate, URLSessionTaskDelegate {
         }
     }
 
+    /// v29：按响应域名分流——163.com 的 Set-Cookie 进网易持久罐，
+    /// qq.com 的进 QQ 罐（cookieJar）；其余域名（中继 cm.bileizhen.top
+    /// 等）的 Cookie 与两个平台都无关，不收。此前不分域名全进共用
+    /// 罐，是两罐互相污染、且网易罐永远攒不热的一半成因。
+    /// 解析走 NeteaseCookieJar.parseSetCookies（标准解析 + 头兜底，
+    /// 与旧实现同款）。
     private func captureCookies(from response: HTTPURLResponse) {
         guard let url = response.url else { return }
-        let fields = response.allHeaderFields
-        let stringFields: [String: String] = fields.reduce(into: [:]) { result, pair in
-            if let key = pair.key as? String, let value = pair.value as? String {
-                result[key] = value
-            }
-        }
-        let cookies = HTTPCookie.cookies(withResponseHeaderFields: stringFields, for: url)
-        for cookie in cookies {
-            cookieJar[cookie.name] = cookie.value
-        }
-        // 兜底：直接解析 Set-Cookie 头（有的网关不走标准解析）。
-        if let setCookie = fields["Set-Cookie"] as? String {
-            for part in setCookie.components(separatedBy: ",") {
-                let pair = part.components(separatedBy: ";").first ?? ""
-                let kv = pair.components(separatedBy: "=")
-                if kv.count >= 2 {
-                    cookieJar[kv[0].trimmingCharacters(in: .whitespaces)] =
-                        kv[1...].joined(separator: "=").trimmingCharacters(in: .whitespaces)
-                }
-            }
+        let parsed = NeteaseCookieJar.parseSetCookies(from: response)
+        guard !parsed.isEmpty else { return }
+        let host = url.host ?? ""
+        if host.contains("163.com") {
+            NeteaseCookieJar.merge(parsed)
+        } else if host.contains("qq.com") {
+            var jar = cookieJar
+            for (name, value) in parsed { jar[name] = value }
+            cookieJar = jar
         }
     }
 }
