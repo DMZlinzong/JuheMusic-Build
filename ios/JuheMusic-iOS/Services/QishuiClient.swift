@@ -1,0 +1,1263 @@
+import CommonCrypto
+import CryptoKit
+import Foundation
+import UIKit
+
+/// 汽水音乐（v28，第三音源）：按 V28-AUDIT + 安卓 smali
+/// （smali_classes4/io/github/currencortex/music/data/qishui/）逐项复现。
+/// 登录 = 抖音开放平台 OAuth 扫码（抖音 App 扫码确认，符合用户
+/// 「只走本机 App 扫码确认」规则）；凭证 = bd-ticket-guard 一套
+/// （EC-P256 密钥对 + 手工 DER 拼 CSR + 服务端签发 cert/ticket/ts_sign），
+/// 落盘 record 只在登录成功那一刻写（SessionStore/Keychain）。
+/// ticket 无续期（安卓同缺陷）：失效时明示「登录已过期，请重新扫码」，
+/// 绝不静默失败（见 QishuiClient.ticketExpired 与首页诊断行）。
+
+// MARK: - JSON 容错取数（对标 QishuiRepositoryKt 的 access$obj/str/num/bool/arr）
+
+enum QishuiJSON {
+    static func obj(_ dict: [String: Any]?, _ key: String) -> [String: Any] {
+        (dict?[key] as? [String: Any]) ?? [:]
+    }
+
+    static func arr(_ dict: [String: Any]?, _ key: String) -> [[String: Any]] {
+        (dict?[key] as? [[String: Any]]) ?? []
+    }
+
+    /// 字符串取数：String 原样；NSNumber 取其字符串形（整数不带小数点）。
+    static func str(_ dict: [String: Any]?, _ key: String) -> String {
+        guard let value = dict?[key] else { return "" }
+        if let string = value as? String { return string }
+        if let number = value as? NSNumber { return number.stringValue }
+        return ""
+    }
+
+    static func num(_ dict: [String: Any]?, _ key: String) -> Int64 {
+        guard let value = dict?[key] else { return 0 }
+        if let number = value as? NSNumber { return number.int64Value }
+        if let string = value as? String { return Int64(string) ?? 0 }
+        return 0
+    }
+
+    static func bool(_ dict: [String: Any]?, _ key: String) -> Bool {
+        guard let value = dict?[key] else { return false }
+        if let bool = value as? Bool { return bool }
+        if let number = value as? NSNumber { return number.intValue != 0 }
+        if let string = value as? String {
+            return ["true", "1", "yes"].contains(string.lowercased())
+        }
+        return false
+    }
+
+    static func parse(_ data: Data) -> [String: Any]? {
+        try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+}
+
+// MARK: - DER 工具（对标 QishuiRepositoryKt.der：标签 + 长度 + 内容）
+
+enum QishuiDER {
+    /// der(tag, parts)：content = 各 part 拼接；长度 <0x80 一字节、
+    /// <0x100 为 0x81+一字节、否则 0x82+两字节大端（与安卓逐字节一致）。
+    static func encode(tag: UInt8, parts: [Data]) -> Data {
+        var content = Data()
+        for part in parts { content.append(part) }
+        var out = Data([tag])
+        if content.count < 0x80 {
+            out.append(UInt8(content.count))
+        } else if content.count < 0x100 {
+            out.append(0x81)
+            out.append(UInt8(content.count))
+        } else {
+            out.append(0x82)
+            out.append(UInt8((content.count >> 8) & 0xff))
+            out.append(UInt8(content.count & 0xff))
+        }
+        out.append(content)
+        return out
+    }
+
+    static func oid(_ contentBytes: [UInt8]) -> Data {
+        encode(tag: 0x06, parts: [Data(contentBytes)])
+    }
+
+    /// 极简 DER 读子（只给自检与 PKCS#8 取私钥标量用）：
+    /// 读一个 TLV，返回 (tag, content, 剩余)。
+    static func readTLV(_ data: Data) -> (tag: UInt8, content: Data, rest: Data)? {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 2 else { return nil }
+        let tag = bytes[0]
+        var offset = 1
+        let first = bytes[offset]
+        offset += 1
+        var length = 0
+        if first < 0x80 {
+            length = Int(first)
+        } else if first == 0x81 {
+            guard bytes.count > offset else { return nil }
+            length = Int(bytes[offset])
+            offset += 1
+        } else if first == 0x82 {
+            guard bytes.count > offset + 1 else { return nil }
+            length = (Int(bytes[offset]) << 8) | Int(bytes[offset + 1])
+            offset += 2
+        } else {
+            return nil
+        }
+        guard bytes.count >= offset + length else { return nil }
+        let content = Data(bytes[offset..<(offset + length)])
+        let rest = offset + length < bytes.count
+            ? Data(bytes[(offset + length)...]) : Data()
+        return (tag, content, rest)
+    }
+
+    /// 把一个 SEQUENCE 的 content 拆成子 TLV 列表（原样保留每个 TLV 全字节）。
+    static func children(ofContent content: Data) -> [Data] {
+        var result: [Data] = []
+        var rest = content
+        while !rest.isEmpty {
+            guard let tlv = readTLV(rest) else { break }
+            let consumed = rest.count - tlv.rest.count
+            result.append(Data([UInt8](rest).prefix(consumed)))
+            rest = tlv.rest
+        }
+        return result
+    }
+
+    static func content(ofTLV tlv: Data) -> Data? {
+        readTLV(tlv)?.content
+    }
+}
+
+// MARK: - bd-ticket-guard（QishuiRepositoryKt.createQishuiGuard / guard 的签名部分）
+
+/// 逐字节移植安卓实现：
+/// - 密钥对 EC secp256r1；subject 三个 RDN（CN=bd-ticket-guard、OU=""、O=""）；
+/// - CRI = SEQ(version INTEGER 0, subject, SPKI, [0] 空)；
+/// - SHA256withECDSA 签 CRI（Java 输出 DER 签名；CryptoKit 输出 P1363，
+///   在此做 P1363→DER 转换，逐字节对齐）；
+/// - CSR = SEQ(CRI, algId(SEQ(OID ecdsa-with-SHA256)), BIT STRING(0x00 || 签名))；
+/// - 返回 (b64(PKCS#8 私钥), b64(PEM 串 UTF-8))，与安卓 Pair 顺序一致。
+enum QishuiGuard {
+    /// ecdsa-with-SHA256 OID 内容字节（1.2.840.10045.4.3.2）。
+    private static let ecdsaSHA256OID: [UInt8] =
+        [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+    /// id-ecPublicKey / prime256v1 OID 内容字节。
+    private static let ecPublicKeyOID: [UInt8] =
+        [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+    private static let prime256v1OID: [UInt8] =
+        [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+
+    struct KeyMaterial {
+        var privateKey: P256.Signing.PrivateKey
+        var spkiDER: Data
+        var pkcs8DER: Data
+    }
+
+    static func makeKeyMaterial() -> KeyMaterial {
+        let key = P256.Signing.PrivateKey()
+        return keyMaterial(from: key)
+    }
+
+    static func keyMaterial(from key: P256.Signing.PrivateKey) -> KeyMaterial {
+        let algID = QishuiDER.encode(tag: 0x30, parts: [
+            QishuiDER.oid(ecPublicKeyOID), QishuiDER.oid(prime256v1OID),
+        ])
+        let x963 = key.publicKey.x963Representation
+        let spki = QishuiDER.encode(tag: 0x30, parts: [
+            algID,
+            QishuiDER.encode(tag: 0x03, parts: [Data([0x00]), x963]),
+        ])
+        // SEC1 ECPrivateKey：SEQ(version 1, 私钥八位组串, [1] 公钥 BIT STRING)。
+        let sec1 = QishuiDER.encode(tag: 0x30, parts: [
+            QishuiDER.encode(tag: 0x02, parts: [Data([0x01])]),
+            QishuiDER.encode(tag: 0x04, parts: [key.rawRepresentation]),
+            QishuiDER.encode(tag: 0xa1, parts: [
+                QishuiDER.encode(tag: 0x03, parts: [Data([0x00]), x963]),
+            ]),
+        ])
+        let pkcs8 = QishuiDER.encode(tag: 0x30, parts: [
+            QishuiDER.encode(tag: 0x02, parts: [Data([0x00])]),
+            algID,
+            QishuiDER.encode(tag: 0x04, parts: [sec1]),
+        ])
+        return KeyMaterial(privateKey: key, spkiDER: spki, pkcs8DER: pkcs8)
+    }
+
+    /// 从 b64(PKCS#8) 恢复私钥（guard 签名时用，安卓 KeyFactory 同路）：
+    /// 外层 SEQ → 第三个元素 OCTET STRING 内是 SEC1 → 第二个元素是私钥标量。
+    static func privateKey(fromPKCS8Base64 b64: String) -> P256.Signing.PrivateKey? {
+        guard let der = Data(base64Encoded: b64),
+              let outer = QishuiDER.readTLV(der), outer.tag == 0x30 else { return nil }
+        let parts = QishuiDER.children(ofContent: outer.content)
+        guard parts.count == 3, let sec1Wrapped = QishuiDER.content(ofTLV: parts[2]),
+              let sec1 = QishuiDER.readTLV(sec1Wrapped), sec1.tag == 0x30
+        else { return nil }
+        let sec1Parts = QishuiDER.children(ofContent: sec1.content)
+        guard sec1Parts.count >= 2,
+              let scalar = QishuiDER.content(ofTLV: sec1Parts[1]),
+              scalar.count == 32 else { return nil }
+        return try? P256.Signing.PrivateKey(rawRepresentation: scalar)
+    }
+
+    /// attribute(type, value)：SET(SEQ(OID 2.5.4.<type>, UTF8String value))。
+    private static func attribute(type: UInt8, value: String) -> Data {
+        let oid = QishuiDER.oid([0x55, 0x04, type])
+        let string = QishuiDER.encode(tag: 0x0c, parts: [Data(value.utf8)])
+        let sequence = QishuiDER.encode(tag: 0x30, parts: [oid, string])
+        return QishuiDER.encode(tag: 0x31, parts: [sequence])
+    }
+
+    /// P1363（r||s 各 32 字节）→ DER ECDSA 签名（Java Signature.sign() 的输出形）。
+    static func derSignature(fromP1363 raw: Data) -> Data? {
+        guard raw.count == 64 else { return nil }
+        func derInteger(_ bytes: Data) -> Data {
+            var trimmed = [UInt8](bytes)
+            while trimmed.count > 1, trimmed[0] == 0 { trimmed.removeFirst() }
+            if let first = trimmed.first, first & 0x80 != 0 {
+                trimmed.insert(0, at: 0)
+            }
+            return QishuiDER.encode(tag: 0x02, parts: [Data(trimmed)])
+        }
+        let r = derInteger(Data([UInt8](raw).prefix(32)))
+        let s = derInteger(Data([UInt8](raw).suffix(32)))
+        return QishuiDER.encode(tag: 0x30, parts: [r, s])
+    }
+
+    /// DER ECDSA 签名 → P1363（自检验签用）。
+    static func p1363Signature(fromDER der: Data) -> Data? {
+        guard let outer = QishuiDER.readTLV(der), outer.tag == 0x30 else { return nil }
+        let parts = QishuiDER.children(ofContent: outer.content)
+        guard parts.count == 2 else { return nil }
+        var out = Data()
+        for part in parts {
+            guard var bytes = QishuiDER.content(ofTLV: part).map([UInt8].init)
+            else { return nil }
+            while bytes.count > 1, bytes[0] == 0 { bytes.removeFirst() }
+            guard bytes.count <= 32 else { return nil }
+            out.append(Data(repeating: 0, count: 32 - bytes.count))
+            out.append(Data(bytes))
+        }
+        return out
+    }
+
+    /// SHA256withECDSA 签名（输入/输出均与 Java Signature 对齐：DER 形）。
+    static func signDER(
+        _ content: Data, key: P256.Signing.PrivateKey
+    ) -> Data? {
+        guard let signature = try? key.signature(for: content) else { return nil }
+        return derSignature(fromP1363: signature.rawRepresentation)
+    }
+
+    /// createQishuiGuard()：返回 (keyB64, csrB64)，顺序与安卓 Pair 一致。
+    static func createGuard() -> (keyBase64: String, csrBase64: String)? {
+        let material = makeKeyMaterial()
+        guard let csrDER = buildCSR(material: material) else { return nil }
+        let csrB64 = csrDER.base64EncodedString()
+        let chunks = stride(from: 0, to: csrB64.count, by: 64).map {
+            let start = csrB64.index(csrB64.startIndex, offsetBy: $0)
+            let end = csrB64.index(start, offsetBy: min(64, csrB64.count - $0))
+            return String(csrB64[start..<end])
+        }
+        let pem = "-----BEGIN CERTIFICATE REQUEST-----\n"
+            + chunks.joined(separator: "\n")
+            + "\n-----END CERTIFICATE REQUEST-----\n"
+        return (
+            material.pkcs8DER.base64EncodedString(),
+            Data(pem.utf8).base64EncodedString()
+        )
+    }
+
+    private static func buildCSR(material: KeyMaterial) -> Data? {
+        let subject = QishuiDER.encode(tag: 0x30, parts: [
+            attribute(type: 3, value: "bd-ticket-guard"),
+            attribute(type: 11, value: ""),
+            attribute(type: 10, value: ""),
+        ])
+        let cri = QishuiDER.encode(tag: 0x30, parts: [
+            QishuiDER.encode(tag: 0x02, parts: [Data([0x00])]),
+            subject,
+            material.spkiDER,
+            QishuiDER.encode(tag: 0xa0, parts: []),
+        ])
+        guard let signature = signDER(cri, key: material.privateKey) else { return nil }
+        let algID = QishuiDER.encode(tag: 0x30, parts: [
+            QishuiDER.oid(ecdsaSHA256OID),
+        ])
+        let signatureValue = QishuiDER.encode(tag: 0x03, parts: [
+            Data([0x00]), signature,
+        ])
+        return QishuiDER.encode(tag: 0x30, parts: [cri, algID, signatureValue])
+    }
+
+    // MARK: 自检（v28 阶段 1：先自证密码学移植无误，再接登录）
+
+    /// 自检三件事（全在本地，不发网络）：
+    /// 1. CSR 结构回读：外层 SEQ 三元素；CRI 四元素、version=0、subject 三个
+    ///    SET 且 CN == "bd-ticket-guard"、SPKI 与独立构造逐字节一致、[0] 为空；
+    ///    算法 OID 字节 == ecdsa-with-SHA256；签名 BIT STRING 首字节 0。
+    /// 2. 签名回路：用私钥对 guard 同款签名串签 DER → 转 P1363 → 公钥验签通过。
+    /// 3. PKCS#8 回路：编码 → 取回标量 → 重建私钥 → 公钥与原公钥逐字节一致。
+    /// 返回一行结论（进登录诊断区显示；失败时带具体哪一步）。
+    static func selfCheck() -> String {
+        let material = makeKeyMaterial()
+        // 3. PKCS#8 回路
+        let keyB64 = material.pkcs8DER.base64EncodedString()
+        guard let restored = privateKey(fromPKCS8Base64: keyB64) else {
+            return "guard 自检失败：PKCS#8 回读不出私钥"
+        }
+        guard restored.publicKey.x963Representation
+                == material.privateKey.publicKey.x963Representation else {
+            return "guard 自检失败：PKCS#8 回读公钥不一致"
+        }
+        // 1. CSR 结构
+        guard let csr = buildCSR(material: material),
+              let outer = QishuiDER.readTLV(csr), outer.tag == 0x30 else {
+            return "guard 自检失败：CSR 外层解析失败"
+        }
+        let top = QishuiDER.children(ofContent: outer.content)
+        guard top.count == 3 else { return "guard 自检失败：CSR 元素数 \(top.count)≠3" }
+        guard let cri = QishuiDER.readTLV(top[0]), cri.tag == 0x30 else {
+            return "guard 自检失败：CRI 不是 SEQUENCE"
+        }
+        let criParts = QishuiDER.children(ofContent: cri.content)
+        guard criParts.count == 4 else {
+            return "guard 自检失败：CRI 元素数 \(criParts.count)≠4"
+        }
+        guard QishuiDER.content(ofTLV: criParts[0]) == Data([0x00]) else {
+            return "guard 自检失败：CRI version 不是 0"
+        }
+        guard let subject = QishuiDER.readTLV(criParts[1]), subject.tag == 0x30 else {
+            return "guard 自检失败：subject 不是 SEQUENCE"
+        }
+        let rdns = QishuiDER.children(ofContent: subject.content)
+        guard rdns.count == 3 else {
+            return "guard 自检失败：subject RDN 数 \(rdns.count)≠3"
+        }
+        // 第一个 RDN：SET(SEQ(OID 2.5.4.3, UTF8 "bd-ticket-guard"))
+        guard let firstRDN = QishuiDER.readTLV(rdns[0]), firstRDN.tag == 0x31,
+              let rdnInner = QishuiDER.children(ofContent: firstRDN.content).first,
+              let rdnSeq = QishuiDER.readTLV(rdnInner), rdnSeq.tag == 0x30
+        else { return "guard 自检失败：CN RDN 结构不对" }
+        let rdnParts = QishuiDER.children(ofContent: rdnSeq.content)
+        guard rdnParts.count == 2,
+              QishuiDER.content(ofTLV: rdnParts[0]) == Data([0x55, 0x04, 0x03]),
+              QishuiDER.content(ofTLV: rdnParts[1])
+                == Data("bd-ticket-guard".utf8) else {
+            return "guard 自检失败：CN 值不是 bd-ticket-guard"
+        }
+        guard criParts[2] == material.spkiDER else {
+            return "guard 自检失败：CRI 内 SPKI 与独立构造不一致"
+        }
+        guard let attrs = QishuiDER.readTLV(criParts[3]),
+              attrs.tag == 0xa0, attrs.content.isEmpty else {
+            return "guard 自检失败：CRI [0] 属性区不为空或标签不对"
+        }
+        guard let alg = QishuiDER.readTLV(top[1]), alg.tag == 0x30,
+              let algInner = QishuiDER.children(ofContent: alg.content).first,
+              QishuiDER.content(ofTLV: algInner) == Data(ecdsaSHA256OID) else {
+            return "guard 自检失败：签名算法 OID 不对"
+        }
+        guard let bitString = QishuiDER.readTLV(top[2]), bitString.tag == 0x03,
+              bitString.content.first == 0x00 else {
+            return "guard 自检失败：签名 BIT STRING 首字节不是 0"
+        }
+        // 2. 签名回路（guard 同款签名串形状）
+        let probe = Data(
+            "ticket=selfcheck&path=/api/luna/v1/platform/me/info/&timestamp=1700000000".utf8
+        )
+        guard let derSig = signDER(probe, key: material.privateKey),
+              let p1363 = p1363Signature(fromDER: derSig),
+              let ecdsa = try? P256.Signing.ECDSASignature(rawRepresentation: p1363),
+              material.privateKey.publicKey.isValidSignature(ecdsa, for: probe)
+        else { return "guard 自检失败：签名/验签回路不通" }
+        return "guard 自检通过（CSR 结构 + 签名回路 + PKCS#8 回读）"
+    }
+}
+
+// MARK: - 汽水错误（对标安卓 http() 的 fail 文案与登录失效码集）
+
+enum QishuiError: LocalizedError {
+    /// 服务端明确的登录失效码（28000011/28000015/28000016/10007）。
+    case loginExpired
+    /// client_token 换证失败（多半是存着的 ticket 已被服务端作废）。
+    case tokenExchangeFailed(String)
+    case server(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .loginExpired: return "汽水音乐登录失效，请重新登录"
+        case .tokenExchangeFailed(let detail):
+            return "汽水登录已过期，请重新扫码（换证失败：\(detail)）"
+        case .server(let message): return message
+        }
+    }
+}
+
+/// 汽水 vault record（安卓落盘 JSON 的同名字段）：
+/// {device, key, ticket, ts(=服务端 ts_sign), cert, uid, nickname}。
+struct QishuiRecord {
+    var device: String
+    var key: String
+    var ticket: String
+    var tsSign: String
+    var cert: String
+    var uid: String
+    var nickname: String
+
+    init(session: MusicSession) {
+        device = session.qishuiDevice ?? ""
+        key = session.qishuiGuardKey ?? ""
+        ticket = session.qishuiTicket ?? ""
+        tsSign = session.qishuiTsSign ?? ""
+        cert = session.qishuiCert ?? ""
+        uid = session.qishuiUid ?? session.accountID
+        nickname = session.displayName ?? ""
+    }
+
+    init(device: String, key: String, ticket: String, tsSign: String,
+         cert: String, uid: String, nickname: String) {
+        self.device = device
+        self.key = key
+        self.ticket = ticket
+        self.tsSign = tsSign
+        self.cert = cert
+        self.uid = uid
+        self.nickname = nickname
+    }
+
+    var isUsable: Bool {
+        !ticket.isEmpty && !key.isEmpty && !cert.isEmpty
+    }
+
+    func makeSession() -> MusicSession {
+        MusicSession(
+            source: .qishui,
+            accountID: uid,
+            server: nil,
+            provider: nil,
+            revision: 0,
+            credential: ticket,
+            expiresAt: nil,
+            displayName: nickname.isEmpty ? nil : nickname,
+            qishuiUid: uid,
+            qishuiTicket: ticket,
+            qishuiGuardKey: key,
+            qishuiCert: cert,
+            qishuiTsSign: tsSign,
+            qishuiDevice: device
+        )
+    }
+}
+
+// MARK: - 汽水客户端（换证 / 平台信封 / guard 签名 / 登录链 / 数据面）
+
+final class QishuiClient: ObservableObject {
+    static let shared = QishuiClient()
+
+    /// v28（审计风险 3）：存着的 ticket 换 client_token 失败、或服务端回
+    /// 登录失效码时置位——设置页汽水行与首页诊断据此明示
+    /// 「登录已过期，请重新扫码」，绝不静默失败。登录成功清零。
+    @Published private(set) var ticketExpired = false
+    /// guard 自检结论（首次登录时跑一次，登录页诊断区显示）。
+    @Published private(set) var guardSelfCheckResult: String?
+
+    private let urlSession: URLSession
+    /// client_token 只存内存（安卓 accessToken 同规矩），不落盘。
+    private var clientToken: String = ""
+    private var selfCheckDone = false
+
+    private static let userAgent = "LunaOpenSDK/1.0.10"
+    private static let platformBase = "https://open.douyin.com/api/luna/v1/platform"
+    private static let tokenBase = "https://open.qishui.com/api/luna/v1/platform"
+
+    init(urlSession: URLSession = .shared) {
+        self.urlSession = urlSession
+    }
+
+    // MARK: 设备串（record.device；无则生成并持久化，安卓同语义）
+
+    private static let deviceDefaultsKey = "qishui.device"
+
+    var deviceID: String {
+        if let stored = UserDefaults.standard.string(forKey: Self.deviceDefaultsKey),
+           !stored.isEmpty {
+            return stored
+        }
+        // 安卓：record 里没有 device 时现造 "1" + 18 位随机数字，随 record 落盘。
+        let digits = (0..<18).map { _ in String(Int.random(in: 0...9)) }.joined()
+        let device = "1" + digits
+        UserDefaults.standard.set(device, forKey: Self.deviceDefaultsKey)
+        return device
+    }
+
+    // MARK: 自检入口（登录流程开跑前调一次，结果留给诊断区）
+
+    @discardableResult
+    func runGuardSelfCheckIfNeeded() -> String {
+        if selfCheckDone, let result = guardSelfCheckResult { return result }
+        let result = QishuiGuard.selfCheck()
+        selfCheckDone = true
+        Task { @MainActor in self.guardSelfCheckResult = result }
+        return result
+    }
+
+    func markTicketExpired() {
+        Task { @MainActor in self.ticketExpired = true }
+    }
+
+    private func clearTicketExpired() {
+        Task { @MainActor in self.ticketExpired = false }
+    }
+
+    // MARK: 参数表（安卓 params() / qrParams() 逐项）
+
+    /// 平台通用 query 参数（24 项）。_timestamp/_nonce 每次现算。
+    func commonParams() -> [(String, String)] {
+        let device = deviceID
+        return [
+            ("aid", "765213"), ("app_id", "765213"),
+            ("app_name", "byte_autoservice_lite"),
+            ("version_code", "100010"), ("version_name", "1.0.10"),
+            ("channel", "bydSong"), ("sdk_aid", "753999"),
+            ("caller_name", "luna_open_sdk"),
+            ("sdk_version_code", "100000100"), ("sdk_version_name", "0.0.1"),
+            ("sdk_channel", "Test"), ("vehicle_type", "BYD"),
+            ("device_brand", "BYD"), ("device_type", "BYD"),
+            ("device_platform", "android"), ("resolution", "1920x1080"),
+            ("os_version", "13"), ("ac", "wifi"),
+            ("device_id", device), ("did", device), ("iid", device),
+            ("vehicle_id", "qishui-" + device),
+            ("_timestamp", String(Int(Date().timeIntervalSince1970))),
+            ("_nonce", String(Int.random(in: 0..<65536))),
+        ]
+    }
+
+    /// 抖音 OAuth 取码/轮询参数（13 项）。app_identity = MD5("com.luna.music.car")。
+    func qrParams() -> [(String, String)] {
+        [
+            ("aid", "1128"), ("client_key", "aw4bbxfujo741d09"),
+            ("scope", "user_info,luna.openapi.platform.interaction,"
+                + "luna.openapi.platform.me_tab,"
+                + "luna.commerce.openapi_platform.vip_info"),
+            ("state", ""), ("next", ""), ("jump_type", "native"),
+            ("optional_scope_check", ""), ("optional_scope_uncheck", ""),
+            ("customize_params", "{\"source\":\"pc_auth\",\"not_skip_confirm\":\"true\"}"),
+            ("source_from", "native"), ("device_platform", "android"),
+            ("app_identity", Self.md5Hex("com.luna.music.car")),
+            ("signature", "cf9024ea72d9c71813238b13ea107a3d"),
+        ]
+    }
+
+    static func md5Hex(_ string: String) -> String {
+        let data = Data(string.utf8)
+        var digest = [UInt8](repeating: 0, count: Int(CC_MD5_DIGEST_LENGTH))
+        data.withUnsafeBytes { ptr in
+            _ = CC_MD5(ptr.baseAddress, CC_LONG(data.count), &digest)
+        }
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: HTTP 底座（安卓 http()：UA 统一、err_no / data.error_code 判错）
+
+    private func makeURL(
+        _ base: String, query: [(String, String)]
+    ) -> URL? {
+        guard var components = URLComponents(string: base) else { return nil }
+        if !query.isEmpty {
+            components.queryItems = query.map {
+                URLQueryItem(name: $0.0, value: $0.1)
+            }
+        }
+        return components.url
+    }
+
+    /// 返回 (响应 JSON, 响应头)。非 2xx / 业务 err≠0 按安卓 fail 语义抛错；
+    /// 登录失效码集命中抛 .loginExpired 并置 ticketExpired。
+    private func http(
+        url: URL, jsonBody: [String: Any]? = nil,
+        formBody: [(String, String)]? = nil,
+        headers: [String: String] = [:]
+    ) async throws -> (json: [String: Any], headers: [String: String]) {
+        var request = URLRequest(url: url)
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        if let jsonBody {
+            request.httpMethod = "POST"
+            request.setValue(
+                "application/json; charset=utf-8", forHTTPHeaderField: "Content-Type"
+            )
+            request.httpBody = try? JSONSerialization.data(withJSONObject: jsonBody)
+        } else if let formBody {
+            request.httpMethod = "POST"
+            request.setValue(
+                "application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type"
+            )
+            let encoded = formBody.map {
+                "\(Self.formEncode($0.0))=\(Self.formEncode($0.1))"
+            }.joined(separator: "&")
+            request.httpBody = Data(encoded.utf8)
+        } else {
+            request.httpMethod = "GET"
+        }
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await urlSession.data(for: request)
+        } catch {
+            throw QishuiError.server("汽水音乐网络请求失败（\(error.localizedDescription)）")
+        }
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw QishuiError.server("汽水音乐响应异常")
+        }
+        guard (200..<300).contains(httpResponse.statusCode) else {
+            throw QishuiError.server("汽水音乐暂时无法连接 (\(httpResponse.statusCode))")
+        }
+        guard let json = QishuiJSON.parse(data) else {
+            throw QishuiError.server("汽水音乐数据格式有误")
+        }
+        // 安卓判错：err_no 优先，其次 data.error_code。
+        var err = QishuiJSON.num(json, "err_no")
+        if err == 0 {
+            err = QishuiJSON.num(QishuiJSON.obj(json, "data"), "error_code")
+        }
+        if err != 0 {
+            if err == 28000011 || err == 28000015 || err == 28000016 || err == 10007 {
+                markTicketExpired()
+                throw QishuiError.loginExpired
+            }
+            throw QishuiError.server("汽水音乐服务异常 (\(err))")
+        }
+        var headerMap: [String: String] = [:]
+        for (key, value) in httpResponse.allHeaderFields {
+            if let key = key as? String, let value = value as? String {
+                headerMap[key.lowercased()] = value
+            }
+        }
+        return (json, headerMap)
+    }
+
+    private static func formEncode(_ string: String) -> String {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "+&=")
+        return string.addingPercentEncoding(withAllowedCharacters: allowed) ?? string
+    }
+
+    // MARK: client_token 换证（只存内存；失败 = ticket 大概率已被作废）
+
+    func ensureClientToken(record: QishuiRecord?) async throws -> String {
+        if !clientToken.isEmpty { return clientToken }
+        var query = commonParams()
+        query.append(("trigger_type", "cold_start"))
+        guard let url = makeURL(
+            Self.tokenBase + "/client/token/get/", query: query
+        ) else { throw QishuiError.server("汽水音乐请求地址构造失败") }
+        let json: [String: Any]
+        do {
+            json = try await http(url: url).json
+        } catch let error as QishuiError {
+            // 换证失败且手里有存着的 ticket：多半是 ticket 被服务端作废
+            // （安卓 2026-11-29 审计的失效分叉 B），明示过期、不静默。
+            if record != nil {
+                markTicketExpired()
+                throw QishuiError.tokenExchangeFailed(error.localizedDescription)
+            }
+            throw error
+        }
+        let token = QishuiJSON.str(json, "client_token")
+        guard !token.isEmpty else {
+            if record != nil {
+                markTicketExpired()
+                throw QishuiError.tokenExchangeFailed("服务端未返回 client_token")
+            }
+            throw QishuiError.server("汽水音乐未返回 client_token")
+        }
+        clientToken = token
+        return token
+    }
+
+    // MARK: guard 签名头（安卓 guard() 逐项）
+
+    func guardHeaders(path: String, record: QishuiRecord) throws -> [String: String] {
+        guard let key = QishuiGuard.privateKey(fromPKCS8Base64: record.key) else {
+            throw QishuiError.server("汽水音乐本地凭证损坏，请重新扫码登录")
+        }
+        let timestamp = Int(Date().timeIntervalSince1970)
+        let content = "ticket=\(record.ticket)"
+            + "&path=/api/luna/v1/platform\(path)"
+            + "&timestamp=\(timestamp)"
+        guard let signature = QishuiGuard.signDER(Data(content.utf8), key: key) else {
+            throw QishuiError.server("汽水音乐本地签名失败，请重新扫码登录")
+        }
+        // client-data JSON 按安卓 JsonObject 插入顺序手工拼（ts_sign /
+        // req_content / req_sign / timestamp），保证字节形与安卓一致。
+        let clientData = "{\"ts_sign\":\(Self.jsonEscaped(record.tsSign))"
+            + ",\"req_content\":\"ticket,path,timestamp\""
+            + ",\"req_sign\":\(Self.jsonEscaped(signature.base64EncodedString()))"
+            + ",\"timestamp\":\(timestamp)}"
+        return [
+            "access-token": record.ticket,
+            "bd-ticket-guard-version": "1",
+            "bd-ticket-guard-client-cert": record.cert,
+            "bd-ticket-guard-client-data": Data(clientData.utf8).base64EncodedString(),
+        ]
+    }
+
+    private static func jsonEscaped(_ string: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [string]),
+              let text = String(data: data, encoding: .utf8),
+              text.count >= 2 else { return "\"\"" }
+        return String(text.dropFirst().dropLast())
+            .isEmpty ? "\"\"" : String(text)
+    }
+
+    // MARK: 平台信封（安卓 platform()：common_params.user_id + 签名/令牌二选一）
+
+    /// 返回响应 data 对象。signed=true 走 guard 头（access-token=ticket），
+    /// 否则走 client_token。record 为 nil 时只能走未签名（搜索等公开面）。
+    func platform(
+        path: String, body: [String: Any], signed: Bool,
+        record: QishuiRecord?
+    ) async throws -> [String: Any] {
+        var merged = body
+        var common: [String: Any] = [:]
+        if let record, !record.uid.isEmpty { common["user_id"] = record.uid }
+        merged["common_params"] = common
+        let headers: [String: String]
+        if signed {
+            guard let record else {
+                throw QishuiError.server("汽水音乐未登录，无法签名请求")
+            }
+            headers = try guardHeaders(path: path, record: record)
+        } else {
+            let token = try await ensureClientToken(record: record)
+            headers = ["access-token": token]
+        }
+        guard let url = makeURL(
+            Self.platformBase + path, query: commonParams()
+        ) else { throw QishuiError.server("汽水音乐请求地址构造失败") }
+        let json = try await http(url: url, jsonBody: merged, headers: headers).json
+        return QishuiJSON.obj(json, "data")
+    }
+}
+
+// MARK: - 登录链（抖音 OAuth 扫码 → ticket → guard 签发 → /me/info/）
+
+extension QishuiClient {
+    struct QRPayload {
+        var token: String
+        var imageData: Data
+    }
+
+    /// GET oauth/get_qrcode/ → data.token + data.qrcode（Base64 图片）。
+    func fetchQRCode() async throws -> QRPayload {
+        runGuardSelfCheckIfNeeded()
+        guard let url = makeURL(
+            "https://open.douyin.com/oauth/get_qrcode/", query: qrParams()
+        ) else { throw QishuiError.server("汽水音乐请求地址构造失败") }
+        let json = try await http(url: url).json
+        let data = QishuiJSON.obj(json, "data")
+        let token = QishuiJSON.str(data, "token")
+        let qrcode = QishuiJSON.str(data, "qrcode")
+        guard !token.isEmpty, !qrcode.isEmpty,
+              let imageData = Data(base64Encoded: qrcode) else {
+            throw QishuiError.server("汽水音乐二维码生成失败")
+        }
+        return QRPayload(token: token, imageData: imageData)
+    }
+
+    enum PollOutcome {
+        case waiting(String)
+        case confirmed(MusicSession)
+    }
+
+    /// 一次轮询（check_qrcode）。status 非 confirmed 原样回状态串；
+    /// confirmed 走完整换票链，成功才产出可落盘的 session（安卓同规矩：
+    /// vault record 只在登录成功那一刻写，调用方拿到 session 后存 SessionStore）。
+    func pollQRCode(token: String) async throws -> PollOutcome {
+        var query = qrParams()
+        query.append(("token", token))
+        query.append(("timestamp", String(Int(Date().timeIntervalSince1970 * 1000))))
+        guard let url = makeURL(
+            "https://open.douyin.com/oauth/check_qrcode/", query: query
+        ) else { throw QishuiError.server("汽水音乐请求地址构造失败") }
+        let json = try await http(url: url).json
+        let data = QishuiJSON.obj(json, "data")
+        let status = QishuiJSON.str(data, "status")
+        guard status == "confirmed" else { return .waiting(status) }
+        var code = QishuiJSON.str(data, "code")
+        if code.isEmpty { code = QishuiJSON.str(data, "auth_code") }
+        guard !code.isEmpty else { throw QishuiError.server("汽水音乐授权失败") }
+        let session = try await finishLogin(authCode: code)
+        clearTicketExpired()
+        return .confirmed(session)
+    }
+
+    /// access/code/get → guard 密钥对+CSR → get_access_ticket →
+    /// 服务端数据（cert/ticket/ts_sign）→ 签名 /me/info/ 拿 uid/昵称。
+    private func finishLogin(authCode: String) async throws -> MusicSession {
+        var codeQuery = commonParams()
+        codeQuery.append(("auth_code", authCode))
+        guard let codeURL = makeURL(
+            Self.tokenBase + "/access/code/get/", query: codeQuery
+        ) else { throw QishuiError.server("汽水音乐请求地址构造失败") }
+        let codeJSON = try await http(url: codeURL).json
+        let dataObj = QishuiJSON.obj(codeJSON, "data")
+        let src = dataObj.isEmpty ? codeJSON : dataObj
+        let ticket0 = QishuiJSON.str(src, "access_code")
+        guard !ticket0.isEmpty else { throw QishuiError.server("汽水音乐授权失败") }
+        guard let guardPair = QishuiGuard.createGuard() else {
+            throw QishuiError.server("汽水音乐本地凭证生成失败")
+        }
+        var openID = QishuiJSON.str(src, "open_id")
+        if openID.isEmpty { openID = QishuiJSON.str(src, "open_uid") }
+        guard let ticketURL = makeURL(
+            "https://open-client.douyin.com/passport/open/get_access_ticket/",
+            query: [("aid", "1128"), ("client_key", "aw4bbxfujo741d09"),
+                    ("device_platform", "android")]
+        ) else { throw QishuiError.server("汽水音乐请求地址构造失败") }
+        let ticketResponse = try await http(
+            url: ticketURL,
+            formBody: [("access_code", ticket0), ("open_id", openID)],
+            headers: [
+                "bd-ticket-guard-version": "1",
+                "bd-ticket-guard-client-csr": guardPair.csrBase64,
+            ]
+        )
+        guard let serverDataB64 = ticketResponse.headers["bd-ticket-guard-server-data"],
+              let serverDataRaw = Data(base64Encoded: serverDataB64),
+              let serverData = QishuiJSON.parse(serverDataRaw) else {
+            throw QishuiError.server("汽水音乐凭证签发失败")
+        }
+        var cert = QishuiJSON.str(serverData, "client_cert")
+        if cert.contains("-----BEGIN") {
+            cert = Data(cert.utf8).base64EncodedString()
+        }
+        let record = QishuiRecord(
+            device: deviceID,
+            key: guardPair.keyBase64,
+            ticket: QishuiJSON.str(serverData, "ticket"),
+            tsSign: QishuiJSON.str(serverData, "ts_sign"),
+            cert: cert,
+            uid: "", nickname: ""
+        )
+        guard record.isUsable else {
+            throw QishuiError.server("汽水音乐凭证签发失败")
+        }
+        let meData = try await platform(
+            path: "/me/info/", body: [:], signed: true, record: record
+        )
+        let myInfo = QishuiJSON.obj(meData, "my_info")
+        var full = record
+        full.uid = QishuiJSON.str(myInfo, "id")
+        full.nickname = QishuiJSON.str(myInfo, "nickname")
+        return full.makeSession()
+    }
+}
+
+// MARK: - 歌曲映射（安卓 toSong$QishuiRepository：实体解包 + id 数字校验）
+
+extension QishuiClient {
+    /// entity 包裹解包顺序与安卓一致：
+    /// track_entity → entity.media.track_entity → media.track_entity →
+    /// entity.track → track → 自身。
+    static func trackEntity(from item: [String: Any]) -> [String: Any] {
+        let direct = QishuiJSON.obj(item, "track_entity")
+        if !direct.isEmpty { return direct }
+        let entityMedia = QishuiJSON.obj(QishuiJSON.obj(item, "entity"), "media")
+        let nested = QishuiJSON.obj(entityMedia, "track_entity")
+        if !nested.isEmpty { return nested }
+        let media = QishuiJSON.obj(item, "media")
+        let mediaEntity = QishuiJSON.obj(media, "track_entity")
+        if !mediaEntity.isEmpty { return mediaEntity }
+        let entityTrack = QishuiJSON.obj(QishuiJSON.obj(item, "entity"), "track")
+        if !entityTrack.isEmpty { return entityTrack }
+        let track = QishuiJSON.obj(item, "track")
+        if !track.isEmpty { return track }
+        return item
+    }
+
+    /// dict → Song；id 须为 1–30 位纯数字、标题非空，否则 nil（安卓同校验）。
+    /// wrappers：条目的外层包裹对象（收藏条目链），只供收藏时间提取
+    /// （安卓 toSong 调用点传 values=[条目, 包裹, 实体…] 同款）。
+    static func song(
+        from item: [String: Any], wrappers: [[String: Any]] = []
+    ) -> Song? {
+        let entity = trackEntity(from: item)
+        let base = QishuiJSON.obj(entity, "base_info")
+        var id = QishuiJSON.str(base, "id")
+        if id.isEmpty { id = QishuiJSON.str(entity, "id") }
+        let name = QishuiJSON.str(base, "name")
+        guard !name.isEmpty,
+              id.count >= 1, id.count <= 30,
+              id.allSatisfy({ $0.isNumber && $0.isASCII }) else { return nil }
+        let related = QishuiJSON.obj(entity, "related_info")
+        let artists = QishuiJSON.arr(related, "artist_links")
+            .map { QishuiJSON.str($0, "name") }
+            .filter { !$0.isEmpty }
+        let display = QishuiJSON.obj(entity, "display_info")
+        let coverInfo = QishuiJSON.obj(display, "cover_url")
+        let urls = (coverInfo["urls"] as? [Any])?.compactMap { $0 as? String } ?? []
+        let uri = QishuiJSON.str(coverInfo, "uri")
+        let template = QishuiJSON.str(coverInfo, "template_prefix")
+        var cover = ""
+        if let first = urls.first, first.hasPrefix("https://"), !uri.isEmpty {
+            cover = first + uri
+            if !template.isEmpty { cover += "~\(template)-image.image" }
+        }
+        let albumLink = QishuiJSON.obj(related, "album_link")
+        // v28：收藏时间（安卓 FavoriteTimeKt 同款）：包裹链 → 条目 → 实体。
+        let favoriteTime = Song.extractFavoriteTime(
+            from: wrappers + [item, entity]
+        )
+        return Song(
+            id: id,
+            title: name,
+            artist: artists.joined(separator: " / "),
+            album: QishuiJSON.str(albumLink, "name"),
+            source: .qishui,
+            duration: TimeInterval(QishuiJSON.num(base, "duration_ms")) / 1000,
+            coverURL: cover.isEmpty ? nil : cover,
+            mediaMid: nil,
+            favoriteTime: favoriteTime == 0 ? nil : favoriteTime
+        )
+    }
+}
+
+// MARK: - 数据面（搜索 / 我喜欢 / 歌单 / 取址 / 歌词 / 收藏）
+
+extension QishuiClient {
+
+    /// 搜索（/search/，未签名）：游标翻页由本方法内部循环（上限 3 页）。
+    func search(keyword: String, record: QishuiRecord?) async throws -> [Song] {
+        let searchID = String(Int(Date().timeIntervalSince1970 * 1000))
+        var songs: [Song] = []
+        var seen = Set<String>()
+        var cursor = "0"
+        for _ in 0..<3 {
+            let data = try await platform(path: "/search/", body: [
+                "q": keyword, "cursor": cursor,
+                "search_id": searchID, "from_search_id": searchID,
+                "search_method": "input", "search_type": "track",
+                "search_scene": "normal", "scene_name": "search",
+                "ab_param": "", "last_viewed_media": [String: Any](),
+            ], signed: false, record: record)
+            let groups = QishuiJSON.arr(data, "result_groups")
+            guard let group = groups.first(where: {
+                QishuiJSON.str($0, "id") == "tracks"
+            }) ?? groups.first else { break }
+            let items = QishuiJSON.arr(group, "data")
+            for item in items {
+                // 搜索条目：先取 entity.track 再走通用映射（安卓同路）。
+                let entity = QishuiJSON.obj(item, "entity")
+                let candidate = entity.isEmpty ? item : entity
+                if let song = Self.song(from: candidate), !seen.contains(song.id) {
+                    seen.insert(song.id)
+                    songs.append(song)
+                }
+            }
+            let next = QishuiJSON.str(group, "next_cursor")
+            guard QishuiJSON.bool(group, "has_more"), !items.isEmpty,
+                  !next.isEmpty, next != cursor else { break }
+            cursor = next
+        }
+        return songs
+    }
+
+    /// 我喜欢（/me/collection/mixed/，签名）：分页拉全（总量安全帽 500）。
+    func likedSongs(record: QishuiRecord) async throws -> [Song] {
+        var songs: [Song] = []
+        var cursor = "0"
+        while songs.count < 500 {
+            let data = try await platform(path: "/me/collection/mixed/", body: [
+                "count": 100, "cursor": cursor, "item_types": ["track"],
+            ], signed: true, record: record)
+            var entries = QishuiJSON.arr(data, "mixed_collections")
+            if entries.isEmpty { entries = QishuiJSON.arr(data, "items") }
+            if entries.isEmpty { break }
+            for entry in entries {
+                appendTracks(fromCollectionEntry: entry, into: &songs)
+            }
+            let next = QishuiJSON.str(data, "next_cursor")
+            guard QishuiJSON.bool(data, "has_more"),
+                  !next.isEmpty, next != cursor else { break }
+            cursor = next
+        }
+        return songs
+    }
+
+    private func appendTracks(
+        fromCollectionEntry entry: [String: Any], into songs: inout [Song]
+    ) {
+        let media = QishuiJSON.obj(entry, "media")
+        let holder = media.isEmpty ? entry : media
+        let list = QishuiJSON.arr(holder, "media_list")
+        let candidates = list.isEmpty ? [holder] : list
+        for candidate in candidates {
+            var type = QishuiJSON.str(candidate, "type")
+            if type.isEmpty { type = QishuiJSON.str(candidate, "item_type") }
+            if !type.isEmpty, !["track", "song", "1"].contains(type.lowercased()) {
+                continue
+            }
+            // 收藏时间从条目包裹链提取（entry → media holder → candidate）。
+            if let song = Self.song(from: candidate, wrappers: [entry, holder]) {
+                songs.append(song)
+            }
+        }
+    }
+
+    struct QishuiPlaylist {
+        var id: String
+        var name: String
+        var ownerID: String
+    }
+
+    /// 我的歌单（/me/playlist/，签名）：歌单接口保留在客户端
+    /// （v28 用户拍板首页不设收藏歌单分区，本方法不往首页接）。
+    func accountPlaylists(record: QishuiRecord) async throws -> [QishuiPlaylist] {
+        var playlists: [QishuiPlaylist] = []
+        var cursor = "0"
+        for _ in 0..<10 {
+            let data = try await platform(path: "/me/playlist/", body: [
+                "cursor": cursor, "count": 50,
+            ], signed: true, record: record)
+            var items = QishuiJSON.arr(data, "playlists")
+            if items.isEmpty { items = QishuiJSON.arr(data, "playlist_list") }
+            if items.isEmpty { break }
+            for item in items {
+                let inner = QishuiJSON.obj(item, "playlist")
+                let holder = inner.isEmpty ? item : inner
+                let base = QishuiJSON.obj(holder, "base_info")
+                var id = QishuiJSON.str(base, "id")
+                if id.isEmpty { id = QishuiJSON.str(holder, "id") }
+                guard !id.isEmpty else { continue }
+                playlists.append(QishuiPlaylist(
+                    id: id,
+                    name: QishuiJSON.str(base, "name"),
+                    ownerID: QishuiJSON.str(base, "owner_id")
+                ))
+            }
+            let next = QishuiJSON.str(data, "next_cursor")
+            guard QishuiJSON.bool(data, "has_more"),
+                  !next.isEmpty, next != cursor else { break }
+            cursor = next
+        }
+        return playlists
+    }
+
+    /// 歌单歌曲（/playlist/detail/，签名）。
+    func playlistSongs(
+        playlistID: String, ownerID: String, record: QishuiRecord
+    ) async throws -> [Song] {
+        var songs: [Song] = []
+        var cursor = "0"
+        for _ in 0..<20 {
+            var body: [String: Any] = [
+                "playlist_id": playlistID, "cursor": cursor,
+                "count": 100, "type": "account",
+            ]
+            if !ownerID.isEmpty { body["owner_id"] = ownerID }
+            let data = try await platform(
+                path: "/playlist/detail/", body: body, signed: true, record: record
+            )
+            var items = QishuiJSON.arr(data, "media_entities")
+            if items.isEmpty { items = QishuiJSON.arr(data, "media_list") }
+            if items.isEmpty { break }
+            for item in items {
+                if let song = Self.song(from: item) { songs.append(song) }
+            }
+            let next = QishuiJSON.str(data, "next_cursor")
+            guard QishuiJSON.bool(data, "has_more"),
+                  !next.isEmpty, next != cursor else { break }
+            cursor = next
+        }
+        return songs
+    }
+
+    /// 收藏 / 取消收藏（/media/collect/，签名）。iOS 目前无收藏切换 UI
+    /// （v27 定版：红心只显示状态），本方法落 API 备用，不造假交互。
+    func setCollected(
+        songID: String, collected: Bool, record: QishuiRecord
+    ) async throws {
+        _ = try await platform(path: "/media/collect/", body: [
+            "media": [["id": songID, "type": "track"]],
+            "scene": "", "collect_action": collected ? 1 : 0,
+        ], signed: true, record: record)
+    }
+
+    // MARK: 取址（mget → player_info.full.video_model_info → 白名单直链）
+
+    /// 取单曲完整实体（/media/mget/，签名）。
+    func trackEntity(id: String, record: QishuiRecord?, signed: Bool) async throws -> [String: Any] {
+        let data = try await platform(path: "/media/mget/", body: [
+            "media_list": [["id": id, "type": "track"]],
+            "card_context": [String: Any](),
+        ], signed: signed, record: record)
+        let list = QishuiJSON.arr(data, "media_list")
+        guard let first = list.first else {
+            throw QishuiError.server("汽水音乐没有返回歌曲信息")
+        }
+        let entity = QishuiJSON.obj(first, "track_entity")
+        return entity.isEmpty ? first : entity
+    }
+
+    /// 取播放直链：优先实体内嵌的 video_model 候选，其次 url_player_info
+    /// 二跳（Result.Data.PlayInfoList）；所有候选必须过可信域名 + 未加密校验。
+    func resolvePlayURL(song: Song, record: QishuiRecord?) async throws -> String {
+        guard let record, record.isUsable else {
+            throw QishuiError.server("汽水音乐需要登录后播放，请先扫码登录")
+        }
+        let entity = try await trackEntity(id: song.id, record: record, signed: true)
+        let playerInfo = QishuiJSON.obj(entity, "player_info")
+        let full = QishuiJSON.obj(playerInfo, "full")
+        let modelInfo = QishuiJSON.obj(full, "video_model_info")
+        guard !modelInfo.isEmpty else {
+            throw QishuiError.server("汽水音乐没有完整播放信息")
+        }
+        // video_model 可能是对象，也可能是 JSON 字符串（安卓双路）。
+        var model: [String: Any] = [:]
+        if let object = modelInfo["video_model"] as? [String: Any] {
+            model = object
+        } else if let text = modelInfo["video_model"] as? String,
+                  let parsed = QishuiJSON.parse(Data(text.utf8)) {
+            model = parsed
+        }
+        if let url = Self.clearURL(fromCandidates: Self.candidates(model, key: "video_list")) {
+            return url
+        }
+        let playerInfoURL = QishuiJSON.str(modelInfo, "url_player_info")
+        guard !playerInfoURL.isEmpty, Self.isTrustedURL(playerInfoURL),
+              let url = URL(string: playerInfoURL) else {
+            throw QishuiError.server("汽水音乐没有返回可播放地址")
+        }
+        var request = URLRequest(url: url)
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await urlSession.data(for: request),
+              let httpResponse = response as? HTTPURLResponse,
+              (200..<300).contains(httpResponse.statusCode),
+              let json = QishuiJSON.parse(data) else {
+            throw QishuiError.server("汽水音乐播放信息获取失败")
+        }
+        let resultData = QishuiJSON.obj(QishuiJSON.obj(json, "Result"), "Data")
+        let root = resultData.isEmpty ? QishuiJSON.obj(json, "data") : resultData
+        guard let playURL = Self.clearURL(
+            fromCandidates: Self.candidates(root, key: "PlayInfoList")
+        ) else {
+            throw QishuiError.server("汽水音乐没有返回可播放地址")
+        }
+        return playURL
+    }
+
+    /// 候选集：值是数组取对象元素；是对象取其值里的对象（安卓 videoCandidates）。
+    static func candidates(_ container: [String: Any], key: String) -> [[String: Any]] {
+        if let array = container[key] as? [[String: Any]] { return array }
+        if let object = container[key] as? [String: Any] {
+            return object.values.compactMap { $0 as? [String: Any] }
+        }
+        return []
+    }
+
+    /// 第一条「未加密 + 可信」的直链（字段序 main_url → MainPlayUrl →
+    /// backup_url → BackupPlayUrl；每字段先原值后 Base64 解码重试）。
+    static func clearURL(fromCandidates candidates: [[String: Any]]) -> String? {
+        for candidate in candidates where playableWithoutDecryption(candidate) {
+            for field in ["main_url", "MainPlayUrl", "backup_url", "BackupPlayUrl"] {
+                let raw = QishuiJSON.str(candidate, field)
+                if !raw.isEmpty, isTrustedURL(raw) { return raw }
+                if let decoded = Data(base64Encoded: raw),
+                   let text = String(data: decoded, encoding: .utf8),
+                   isTrustedURL(text) { return text }
+            }
+        }
+        return nil
+    }
+
+    private static func flagged(_ value: String) -> Bool {
+        !value.isEmpty && !["0", "false", "none", "null"].contains(value.lowercased())
+    }
+
+    static func playableWithoutDecryption(_ candidate: [String: Any]) -> Bool {
+        let encryptInfo = QishuiJSON.obj(candidate, "encrypt_info")
+        let checks = [
+            QishuiJSON.str(encryptInfo, "encrypt"),
+            QishuiJSON.str(encryptInfo, "spade_a"),
+            QishuiJSON.str(candidate, "spade_a"),
+            QishuiJSON.str(candidate, "PlayAuth"),
+            QishuiJSON.str(candidate, "play_auth"),
+            QishuiJSON.str(candidate, "Encrypt"),
+            QishuiJSON.str(candidate, "EncryptionMethod"),
+            QishuiJSON.str(candidate, "encryption_method"),
+        ]
+        return !checks.contains(where: flagged)
+    }
+
+    /// 安卓 qishuiTrustedUrl：https、端口 443、无账密、域名白名单
+    /// （相等或 "."+域名 后缀）。URL.port 为 nil 时按 https 默认 443 放行。
+    static func isTrustedURL(_ string: String) -> Bool {
+        guard let url = URL(string: string),
+              url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil,
+              let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        if let port = url.port, port != 443 { return false }
+        let allowed = [
+            "365yg.com", "douyinvod.com", "douyinscdn.com", "bytefcdn.com",
+            "bytecdn.cn", "byteicdn.com", "ibytedtos.com", "pstatp.com",
+            "snssdk.com", "bytedance.com", "bytetos.com", "volcvideo.com",
+            "volccdn.com", "volces.com", "volcengineapi.com", "douyin.com",
+            "qishui.com", "zijieapi.com", "zjcdn.com",
+        ]
+        return allowed.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    // MARK: 歌词（实体 display_info.lyric_info.lyric_entity）
+
+    /// 取歌词文本（未签名 mget，与安卓 QishuiLyricsMatchSource 同路）：
+    /// type=lrc/"" 时 content 本身就是 LRC；type=krc 时按 KRC 行格式
+    /// 转成行级 LRC（逐字时间丢弃，显示是行级的，够用）。
+    func lyrics(song: Song, record: QishuiRecord?) async throws -> String {
+        let entity = try await trackEntity(
+            id: song.id, record: record, signed: false
+        )
+        let display = QishuiJSON.obj(entity, "display_info")
+        let lyricInfo = QishuiJSON.obj(display, "lyric_info")
+        let lyricEntity = QishuiJSON.obj(lyricInfo, "lyric_entity")
+        let content = QishuiJSON.str(lyricEntity, "content")
+            .replacingOccurrences(of: "\0", with: "")
+        let type = QishuiJSON.str(lyricEntity, "type").lowercased()
+        guard !content.isEmpty else { throw SourceError.noURLReturned }
+        if type == "krc" {
+            return Self.lrcFromKRC(content) ?? content
+        }
+        return content
+    }
+
+    /// KRC 行形：[startMs,durationMs] 后跟 <offset,duration,0>字 段。
+    /// 只保留行时间轴，拼成标准 LRC 行。
+    static func lrcFromKRC(_ krc: String) -> String? {
+        var lines: [String] = []
+        for rawLine in krc.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else {
+                continue
+            }
+            let header = line[line.index(after: line.startIndex)..<close]
+            let headerParts = header.split(separator: ",")
+            guard let startText = headerParts.first,
+                  let startMs = Int(startText) else { continue }
+            var text = String(line[line.index(after: close)...])
+            // 去掉 <off,dur,0> 逐字标记，只留字面。
+            while let open = text.firstIndex(of: "<"),
+                  let shut = text[open...].firstIndex(of: ">") {
+                text.removeSubrange(open...shut)
+            }
+            let trimmed = text.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let minutes = startMs / 60000
+            let seconds = (startMs % 60000) / 1000
+            let centis = (startMs % 1000) / 10
+            lines.append(String(
+                format: "[%02d:%02d.%02d]%@", minutes, seconds, centis, trimmed
+            ))
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+}
