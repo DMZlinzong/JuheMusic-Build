@@ -8,6 +8,9 @@ final class HomeViewModel: ObservableObject {
     @Published var isSearching = false
     @Published var selectedSource: MusicSource = .netease
     @Published var errorMessage: String?
+    /// v24：点开推荐歌单拉空时的可见提示。v23 是拉空就静默返回（审计
+    /// C.1），用户点了完全没反应；现在拉空把原因写到这里，首页显示。
+    @Published var playlistNotice: String?
 
     let recommendationsService = RecommendationsService()
 
@@ -68,12 +71,17 @@ final class HomeViewModel: ObservableObject {
     }
 
     /// v23（工作流 D）：点开一个推荐歌单时拉它的全部歌曲（打开歌单页用）。
+    /// v24：拉空不再静默——原因写进 playlistNotice 在首页可见处显示。
     func fetchPlaylistSongs(_ ref: PlaylistRef) async -> [Song] {
-        await api.playlistSongs(
+        let songs = await api.playlistSongs(
             ref: ref,
             qqSession: sessionStore.session(for: .qq),
             neteaseSession: sessionStore.session(for: .netease)
         )
+        playlistNotice = songs.isEmpty
+            ? "歌单「\(ref.title)」暂时拉不到歌曲（网络异常，或该歌单需要登录后才能打开），请稍后重试"
+            : nil
+        return songs
     }
 
     /// 播搜索结果中的一首（整组结果进队列，从该下标开始）。
