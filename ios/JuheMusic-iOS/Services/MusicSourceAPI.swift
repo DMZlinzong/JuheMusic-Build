@@ -181,6 +181,21 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return URLSession(configuration: configuration)
     }()
 
+    /// v46：三喜欢槽取数「绕缓存」开关（TaskLocal）——likedOnlyFeed
+    /// 在三槽取数闭包内绑为 true，执行层（perform / neteaseEAPIJSON
+    /// / QishuiClient.http）见 true 即把请求 cachePolicy 改为
+    /// .reloadIgnoringLocalAndRemoteCacheData。缘起：v45 实测 QQ、
+    /// 汽水两平台取消后聚合长时间对不上（QQ 1124 vs 实际 1123、
+    /// 汽水 5 vs 4），且每次重验都「成功」但键集永不变——两平台
+    /// 同时超 15 秒不更新不像单平台传播延迟，更像重复请求被
+    /// URLCache 端回旧响应。原策略：apiSession 为 ephemeral 配置
+    /// （无盘缓存，但仍有内存 URLCache），请求从未显式设
+    /// cachePolicy、走默认 .useProtocolCachePolicy，服务端/中
+    /// 间层给的缓存头能让旧响应被直接端回。绑定只覆盖
+    /// likedOnlyFeed 的三槽（含 homeAttempt 重试），homeFeed
+    /// 全量加载不绑、不受影响。
+    @TaskLocal static var bypassResponseCache = false
+
     init(session: URLSession = DefaultMusicSourceAPI.apiSession, config: SourceConfiguration = .default) {
         self.session = session
         self.config = config
@@ -727,6 +742,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         // URLRequest 默认 resource timeout 是 7 天——连接被对端
         // 挂住时请求永不返回，搜索组无限转圈（真机实证）。
         request.timeoutInterval = 20
+        // v46：三喜欢槽取数期间（TaskLocal 绑定期）不走缓存，
+        // 与 perform 同口径（见 bypassResponseCache 注释）。
+        if Self.bypassResponseCache {
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        }
         // 注意：参数 session 是 MusicSession?，发请求必须走 self.session
         // （URLSession 属性），写错会编不过。
         let result: (Data, URLResponse)
@@ -1325,7 +1345,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             if let qqSession {
                 group.addTask {
                     let r = await Self.homeAttempt(
-                        { let x = await self.qqLikedSongs(session: qqSession)
+                        { let x = await Self.$bypassResponseCache
+                              .withValue(true) {
+                                  await self.qqLikedSongs(session: qqSession)
+                              }
                           return (x.songs, x.diagnostic) },
                         isFailed: { songs, diag in
                             songs.isEmpty && !diag.contains("成功") }
@@ -1338,7 +1361,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             if let neteaseSession {
                 group.addTask {
                     let r = await Self.homeAttempt(
-                        { let x = await self.neteaseLibrary(session: neteaseSession)
+                        { let x = await Self.$bypassResponseCache
+                              .withValue(true) {
+                                  await self.neteaseLibrary(session: neteaseSession)
+                              }
                           return ((x.likedSongs, x.likedDiagnostic,
                                    x.collectedItems, x.collectedDiagnostic),
                                   x.likedDiagnostic) },
@@ -1354,7 +1380,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             if let qishuiSession {
                 group.addTask {
                     let r = await Self.homeAttempt(
-                        { let x = await self.qishuiLikedSongs(session: qishuiSession)
+                        { let x = await Self.$bypassResponseCache
+                              .withValue(true) {
+                                  await self.qishuiLikedSongs(session: qishuiSession)
+                              }
                           return (x.songs, x.diagnostic) },
                         isFailed: { songs, diag in
                             songs.isEmpty && !diag.contains("成功") }
@@ -2388,6 +2417,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         var request = request
         if request.timeoutInterval > 20 || request.timeoutInterval == 0 {
             request.timeoutInterval = 20
+        }
+        // v46：三喜欢槽取数期间（TaskLocal 绑定期）不走任何
+        // 缓存——本地与远端缓存一概忽略，必达源站（见
+        // bypassResponseCache 注释）。
+        if Self.bypassResponseCache {
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         }
         let (data, response): (Data, URLResponse)
         do {
