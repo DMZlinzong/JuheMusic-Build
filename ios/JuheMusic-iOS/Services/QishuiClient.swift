@@ -483,6 +483,11 @@ final class QishuiClient: ObservableObject {
     /// v42 探针前缀（请求事实部分，likedSongs 拼接用；
     /// 存储属性必须在类主体声明，不能放扩展）。
     private var collectionProbePrefix: String = ""
+    /// v43（ITEM W1）：最近一次取消收藏实际发了什么（只记发数与
+    /// 第二发的 key 类型，不记任何 id 值）。由 setCollected 写、
+    /// MusicSourceAPI.qishuiLikedSongs 读后清空并拼进首页诊断行，
+    /// 下张设备截图即可核对取消的发法。
+    var lastUncollectProbe: String = ""
     /// guard 自检结论（首次登录时跑一次，登录页诊断区显示）。
     @Published private(set) var guardSelfCheckResult: String?
 
@@ -1177,20 +1182,45 @@ extension QishuiClient {
         return songs.filter { seen.insert($0.id).inserted }
     }
 
+    /// v43（ITEM W1）：条目级 media_id（安卓 songFromEntry 兜底序：
+    /// media.media_id → entry.media_id）；空返回 nil。
+    private static func entryMediaID(_ entry: [String: Any]) -> String? {
+        var mediaID = QishuiJSON.str(QishuiJSON.obj(entry, "media"), "media_id")
+        if mediaID.isEmpty { mediaID = QishuiJSON.str(entry, "media_id") }
+        return mediaID.isEmpty ? nil : mediaID
+    }
+
+    /// v43（ITEM W1）：把条目 media_id 挂到解析出的歌上（与 track
+    /// id 相同则不挂——qishuiMediaID 非空即代表存在第二个、不同
+    /// 命名空间的条目身份，取消收藏时据此补发，见 setCollected）。
+    private static func attachMediaID(
+        _ song: Song?, entry: [String: Any]
+    ) -> Song? {
+        guard var song else { return nil }
+        if song.qishuiMediaID == nil,
+           let mediaID = entryMediaID(entry), mediaID != song.id {
+            song.qishuiMediaID = mediaID
+        }
+        return song
+    }
+
     /// 安卓 songFromEntry 的同构：先拿条目本体当 track 试解析；
     /// 不成再走 track_entity 链——entry.track_entity →
     /// entry.entity.media.track_entity → entry.media.track_entity；
     /// track_entity 的 base_info.id 为空时，把 media.media_id
     /// 注入副本作 id 兜底（安卓原样）。收藏时间包裹链 [entry, media]。
+    /// v43：每个成功出口都经 attachMediaID 挂条目 media_id。
     private static func songFromCollectionEntry(
         _ entry: [String: Any]
     ) -> Song? {
-        if let song = song(from: entry) { return song }
+        if let song = song(from: entry) {
+            return attachMediaID(song, entry: entry)
+        }
         let media = QishuiJSON.obj(entry, "media")
         // v39（ITEM S1）：media 本体直挂 base_info 的形状也试一遍
         //（song(from:) 有 id 数字 + 标题非空硬校验，不会造假歌）。
         if !media.isEmpty, let song = song(from: media, wrappers: [entry]) {
-            return song
+            return attachMediaID(song, entry: entry)
         }
         var entity = QishuiJSON.obj(entry, "track_entity")
         if entity.isEmpty {
@@ -1217,9 +1247,13 @@ extension QishuiClient {
             base["id"] = mediaID
             var injected = entity
             injected["base_info"] = base
-            return song(from: injected, wrappers: [entry, media])
+            return attachMediaID(
+                song(from: injected, wrappers: [entry, media]), entry: entry
+            )
         }
-        return song(from: entity, wrappers: [entry, media])
+        return attachMediaID(
+            song(from: entity, wrappers: [entry, media]), entry: entry
+        )
     }
 
     struct QishuiPlaylist {
@@ -1316,7 +1350,11 @@ extension QishuiClient {
             if items.isEmpty { items = QishuiJSON.arr(data, "media_list") }
             if items.isEmpty { break }
             for item in items {
-                if let song = Self.song(from: item) { songs.append(song) }
+                // v43（ITEM W1）：与喜欢歌单同口径挂条目 media_id，
+                // 从歌单页发起取消收藏时同样能补发第二发。
+                if let song = Self.attachMediaID(
+                    Self.song(from: item), entry: item
+                ) { songs.append(song) }
             }
             let next = QishuiJSON.str(data, "next_cursor")
             guard QishuiJSON.bool(data, "has_more"),
@@ -1338,13 +1376,46 @@ extension QishuiClient {
     /// collect_action=1，取消请求无从触发；Q1 修好后 contains
     /// 为真、action=0 才发得出去。id 侧已按安卓链补齐兜底
     /// （见 songFromCollectionEntry）。
+    /// v43（ITEM W1）：v42 后列表通了、action=0 也真发了，原平台
+    /// 仍不取消——smali 复核（见 V43-NOTES）确认安卓取消就是这一
+    /// 发、无歌单删歌通道；但本账号两套集合分开（收藏集 total 0、
+    /// 喜欢歌单有歌），按 track id 删收藏集对歌单条目天然无操作。
+    /// 故取消时除安卓同形的 track id 一发外，若歌带条目级
+    /// media_id（歌单命名空间的身份，解析时已挂 Song.qishuiMediaID）
+    /// 且与 track id 不同，再补发一发 action=0、id=media_id——对
+    /// 不在该命名空间的 id 是服务端无操作（err 0、无副作用，现行
+    /// 行为已证），对歌单条目则命中其真实身份。另按安卓口径补
+    /// 硬校验：id 非 [0-9]{1,30} 直接抛「汽水音乐歌曲标识无效」，
+    /// 不再静默发坏 id 装成功。发法记进 lastUncollectProbe。
     func setCollected(
-        songID: String, collected: Bool, record: QishuiRecord
+        song: Song, collected: Bool, record: QishuiRecord
     ) async throws {
+        let trackID = song.id
+        guard Self.isValidQishuiTrackID(trackID) else {
+            throw QishuiError.server("汽水音乐歌曲标识无效")
+        }
+        let action = collected ? 1 : 0
         _ = try await platform(path: "/media/collect/", body: [
-            "media": [["id": songID, "type": "track"]],
-            "scene": "", "collect_action": collected ? 1 : 0,
+            "media": [["id": trackID, "type": "track"]],
+            "scene": "", "collect_action": action,
         ], signed: true, record: record)
+        guard !collected else { return }
+        if let mediaID = song.qishuiMediaID, mediaID != trackID,
+           Self.isValidQishuiTrackID(mediaID) {
+            _ = try await platform(path: "/media/collect/", body: [
+                "media": [["id": mediaID, "type": "track"]],
+                "scene": "", "collect_action": action,
+            ], signed: true, record: record)
+            lastUncollectProbe = "上次取消：发2发（track+条目media_id）"
+        } else {
+            lastUncollectProbe = "上次取消：发1发（仅track）"
+        }
+    }
+
+    /// 安卓 setSongCollection 的 id 硬校验同款：1–30 位纯数字。
+    private static func isValidQishuiTrackID(_ id: String) -> Bool {
+        id.count >= 1 && id.count <= 30
+            && id.allSatisfy { $0.isNumber && $0.isASCII }
     }
 
     // MARK: 取址（mget → player_info.full.video_model_info → 白名单直链）
