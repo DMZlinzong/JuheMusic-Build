@@ -458,6 +458,10 @@ final class QishuiClient: ObservableObject {
     /// 登录失效码时置位——设置页汽水行与首页诊断据此明示
     /// 「登录已过期，请重新扫码」，绝不静默失败。登录成功清零。
     @Published private(set) var ticketExpired = false
+    /// v30（B 审计④）：最近一次歌单拉取（accountPlaylists / playlistSongs）
+    /// 失败的错误原文（含 HTTP 状态 + 服务端 message 摘要）。调用方拉空时
+    /// 据此把原因显示到界面，不再只剩一句「拉取失败」。
+    private(set) var lastPlaylistError: String?
     /// guard 自检结论（首次登录时跑一次，登录页诊断区显示）。
     @Published private(set) var guardSelfCheckResult: String?
 
@@ -610,7 +614,13 @@ final class QishuiClient: ObservableObject {
             throw QishuiError.server("汽水音乐响应异常")
         }
         guard (200..<300).contains(httpResponse.statusCode) else {
-            throw QishuiError.server("汽水音乐暂时无法连接 (\(httpResponse.statusCode))")
+            // v30（B 审计④）：失败要露出原文——HTTP 状态之外再附服务端
+            // message 摘要（能解析出多少算多少），不再只给一句泛化文案。
+            let summary = Self.serverMessageSummary(data: data)
+            throw QishuiError.server(
+                "汽水音乐暂时无法连接 (HTTP \(httpResponse.statusCode))"
+                + (summary.isEmpty ? "" : "：\(summary)")
+            )
         }
         guard let json = QishuiJSON.parse(data) else {
             throw QishuiError.server("汽水音乐数据格式有误")
@@ -625,7 +635,11 @@ final class QishuiClient: ObservableObject {
                 markTicketExpired()
                 throw QishuiError.loginExpired
             }
-            throw QishuiError.server("汽水音乐服务异常 (\(err))")
+            let summary = Self.serverMessageSummary(data: data)
+            throw QishuiError.server(
+                "汽水音乐服务异常 (err \(err))"
+                + (summary.isEmpty ? "" : "：\(summary)")
+            )
         }
         var headerMap: [String: String] = [:]
         for (key, value) in httpResponse.allHeaderFields {
@@ -634,6 +648,21 @@ final class QishuiClient: ObservableObject {
             }
         }
         return (json, headerMap)
+    }
+
+    /// v30：服务端错误原文摘要——err_msg / message / error_msg /
+    /// description 任一（顶层优先，其次 data 层），截断 60 字；解析不出
+    /// 就返回空串（调用方只附有摘要的部分）。与网易路径记录同款口径。
+    static func serverMessageSummary(data: Data) -> String {
+        guard let json = QishuiJSON.parse(data) else { return "" }
+        let dataObject = QishuiJSON.obj(json, "data")
+        for container in [json, dataObject] {
+            for key in ["err_msg", "message", "error_msg", "description"] {
+                let value = QishuiJSON.str(container, key)
+                if !value.isEmpty { return String(value.prefix(60)) }
+            }
+        }
+        return ""
     }
 
     private static func formEncode(_ string: String) -> String {
@@ -1013,12 +1042,26 @@ extension QishuiClient {
 
     /// 我的歌单（/me/playlist/，签名）：歌单接口保留在客户端
     /// （v28 用户拍板首页不设收藏歌单分区，本方法不往首页接）。
+    /// v30（B 审计②）：body 与首游标对齐安卓 accountPlaylists——
+    /// {count: 100, cursor}、首游标 ""（此前 count 50 + 首游标 "0"）、
+    /// 翻页上限 20（此前 10）。签名与安卓一致（signed=true），不改。
     func accountPlaylists(record: QishuiRecord) async throws -> [QishuiPlaylist] {
+        do {
+            return try await accountPlaylistsPaged(record: record)
+        } catch {
+            lastPlaylistError = error.localizedDescription
+            throw error
+        }
+    }
+
+    private func accountPlaylistsPaged(
+        record: QishuiRecord
+    ) async throws -> [QishuiPlaylist] {
         var playlists: [QishuiPlaylist] = []
-        var cursor = "0"
-        for _ in 0..<10 {
+        var cursor = ""
+        for _ in 0..<20 {
             let data = try await platform(path: "/me/playlist/", body: [
-                "cursor": cursor, "count": 50,
+                "cursor": cursor, "count": 100,
             ], signed: true, record: record)
             var items = QishuiJSON.arr(data, "playlists")
             if items.isEmpty { items = QishuiJSON.arr(data, "playlist_list") }
@@ -1045,17 +1088,35 @@ extension QishuiClient {
     }
 
     /// 歌单歌曲（/playlist/detail/，签名）。
+    /// v30（B 审计②，主嫌修复）：body 对齐安卓 playlistSongs 的账号分支
+    /// （p3=true）——type 是**整数 1**，不是字符串。此前误发 "type":
+    /// "account"：那是安卓内部选签名策略的路由标签，从不进 body，
+    /// 服务端按整数语义解析必然对不上。首游标同步改 ""（此前 "0"），
+    /// owner_id 改无条件带（空串也带，此前为空时省略）。签名与安卓
+    /// "account" 分支一致（signed=true），不改。
     func playlistSongs(
         playlistID: String, ownerID: String, record: QishuiRecord
     ) async throws -> [Song] {
+        do {
+            return try await playlistSongsPaged(
+                playlistID: playlistID, ownerID: ownerID, record: record
+            )
+        } catch {
+            lastPlaylistError = error.localizedDescription
+            throw error
+        }
+    }
+
+    private func playlistSongsPaged(
+        playlistID: String, ownerID: String, record: QishuiRecord
+    ) async throws -> [Song] {
         var songs: [Song] = []
-        var cursor = "0"
+        var cursor = ""
         for _ in 0..<20 {
-            var body: [String: Any] = [
-                "playlist_id": playlistID, "cursor": cursor,
-                "count": 100, "type": "account",
+            let body: [String: Any] = [
+                "playlist_id": playlistID, "owner_id": ownerID,
+                "cursor": cursor, "count": 100, "type": 1,
             ]
-            if !ownerID.isEmpty { body["owner_id"] = ownerID }
             let data = try await platform(
                 path: "/playlist/detail/", body: body, signed: true, record: record
             )
