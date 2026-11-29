@@ -73,12 +73,16 @@ final class HomeViewModel: ObservableObject {
     }
 
     /// v23（工作流 D）：首页是双平台聚合，与搜索用的 selectedSource 无关，
-    /// 两边会话都传给推荐服务合并加载。
-    func loadRecommendations() async {
+    /// 两边会话都传给推荐服务合并加载。v28：三边会话（含汽水）。
+    /// v28：缓存先行在 RecommendationsService.load 内（先渲染落盘
+    /// 缓存、未过期不重拉）；force=true 供下拉刷新绕过 TTL。
+    func loadRecommendations(force: Bool = false) async {
         await recommendationsService.load(
             api: api,
             qqSession: sessionStore.session(for: .qq),
-            neteaseSession: sessionStore.session(for: .netease)
+            neteaseSession: sessionStore.session(for: .netease),
+            qishuiSession: sessionStore.session(for: .qishui),
+            force: force
         )
     }
 
@@ -88,7 +92,8 @@ final class HomeViewModel: ObservableObject {
         let songs = await api.playlistSongs(
             ref: ref,
             qqSession: sessionStore.session(for: .qq),
-            neteaseSession: sessionStore.session(for: .netease)
+            neteaseSession: sessionStore.session(for: .netease),
+            qishuiSession: sessionStore.session(for: .qishui)
         )
         playlistNotice = songs.isEmpty
             ? "歌单「\(ref.title)」暂时拉不到歌曲（网络异常，或该歌单需要登录后才能打开），请稍后重试"
