@@ -1750,12 +1750,13 @@ final class LoginService: NSObject, ObservableObject {
         else { return nil }
         let profile = json["profile"] as? [String: Any]
         let account = json["account"] as? [String: Any]
-        let uid = (profile?["userId"] as? Int).map(String.init)
-            ?? (profile?["uid"] as? Int).map(String.init)
-            ?? (profile?["userId"] as? String)
-            ?? (profile?["uid"] as? String)
-            ?? (account?["id"] as? Int).map(String.init)
-            ?? (account?["id"] as? String)
+        var uid: String? = nil
+        if let value = profile?["userId"] as? Int { uid = String(value) }
+        if uid == nil, let value = profile?["uid"] as? Int { uid = String(value) }
+        if uid == nil { uid = profile?["userId"] as? String }
+        if uid == nil { uid = profile?["uid"] as? String }
+        if uid == nil, let value = account?["id"] as? Int { uid = String(value) }
+        if uid == nil { uid = account?["id"] as? String }
         return (uid, profile?["nickname"] as? String)
     }
 
