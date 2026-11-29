@@ -77,10 +77,32 @@ final class HomeViewModel: ObservableObject {
         Self.searchSourceOrder.flatMap { searchGroupSongs($0) }
     }
 
+    /// v36（ITEM P3）：搜索代次与逐源任务/看门狗。每次关键词变化
+    /// 代次 +1 并掐掉上一代的取数与看门狗；旧代次的结果一律作废。
+    private var searchGeneration = 0
+    private var searchFetchTasks: [MusicSource: Task<Void, Never>] = [:]
+    private var searchWatchdogs: [MusicSource: Task<Void, Never>] = [:]
+
     /// 关键词变化时调用：400ms 防抖后三源并发搜索（v31 安卓同款分组）。
     /// 每源独立落地：先回来的先显示，失败只写进自己组的小字。
+    /// v36（ITEM P3）：落地保证改由「逐源任务 + 看门狗」承担——
+    /// v34 的 withThrowingTaskGroup 赛跑有个结构性漏洞：group 作用
+    /// 域退出前必须等**全部**子任务结束，cancelAll 只是协作式取消，
+    /// 真实搜索那发若悬在不响应取消的等待里（汽水多页串行 + 换证
+    /// + 整段重试、或连接半开），定时器赢了也落不了地，列永远停
+    /// 在「搜索中…」（v35 真机实证网易/汽水两列转圈远超 20 秒）。
+    /// 现在取数任务只负责「回来且该列还在等、代次没变」时落地；
+    /// 看门狗到 20 秒直接把该列判超时落地并掐掉取数任务——UI
+    /// 状态与底层调用是否配合取消彻底解耦，每列必在 20 秒内落到
+    /// 结果/空/失败原因三态之一。
     func searchKeywordChanged() {
         searchTask?.cancel()
+        searchGeneration += 1
+        let generation = searchGeneration
+        for task in searchFetchTasks.values { task.cancel() }
+        searchFetchTasks = [:]
+        for task in searchWatchdogs.values { task.cancel() }
+        searchWatchdogs = [:]
         let keyword = keyword.trimmingCharacters(in: .whitespaces)
         guard !keyword.isEmpty else {
             searchGroups = [:]
@@ -93,83 +115,92 @@ final class HomeViewModel: ObservableObject {
         let api = api
         searchTask = Task {
             try? await Task.sleep(nanoseconds: 400_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, generation == self.searchGeneration
+            else { return }
             for source in Self.searchSourceOrder {
                 searchGroups[source] = SearchGroupState(isLoading: true)
             }
-            await withTaskGroup(
-                of: (MusicSource, Result<[Song], Error>).self
-            ) { group in
-                for source in Self.searchSourceOrder {
-                    group.addTask {
-                        do {
-                            return (source, .success(
-                                try await Self.searchWithTimeout(
-                                    api: api, keyword: keyword, source: source
-                                )
-                            ))
-                        } catch {
-                            return (source, .failure(error))
-                        }
-                    }
-                }
-                for await (source, result) in group {
-                    // 关键词已被新输入取代时，旧结果不许落地。
-                    guard !Task.isCancelled,
-                          keyword == self.keyword.trimmingCharacters(in: .whitespaces)
-                    else { return }
-                    switch result {
-                    case .success(let songs):
-                        searchGroups[source] = SearchGroupState(
-                            songs: Self.deduplicated(songs)
-                        )
-                    case .failure(let error):
-                        var message = (error as? SourceError)?.displayMessage
-                            ?? error.localizedDescription
-                        // v35（ITEM D）：汽水票据真死时该列明示
-                        // 「登录已过期，请重新扫码」，不给泛化失败
-                        // 文案（搜索已走与播放同一套 ensure-token +
-                        // 28001003 重试，走到这里的 loginExpired /
-                        // tokenExchangeFailed 就是票据被服务端作废）。
-                        if source == .qishui, let qishuiError = error as? QishuiError {
-                            switch qishuiError {
-                            case .loginExpired, .tokenExchangeFailed(_):
-                                message = "登录已过期，请重新扫码"
-                            default:
-                                break
-                            }
-                        }
-                        searchGroups[source] = SearchGroupState(errorText: message)
-                    }
-                    isSearching = Self.searchSourceOrder.contains {
-                        searchGroups[$0]?.isLoading == true
-                    }
-                }
+            isSearching = true
+            for source in Self.searchSourceOrder {
+                startSearchFetch(
+                    source: source, keyword: keyword,
+                    generation: generation, api: api
+                )
             }
         }
     }
 
-    /// v34（ITEM 3）：单源搜索硬超时 20 秒——真实搜索与定时器赛跑，
-    /// 先到者赢；超时以「搜索超时」错误落地该组。网易组真机实证过
-    /// 永远停在「搜索中…」（请求无超时被挂住），自此任何一源都
-    /// 不许无限转圈：要么出结果，要么在组内显示原因小字。
-    private static func searchWithTimeout(
-        api: MusicSourceAPI, keyword: String, source: MusicSource
-    ) async throws -> [Song] {
-        try await withThrowingTaskGroup(of: [Song].self) { group in
-            group.addTask {
-                try await api.search(keyword: keyword, source: source)
+    /// v36（ITEM P3）：单源取数 + 20 秒看门狗（见 searchKeywordChanged
+    /// 的定因注释）。取数结果落地条件：代次未变且该列仍在加载——
+    /// 被新搜索取代、或已被看门狗判超时的列，迟到结果一律丢弃。
+    private func startSearchFetch(
+        source: MusicSource, keyword: String,
+        generation: Int, api: MusicSourceAPI
+    ) {
+        searchFetchTasks[source] = Task {
+            let result: Result<[Song], Error>
+            do {
+                result = .success(
+                    try await api.search(keyword: keyword, source: source)
+                )
+            } catch {
+                result = .failure(error)
             }
-            group.addTask {
-                try await Task.sleep(nanoseconds: 20_000_000_000)
-                throw SourceError.network(NSError(
-                    domain: "JuheMusic.searchTimeout", code: -1001,
-                    userInfo: [NSLocalizedDescriptionKey: "搜索超时，请稍后重试"]
-                ))
+            guard generation == self.searchGeneration,
+                  self.searchGroups[source]?.isLoading == true else { return }
+            self.searchWatchdogs[source]?.cancel()
+            switch result {
+            case .success(let songs):
+                searchGroups[source] = SearchGroupState(
+                    songs: Self.deduplicated(songs)
+                )
+            case .failure(let error):
+                searchGroups[source] = SearchGroupState(
+                    errorText: Self.searchErrorText(error, source: source)
+                )
             }
-            defer { group.cancelAll() }
-            return try await group.next()!
+            refreshSearchingFlag()
         }
+        searchWatchdogs[source] = Task {
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard !Task.isCancelled,
+                  generation == self.searchGeneration,
+                  self.searchGroups[source]?.isLoading == true else { return }
+            self.searchFetchTasks[source]?.cancel()
+            self.searchGroups[source] = SearchGroupState(
+                errorText: "搜索超时（20 秒未返回），请稍后重试"
+            )
+            self.refreshSearchingFlag()
+        }
+    }
+
+    private func refreshSearchingFlag() {
+        isSearching = Self.searchSourceOrder.contains {
+            searchGroups[$0]?.isLoading == true
+        }
+    }
+
+    /// v36（ITEM P3）：失败文案带具体信息（SourceError 的
+    /// displayMessage 含 HTTP 状态/服务端 code/原文摘要；其余走
+    /// localizedDescription），下一张截图即可定因，不再只有泛化
+    /// 一句。汽水票据真死仍明示重扫（v35 口径保留）：搜索已走与
+    /// 播放同一套 ensure-token + 28001003 重试，走到这里的
+    /// loginExpired / tokenExchangeFailed 就是票据被服务端作废。
+    private static func searchErrorText(
+        _ error: Error, source: MusicSource
+    ) -> String {
+        if source == .qishui, let qishuiError = error as? QishuiError {
+            switch qishuiError {
+            case .loginExpired, .tokenExchangeFailed(_):
+                return "登录已过期，请重新扫码"
+            default:
+                break
+            }
+        }
+        if let sourceError = error as? SourceError {
+            return sourceError.displayMessage
+        }
+        return error.localizedDescription
     }
 
     /// v23（工作流 D）：首页是双平台聚合，与搜索的分组状态无关，
