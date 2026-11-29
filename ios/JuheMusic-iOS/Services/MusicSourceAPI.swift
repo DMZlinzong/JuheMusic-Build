@@ -137,6 +137,11 @@ protocol MusicSourceAPI {
 final class DefaultMusicSourceAPI: MusicSourceAPI {
     private let session: URLSession
     private let config: SourceConfiguration
+    /// v34（ITEM 3）：neteaseEAPIJSON 最近一次失败的人话原因（超时 /
+    /// HTTP 状态 / 非 JSON），供搜索分支拼进组内小字——此前失败一律
+    /// 吞成 nil + 泛化 invalidResponse，且请求没设超时，连接被挂住
+    /// 时网易组永远停在「搜索中…」（真机实证）。仅诊断用，竞态无妨。
+    private(set) var lastNeteaseEAPIProblem: String?
 
     init(session: URLSession = .shared, config: SourceConfiguration = .default) {
         self.session = session
@@ -167,9 +172,26 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                     "total": true,
                 ],
                 session: nil
-            ), (json["code"] as? Int) == 200,
-               let data = try? JSONSerialization.data(withJSONObject: json)
-            else {
+            ) else {
+                // v34（ITEM 3）：把真实原因（超时/HTTP 状态）带出去，
+                // 不再塌缩成一句泛化的「无法解析」。
+                throw SourceError.network(NSError(
+                    domain: "JuheMusic.neteaseSearch", code: -1,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "网易搜索失败：\(lastNeteaseEAPIProblem ?? "无响应")"]
+                ))
+            }
+            guard (json["code"] as? Int) == 200 else {
+                let code = (json["code"] as? Int) ?? -1
+                let message = (json["message"] as? String)
+                    ?? (json["msg"] as? String) ?? ""
+                throw SourceError.network(NSError(
+                    domain: "JuheMusic.neteaseSearch", code: code,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "网易搜索被拒（code \(code)\(message.isEmpty ? "" : "：\(message)")）"]
+                ))
+            }
+            guard let data = try? JSONSerialization.data(withJSONObject: json) else {
                 throw SourceError.invalidResponse
             }
             return try SearchResponseDecoder.songs(from: data, source: source)
@@ -656,15 +678,41 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
         request.httpBody = "params=\(params)".data(using: .utf8)
+        // v34（ITEM 3）：硬超时 20 秒。此前没设 timeoutInterval，
+        // URLRequest 默认 resource timeout 是 7 天——连接被对端
+        // 挂住时请求永不返回，搜索组无限转圈（真机实证）。
+        request.timeoutInterval = 20
         // 注意：参数 session 是 MusicSession?，发请求必须走 self.session
         // （URLSession 属性），写错会编不过。
-        guard let (data, response) = try? await self.session.data(for: request),
-              let http = response as? HTTPURLResponse else { return nil }
+        let result: (Data, URLResponse)
+        do {
+            result = try await self.session.data(for: request)
+        } catch let error as URLError where error.code == .timedOut {
+            lastNeteaseEAPIProblem = "请求超时"
+            return nil
+        } catch {
+            lastNeteaseEAPIProblem = "网络错误：\(error.localizedDescription)"
+            return nil
+        }
+        let (data, response) = result
+        guard let http = response as? HTTPURLResponse else {
+            lastNeteaseEAPIProblem = "无 HTTP 响应"
+            return nil
+        }
         // v29（审计 §3.1）：每发响应都并入持久罐（不限状态码，与
         // 安卓 transport 的 updateCookies 同款），游客调用也养罐。
         NeteaseCookieJar.capture(from: http)
-        guard (200..<300).contains(http.statusCode) else { return nil }
-        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard (200..<300).contains(http.statusCode) else {
+            lastNeteaseEAPIProblem = "HTTP \(http.statusCode)"
+            return nil
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data)
+            as? [String: Any] else {
+            lastNeteaseEAPIProblem = "响应不是 JSON"
+            return nil
+        }
+        lastNeteaseEAPIProblem = nil
+        return json
     }
 
     /// v29（审计 §3.1）：网易请求的 Cookie 组成 = NeteaseCookieJar
@@ -939,6 +987,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         if let qishuiError = error as? QishuiError {
             switch qishuiError {
             case .loginExpired, .tokenExchangeFailed:
+                return "\(area)：登录已过期，请重新扫码"
+            // v34：accessTokenInvalid 经 platform() 重试后一般不会
+            // 逃出来；万一逃出，按过期口径提示（不静默吞成 0）。
+            case .accessTokenInvalid:
                 return "\(area)：登录已过期，请重新扫码"
             case .server(let message):
                 return "\(area)失败：\(message)"
@@ -1482,6 +1534,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     // MARK: - 传输
 
     private func perform(_ request: URLRequest) async throws -> Data {
+        // v34（ITEM 3）：统一给 perform 的请求封顶 20 秒超时
+        // （QQ 搜索/歌词/取址同路），不许任何一路无限挂住。
+        var request = request
+        if request.timeoutInterval > 20 || request.timeoutInterval == 0 {
+            request.timeoutInterval = 20
+        }
         let (data, response): (Data, URLResponse)
         do {
             (data, response) = try await session.data(for: request)
