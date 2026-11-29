@@ -217,6 +217,17 @@ final class HomeViewModel: ObservableObject {
         )
     }
 
+    /// v43（ITEM W2）：前台重验转发——回前台 / 切回首页标签时调，
+    /// 距上次收藏同步超 60 秒才真拉三喜欢槽（闸在服务层）。
+    func revalidateFavorites() async {
+        await recommendationsService.revalidateFavoritesIfStale(
+            api: api,
+            qqSession: sessionStore.session(for: .qq),
+            neteaseSession: sessionStore.session(for: .netease),
+            qishuiSession: sessionStore.session(for: .qishui)
+        )
+    }
+
     /// v23（工作流 D）：点开一个推荐歌单时拉它的全部歌曲（打开歌单页用）。
     /// v24：拉空不再静默——原因写进 playlistNotice 在首页可见处显示。
     func fetchPlaylistSongs(_ ref: PlaylistRef) async -> [Song] {
