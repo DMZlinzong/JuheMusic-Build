@@ -43,27 +43,30 @@ struct HomeView: View {
     }
 
     private var content: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                // v16：搜索框改回顶部——系统 .searchable 在 iOS 26/27 的悬浮导航 UI
-                // 里会把搜索框渲染到底部（播放条上方），与用户要的布局相反。自定义
-                // TextField 放在 VStack 第一个，位置由顺序定死：标题 → 搜索框 →
-                // 音源切换 → 推荐/搜索结果；底部只留播放条 + 导航栏。
-                searchField
-                // v23（工作流 D）：首页内容已改双平台聚合，音源切换只对
-                // 搜索有意义——只在搜索态显示切换，推荐态不再出现。
-                if !viewModel.keyword.trimmingCharacters(in: .whitespaces).isEmpty {
-                    sourcePicker
-                    searchResultsSection
-                } else {
-                    recommendationsSection
+        // v27：ScrollViewReader 供英雄区「推荐」按钮滚到每日推荐区锚点。
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    // v16：搜索框改回顶部——系统 .searchable 在 iOS 26/27 的悬浮导航 UI
+                    // 里会把搜索框渲染到底部（播放条上方），与用户要的布局相反。自定义
+                    // TextField 放在 VStack 第一个，位置由顺序定死：标题 → 搜索框 →
+                    // 音源切换 → 推荐/搜索结果；底部只留播放条 + 导航栏。
+                    searchField
+                    // v23（工作流 D）：首页内容已改双平台聚合，音源切换只对
+                    // 搜索有意义——只在搜索态显示切换，推荐态不再出现。
+                    if !viewModel.keyword.trimmingCharacters(in: .whitespaces).isEmpty {
+                        sourcePicker
+                        searchResultsSection
+                    } else {
+                        recommendationsSection(proxy: proxy)
+                    }
                 }
+                .padding()
+                .frame(maxWidth: horizontalSizeClass == .regular ? 720 : .infinity)
+                .frame(maxWidth: .infinity)
             }
-            .padding()
-            .frame(maxWidth: horizontalSizeClass == .regular ? 720 : .infinity)
-            .frame(maxWidth: .infinity)
+            .scrollDismissesKeyboard(.interactively)
         }
-        .scrollDismissesKeyboard(.interactively)
     }
 
     private var searchField: some View {
@@ -138,15 +141,33 @@ struct HomeView: View {
 
     // MARK: - 推荐
 
-    private var recommendationsSection: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            if viewModel.recommendationsService.isLoading
-                && viewModel.recommendationsService.sections.isEmpty {
+    /// v27（用户 11-29 11:12 指令）：首页按安卓版截图重排——搜索框下
+    /// 先副标题、「全部喜欢」英雄区、收藏歌曲直列（前 20 首），其下
+    /// 依次是每日推荐 / 推荐歌单 / 收藏歌单，诊断行仍在最底部。
+    /// 数据仍全部来自 RecommendationsService.sections（顺序由
+    /// homeFeed 定版），这里只做呈现重排：把「收藏歌曲」区从
+    /// ForEach 里摘出来单独渲染成直列，其余区保持原渲染不变。
+    private func recommendationsSection(proxy: ScrollViewProxy) -> some View {
+        let service = viewModel.recommendationsService
+        let favoritesSection = service.sections.first { $0.title == "收藏歌曲" }
+        let favorites = favoritesSection?.allSongs
+            ?? favoritesSection?.items.compactMap { $0.song } ?? []
+        let otherSections = service.sections.filter { $0.title != "收藏歌曲" }
+        return VStack(alignment: .leading, spacing: 20) {
+            // 安卓版页眉副标题（大标题「聚合音乐」已在导航栏，不重复）。
+            Text("你的音乐，都在这里")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            if service.isLoading && service.sections.isEmpty {
                 ProgressView("加载推荐…")
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.top, 40)
             }
-            ForEach(viewModel.recommendationsService.sections) { section in
+            if let favoritesSection {
+                favoritesHero(songs: favorites, proxy: proxy)
+                favoritesListBlock(section: favoritesSection, songs: favorites)
+            }
+            ForEach(otherSections) { section in
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
                         Text(section.title)
@@ -189,6 +210,8 @@ struct HomeView: View {
                         }
                     }
                 }
+                // v27：英雄区「推荐」按钮的滚动锚点。
+                .id("home-section-\(section.title)")
                 // v25（审计 E）：歌单拉空提示就地显示在被点的
                 // 「推荐歌单」分区正下方——用户点卡片时视线就在这里。
                 // v24 把它放在整页最底部（所有分区与诊断行之下），
@@ -208,6 +231,101 @@ struct HomeView: View {
                 Text(diagnostic)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// v27：收藏英雄区，镜像安卓版「全部喜欢」——caps 小标签、大标题、
+    /// 总数、双平台分项、动作行（播放全部 / 搜索 / 推荐）。
+    /// iOS 只有网易 + QQ 两个源（Song.swift 定版，无汽水），分项只写两项。
+    private func favoritesHero(songs: [Song], proxy: ScrollViewProxy) -> some View {
+        let neteaseCount = songs.filter { $0.source == .netease }.count
+        let qqCount = songs.filter { $0.source == .qq }.count
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("YOUR FAVORITES")
+                .font(.caption)
+                .fontWeight(.semibold)
+                .tracking(2)
+                .foregroundStyle(.secondary)
+            Text("全部喜欢")
+                .font(.largeTitle)
+                .fontWeight(.bold)
+            Text("\(songs.count) 首歌曲")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            Text("网易云：\(neteaseCount) 首 · QQ音乐：\(qqCount) 首")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                Button {
+                    Task { await playback.playQueue(songs, startingAt: 0) }
+                } label: {
+                    Label("播放全部", systemImage: "play.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(songs.isEmpty)
+
+                // 「搜索」：聚焦既有搜索框（键盘弹起、进入搜索态）。
+                Button {
+                    searchFocused = true
+                } label: {
+                    Label("搜索", systemImage: "magnifyingglass")
+                }
+                .buttonStyle(.bordered)
+
+                // 「推荐」：滚到每日推荐区锚点。
+                Button {
+                    withAnimation {
+                        proxy.scrollTo("home-section-每日推荐", anchor: .top)
+                    }
+                } label: {
+                    Label("推荐", systemImage: "sparkles")
+                }
+                .buttonStyle(.bordered)
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    /// v27：收藏歌曲直列——分区头（标题 + 「全部 >」，与其它区一致，
+    /// 打开完整收藏页）+ 未登录占位行（原样保留）+ 前 20 首歌行。
+    /// 点行以合并收藏为队列、从该首开始播（与歌单页点行一致）。
+    private func favoritesListBlock(
+        section: RecommendationSection, songs: [Song]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(section.title)
+                    .font(.headline)
+                Spacer()
+                if !songs.isEmpty {
+                    Button {
+                        playlistRoute = PlaylistRoute(
+                            title: section.title, songs: songs
+                        )
+                    } label: {
+                        HStack(spacing: 2) {
+                            Text("全部")
+                            Image(systemName: "chevron.right")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            ForEach(section.items.filter { $0.isPlaceholder }) { item in
+                Text(item.title)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(Array(songs.prefix(20).enumerated()), id: \.element.id) { pair in
+                FavoriteSongRow(
+                    song: pair.element,
+                    isPlaying: playback.currentSong == pair.element
+                ) {
+                    Task { await playback.playQueue(songs, startingAt: pair.offset) }
+                }
             }
         }
     }
@@ -487,6 +605,55 @@ struct SongRow: View {
                     .padding(.vertical, 3)
                     .background(Color.secondary.opacity(0.15))
                     .clipShape(Capsule())
+                if isPlaying {
+                    Image(systemName: "waveform")
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// v27：首页收藏直列的行——封面 + 标题 + 歌手 · 平台 + 红心。
+/// 本列表里每首都是已收藏，红心只作状态显示：iOS 侧没有收藏切换
+/// 接口（安卓的心形双向切换在 FavoriteBridge，iOS 未实现），不造假交互。
+/// 封面走与 SongRow / 歌单页同一条 AsyncImage 管线（song.coverURL，
+/// 由统一解析点 Song(from:source:) 填充）；URL 为 nil 或加载失败时
+/// 显示灰占位，与其它列表一致。
+struct FavoriteSongRow: View {
+    var song: Song
+    var isPlaying: Bool
+    var onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 12) {
+                AsyncImage(url: song.coverURL) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().scaledToFill()
+                    default:
+                        Color.secondary.opacity(0.2)
+                    }
+                }
+                .frame(width: 48, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(song.title)
+                        .font(.subheadline)
+                        .fontWeight(isPlaying ? .semibold : .regular)
+                        .lineLimit(1)
+                    Text("\(song.artist) · \(song.source.displayName)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "heart.fill")
+                    .foregroundStyle(.red)
                 if isPlaying {
                     Image(systemName: "waveform")
                         .foregroundStyle(Color.accentColor)
