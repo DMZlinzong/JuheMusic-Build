@@ -46,6 +46,18 @@ final class HomeViewModel: ObservableObject {
             .store(in: &cancellables)
     }
 
+    /// v32（BUG 1 附带）：同组结果按 音源+id 去重（保留先出现者）。
+    /// 上游搜索会返回同 id 重复条目，而搜索列表 ForEach 以 Song.id 为
+    /// 行身份 — 重复 id 让 SwiftUI 行复用错乱（录像里来源标签与波形
+    /// 标记双份重叠），且两行会同时满足 currentSong == song 一起亮起
+    /// 正在播标记。落地先去重，行身份在组内唯一。
+    private static func deduplicated(_ songs: [Song]) -> [Song] {
+        var seen = Set<String>()
+        return songs.filter {
+            seen.insert("\($0.source.rawValue):\($0.id)").inserted
+        }
+    }
+
     /// 已加载总数（顶部「已加载 N 首」）。
     var totalSearchCount: Int {
         Self.searchSourceOrder.reduce(0) { $0 + (searchGroups[$1]?.songs.count ?? 0) }
@@ -106,7 +118,9 @@ final class HomeViewModel: ObservableObject {
                     else { return }
                     switch result {
                     case .success(let songs):
-                        searchGroups[source] = SearchGroupState(songs: songs)
+                        searchGroups[source] = SearchGroupState(
+                            songs: Self.deduplicated(songs)
+                        )
                     case .failure(let error):
                         let message = (error as? SourceError)?.displayMessage
                             ?? error.localizedDescription
