@@ -74,10 +74,19 @@ struct ContentView: View {
                     .allowsHitTesting(selectedTab == 2)
                     .accessibilityHidden(selectedTab != 2)
             }
+            // v34（ITEM 6）：三页各自带 NavigationStack/List，都是
+            // 贪婪高度的子视图——显式把页面区封顶为剩余空间，并给
+            // 迷你播放卡与标签栏 layoutPriority(1)，保证卡在任何
+            // 标签页都不被页面内容挤出屏幕。卡片本体自 v15 起就在
+            // 根容器（不在 HomeView 内，全仓仅此一处），播放页
+            // fullScreenCover 同样挂根层——任何标签页点卡都能打开。
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             // 迷你条直接在 tab 行上方；无歌时零高度。
             MiniPlayerBar(showPlayer: $showPlayer)
+                .layoutPriority(1)
             // 自定义 tab 行：贴底，三段按钮切 tab。
             customTabBar
+                .layoutPriority(1)
         }
         .fullScreenCover(isPresented: $showPlayer) {
             PlayerView()
