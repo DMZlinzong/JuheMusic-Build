@@ -1100,6 +1100,9 @@ extension QishuiClient {
     }
 
     /// 我喜欢（/me/collection/mixed/，签名）：分页拉全。
+    /// v40（ITEM Q1）：v39 设备实测 data 四键齐全但 mixed_collections
+    /// 不是字典数组——本轮取数下钻对象内部（collectionEntries）、
+    /// 分页字段兼读 mixed 内层、探针升级为全键值类型形状图。
     /// v39（ITEM S1）：请求与安卓逐值再核无异（见 V39-NOTES），本轮
     /// 加原始回话探针（lastCollectionProbe）+ 四键落空时扫 data 值
     /// 兜底 + media 本体解包，探针随诊断行上首页。
@@ -1124,29 +1127,17 @@ extension QishuiClient {
             let data = try await platform(path: "/me/collection/mixed/", body: [
                 "count": 100, "cursor": cursor, "item_types": ["track"],
             ], signed: true, record: record)
-            // 数组键四路兜底（安卓 collectedTracks 同顺序）。
-            var hitKey = ""
-            var entries: [[String: Any]] = []
-            for key in ["mixed_collections", "items", "media", "media_list"] {
-                let candidate = QishuiJSON.arr(data, key)
-                if !candidate.isEmpty { hitKey = key; entries = candidate; break }
-            }
+            // v40（ITEM Q1）：多层取数（见 collectionEntries）——
+            // v39 设备实测：data 顶层四键齐全、err 0，但
+            // mixed_collections 不是字典数组（四键 + 值扫全落空），
+            // 最可能是对象包着内层数组，本轮下钻对象内部找。
+            let (hitKey, entries) = collectionEntries(from: data)
             if entries.isEmpty {
-                // v39：四键全落空——扫 data 的值找第一个对象数组作
-                // 兜底（条目可能藏在第五种键名下）；探针记下 data 的
-                // 顶层键名与兜底键名，下一张截图即可定因。
-                for (key, value) in data {
-                    if let array = value as? [[String: Any]], !array.isEmpty {
-                        hitKey = "兜底:" + key; entries = array; break
-                    }
-                }
-                if entries.isEmpty {
-                    probeCollectionPage(
-                        data: data, hitKey: "", rawCount: 0, parsedDelta: 0,
-                        typeFiltered: 0, unpackFailed: 0, firstEntry: nil
-                    )
-                    break
-                }
+                probeCollectionPage(
+                    data: data, hitKey: "", rawCount: 0, parsedDelta: 0,
+                    typeFiltered: 0, unpackFailed: 0, firstEntry: nil
+                )
+                break
             }
             let parsedBefore = songs.count
             var typeFiltered = 0
@@ -1166,18 +1157,96 @@ extension QishuiClient {
                 typeFiltered: typeFiltered,
                 unpackFailed: unpackFailed, firstEntry: firstEntry
             )
-            let next = QishuiJSON.str(data, "next_cursor")
-            guard QishuiJSON.bool(data, "has_more"),
-                  !next.isEmpty, next != cursor else { break }
+            // v40（ITEM Q1）：分页字段 data 层优先、mixed 对象
+            // 内层次之——v39 实测 has_more 键在 data 层却读「无」，
+            // 不排除真值在内层（bool() 本身已兼容 Bool/数字/串）。
+            let mixed = QishuiJSON.obj(data, "mixed_collections")
+            var hasMore = QishuiJSON.bool(data, "has_more")
+            var next = QishuiJSON.str(data, "next_cursor")
+            if data["has_more"] == nil, !mixed.isEmpty {
+                hasMore = QishuiJSON.bool(mixed, "has_more")
+            }
+            if next.isEmpty, !mixed.isEmpty {
+                next = QishuiJSON.str(mixed, "next_cursor")
+            }
+            guard hasMore, !next.isEmpty, next != cursor else { break }
             cursor = next
         }
         return songs
+    }
+
+    /// v40（ITEM Q1）：收藏条目数组的多层取数，返回 (命中路径, 条目)。
+    /// ① data 层四键直取数组（安卓 collectedTracks 同顺序）；
+    /// ② mixed_collections 为对象时下钻：内层候选键直取 → 内层
+    /// 值扫兜底 → 再下钻一层（内层对象值里的数组键）；
+    /// ③ data 值扫兜底（v39 原路，条目藏在第五种键名下时）。
+    private func collectionEntries(
+        from data: [String: Any]
+    ) -> (hitKey: String, entries: [[String: Any]]) {
+        for key in ["mixed_collections", "items", "media", "media_list"] {
+            let candidate = QishuiJSON.arr(data, key)
+            if !candidate.isEmpty { return (key, candidate) }
+        }
+        let mixed = QishuiJSON.obj(data, "mixed_collections")
+        if !mixed.isEmpty {
+            for key in ["items", "media", "media_list", "list",
+                        "collections", "tracks", "songs",
+                        "mixed_collections"] {
+                let candidate = QishuiJSON.arr(mixed, key)
+                if !candidate.isEmpty {
+                    return ("mixed_collections." + key, candidate)
+                }
+            }
+            for (key, value) in mixed {
+                if let array = value as? [[String: Any]], !array.isEmpty {
+                    return ("mixed_collections.兜底:" + key, array)
+                }
+            }
+            for (outerKey, value) in mixed {
+                guard let inner = value as? [String: Any] else { continue }
+                for (key, innerValue) in inner {
+                    if let array = innerValue as? [[String: Any]],
+                       !array.isEmpty {
+                        return ("mixed_collections.\(outerKey).\(key)", array)
+                    }
+                }
+            }
+        }
+        for (key, value) in data {
+            if let array = value as? [[String: Any]], !array.isEmpty {
+                return ("兜底:" + key, array)
+            }
+        }
+        return ("", [])
+    }
+
+    /// v40（ITEM Q1）：探针用值类型速记——数组记条数、对象记其
+    /// 键名、数字记值、布尔记真假、字符串只记「串」（不记内容）、
+    /// 空值记「空值」。绝不记任何字符串内容与 token/uid 值。
+    private static func probeDescribe(_ value: Any) -> String {
+        if value is NSNull { return "空值" }
+        if let dict = value as? [String: Any] {
+            return "对象{\(dict.keys.sorted().joined(separator: ","))}"
+        }
+        if let array = value as? [Any] { return "数组\(array.count)" }
+        if let number = value as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return number.boolValue ? "布尔真" : "布尔假"
+            }
+            return "数\(number.stringValue)"
+        }
+        if value is String { return "串" }
+        return "其他"
     }
 
     /// v39（ITEM S1）：把一页回话的原始形状并进探针——命中键、原始
     /// 条目数 vs 本页解析增量、类型过滤/解包失败计数、has_more 有无、
     /// 首条条目的键名集合（条目级 + media 级 + entity 级）。只记键名
     /// 与计数，绝不记任何值（token/uid/标题都不进探针）。
+    /// v40（ITEM Q1）：探针升级为「形状图」——data 每个顶层键记
+    /// 值类型（probeDescribe：数组条数/对象键名/数字值/布尔真假），
+    /// mixed_collections 为对象时另记内层各键与类型，total_num
+    /// 记实际值，has_more 记原始值与类型（data 层无则看内层）。
     private func probeCollectionPage(
         data: [String: Any], hitKey: String, rawCount: Int,
         parsedDelta: Int, typeFiltered: Int, unpackFailed: Int,
@@ -1188,14 +1257,33 @@ extension QishuiClient {
         //（非 2xx / err≠0 都在 http() 抛错，失败文案自带状态/err）。
         parts.append("HTTP 2xx err 0")
         parts.append("键\(hitKey.isEmpty ? "无" : hitKey)")
-        if hitKey.isEmpty {
-            parts.append("data键[\(data.keys.sorted().joined(separator: ","))]")
+        let dataShape = data.keys.sorted().map { key in
+            "\(key)=\(Self.probeDescribe(data[key]!))"
+        }.joined(separator: ",")
+        parts.append("data型[\(dataShape)]")
+        let mixed = QishuiJSON.obj(data, "mixed_collections")
+        if !mixed.isEmpty {
+            let mixedShape = mixed.keys.sorted().map { key in
+                "\(key)=\(Self.probeDescribe(mixed[key]!))"
+            }.joined(separator: ",")
+            parts.append("mixed型[\(mixedShape)]")
         }
         parts.append("原始\(rawCount)")
         parts.append("解析\(parsedDelta)")
         if typeFiltered > 0 { parts.append("类型滤\(typeFiltered)") }
         if unpackFailed > 0 { parts.append("解包失败\(unpackFailed)") }
-        parts.append("has_more\(QishuiJSON.bool(data, "has_more") ? "有" : "无")")
+        if let raw = data["has_more"] {
+            parts.append("has_more原[\(Self.probeDescribe(raw))]")
+        } else if let raw = mixed["has_more"] {
+            parts.append("has_more原[mixed:\(Self.probeDescribe(raw))]")
+        } else {
+            parts.append("has_more原[无键]")
+        }
+        if data["total_num"] != nil {
+            parts.append("total_num \(QishuiJSON.num(data, "total_num"))")
+        } else if mixed["total_num"] != nil {
+            parts.append("total_num \(QishuiJSON.num(mixed, "total_num"))")
+        }
         if let firstEntry {
             parts.append("首条键[\(firstEntry.keys.sorted().joined(separator: ","))]")
             let media = QishuiJSON.obj(firstEntry, "media")
@@ -1262,7 +1350,14 @@ extension QishuiClient {
         guard !entity.isEmpty else { return nil }
         var base = QishuiJSON.obj(entity, "base_info")
         if QishuiJSON.str(base, "id").isEmpty {
-            let mediaID = QishuiJSON.str(media, "media_id")
+            // v40（ITEM Q4）：id 兜底补齐安卓 songFromEntry 的完整
+            // 链——base_info.id 空时依次退 media.media_id →
+            // entry.media_id → entry.id（此前只试 media.media_id，
+            // 前两步都空的条目被整首丢弃；注入值仍过 song(from:)
+            // 的数字 1–30 位校验，坏值成不了行）。
+            var mediaID = QishuiJSON.str(media, "media_id")
+            if mediaID.isEmpty { mediaID = QishuiJSON.str(entry, "media_id") }
+            if mediaID.isEmpty { mediaID = QishuiJSON.str(entry, "id") }
             guard !mediaID.isEmpty else { return nil }
             base["id"] = mediaID
             var injected = entity
@@ -1372,8 +1467,18 @@ extension QishuiClient {
         return songs
     }
 
-    /// 收藏 / 取消收藏（/media/collect/，签名）。iOS 目前无收藏切换 UI
-    /// （v27 定版：红心只显示状态），本方法落 API 备用，不造假交互。
+    /// 收藏 / 取消收藏（/media/collect/，签名）。v35 起播放页爱心
+    /// 真调本方法（旧注「无收藏切换 UI」已过期）。
+    /// v40（ITEM Q4）：与安卓 setSongCollection 逐项对照——端点
+    /// /media/collect/、body{media:[{id,type:"track"}],scene:"",
+    /// collect_action 1/0}、签名——完全同形，安卓收藏与取消也
+    /// 只差 collect_action 一位，无第二条取消通道。故「取消不
+    /// 同步」的病根不在本调用：喜欢列表拉不到（Q1）时
+    /// FavoritesState 里根本没有汽水歌，播放页 contains() 恒
+    /// false、爱心恒空心，用户点「取消」实际发出的永远是
+    /// collect_action=1，取消请求无从触发；Q1 修好后 contains
+    /// 为真、action=0 才发得出去。id 侧已按安卓链补齐兜底
+    /// （见 songFromCollectionEntry）。
     func setCollected(
         songID: String, collected: Bool, record: QishuiRecord
     ) async throws {
