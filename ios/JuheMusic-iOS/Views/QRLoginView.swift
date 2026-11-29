@@ -6,11 +6,17 @@ import SwiftUI
 /// 不走密码、不走网页、不走 Safari。登录成功后自动关闭。
 /// v11：QQ 主路是 QQ 音乐 App 扫码（安卓 createMusicAppQr），ptlogin 码降级为兜底
 ///（“换用 QQ 扫码（旧）”按钮）；网易主路用安卓同款 EAPI header。
+/// v33：网易新增用户拍板的第一入口「用官网登录页登录」——内嵌网易官网
+/// 真实登录页（NeteaseWebLoginView），在官网页面里完成登录后收割
+/// cookie 凭证；这不是 App 自造的网页/密码流（那种仍禁），扫码各路
+/// 保留为其下的备选。QQ / 汽水不受影响。
 struct QRLoginView: View {
     @ObservedObject var loginService: LoginService
     @Environment(\.dismiss) private var dismiss
     /// v26：服务器账号登录页（网易中继路前置拦截时从这里打开）。
     @State private var showServerLogin = false
+    /// v33：网易官网页登录（内嵌官网真实登录页收割凭证）。
+    @State private var showNeteaseWebLogin = false
 
     var body: some View {
         NavigationStack {
@@ -29,6 +35,19 @@ struct QRLoginView: View {
                     Text("当前路径：\(loginService.neteasePathName)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+                // v33：网易第一入口——官网页登录（用户 2026-11-29 拍板）。
+                // 打开网易官网真实登录页，在网页里登完自动收割凭证，
+                // 不用扫码；下面的扫码各路保留为备选。
+                if loginService.source == .netease {
+                    Button("用官网登录页登录") {
+                        showNeteaseWebLogin = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Text("在网易官网页面里完成登录，App 自动接上账号；扫码登录在下面照常用。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
                 switch loginService.state {
                 case .loadingKey:
@@ -236,6 +255,11 @@ struct QRLoginView: View {
             // 设置页的「服务器账号」区用的是同一个页面）。
             .sheet(isPresented: $showServerLogin) {
                 ServerAccountLoginView()
+            }
+            // v33：网易官网页登录（收割成功后 LoginService 状态变
+            // .success，本页既有的 onChange 会跟着自动关闭）。
+            .sheet(isPresented: $showNeteaseWebLogin) {
+                NeteaseWebLoginView(loginService: loginService)
             }
         }
     }
