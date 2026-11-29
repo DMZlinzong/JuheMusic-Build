@@ -1157,6 +1157,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
         }
         var qqLikedList: [Song] = []
+        // v40（ITEM Q2）：记住 QQ 我喜欢诊断在 diagnostics 里的
+        // 下标，合并分区建好后把第三段计数「分区 S 首」原地追加
+        // 到这一条，不动诊断行整体顺序。
+        var qqLikedDiagIndex: Int?
         if qqSession != nil, let r = results[.qqLiked],
            case .songs(let songs) = r.value {
             if r.failed, let good = homeLastGood.qqLiked {
@@ -1167,6 +1171,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 if !r.failed { homeLastGood.qqLiked = songs }
                 diagnostics.append(r.diagnostic)
             }
+            qqLikedDiagIndex = diagnostics.count - 1
         }
         var neLikedList: [Song] = []
         if neteaseSession != nil, let r = results[.neLibrary],
@@ -1265,6 +1270,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         likedItems += likedSongs.prefix(60).map {
             RecommendationItem(title: $0.title, subtitle: $0.artist, song: $0, keyword: nil)
         }
+        // v40（ITEM Q2）：第三段计数——合并分区里 QQ 歌的实际
+        // 条数，追加到先前记下的 QQ 我喜欢诊断条（原地改写）。
+        if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
+            let inSection = likedSongs.filter { $0.source == .qq }.count
+            diagnostics[idx] += "（分区 \(inSection) 首）"
+        }
 
         // v28（用户 11-29 11:33）：首页分区只剩三区——每日推荐 /
         // 推荐歌单（正文不渲染、收进英雄区「推荐」浮窗）/ 收藏歌曲。
@@ -1350,7 +1361,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 回执判成败——网易 EAPI /api/song/like {trackId, userid,
     /// like}（code==200 为成）；QQ musicu PlaylistDetailWrite 的
     /// AddSonglist/DelSonglist（dirId=201 我喜欢歌单，v_songInfo
-    /// [{songId 数字, songType}]，data 的 retCode/code==0 为成）；
+    /// [{songId 数字, songType}]，data 的 retCode/code==0 为成；
+    /// v40 Q3：首试回话异形时刷新会话自动重试一次再判）；
     /// 汽水 /media/collect/ collect_action 1/0（platform 的 err
     /// 判错即成败）。任一失败抛 SourceError 带真实原因，调用方
     /// （播放页爱心）据此回滚乐观状态并提示。
@@ -1402,18 +1414,48 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                         "这首 QQ 歌曲缺少数字 id，刷新列表后重试"]
                 ))
             }
-            let (data, failure) = await qqCGICall(
-                module: "music.musicasset.PlaylistDetailWrite",
-                method: collected ? "AddSonglist" : "DelSonglist",
-                param: [
-                    "dirId": 201,
-                    "v_songInfo": [[
-                        "songId": numericId,
-                        "songType": song.qqSongType ?? 0,
-                    ]],
-                ],
-                session: session
-            )
+            // v40（ITEM Q3）：写请求改「首试 + 刷新会话重试一次」——
+            // 设备实测第一次点必弹「响应不是 JSON」、第二次才成：
+            // 第一次写其实已在服务端生效（用户确认原平台已更新），
+            // 只是回话不是纯 JSON，qqCGICall 在解析关判死；第二次
+            // 点时列表已是目标状态，服务端回标准 JSON 包才过关。
+            // 安卓的 call 传输内建两段 requestOnce（会话层刷新 +
+            // 重试），异常永不冒到用户面前；iOS 此前无重试，把第
+            // 一次的异形回话直接判失败回滚。本轮把「用户手点的
+            // 第二次」改成代码自动做：首试不达标 → 从 SessionStore
+            // 重取最新会话快照（凭证可能已被登录层刷新）→ 同参数
+            // 重发一次，只按重试结果判成败；重试也败才抛错回滚。
+            let writeParam: [String: Any] = [
+                "dirId": 201,
+                "v_songInfo": [[
+                    "songId": numericId,
+                    "songType": song.qqSongType ?? 0,
+                ]],
+            ]
+            let writeMethod = collected ? "AddSonglist" : "DelSonglist"
+            func writeAttempt(
+                _ session: MusicSession
+            ) async -> (data: [String: Any]?, failure: String?) {
+                await qqCGICall(
+                    module: "music.musicasset.PlaylistDetailWrite",
+                    method: writeMethod, param: writeParam,
+                    session: session
+                )
+            }
+            func writeSucceeded(
+                _ result: (data: [String: Any]?, failure: String?)
+            ) -> Bool {
+                guard let data = result.data else { return false }
+                let code = (data["retCode"] as? Int) ?? (data["code"] as? Int)
+                return code == nil || code == 0
+            }
+            var result = await writeAttempt(session)
+            if !writeSucceeded(result),
+               let fresh = SessionStore.shared.session(for: .qq) {
+                result = await writeAttempt(fresh)
+            }
+            let data = result.data
+            let failure = result.failure
             let retCode = (data?["retCode"] as? Int) ?? (data?["code"] as? Int)
             guard let data, retCode == nil || retCode == 0 else {
                 throw SourceError.network(NSError(
@@ -1839,6 +1881,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         var collected: [Song] = []
         var total: Int?
         var rawCollected = 0
+        // v40（ITEM Q2）：阶段计数——解析总数（成 Song 后、裁剪前）
+        // 与裁剪总数，与原始条数三段对账，定位丢失发生在哪一段。
+        var parsedTotal = 0
+        var trimmedTotal = 0
         var begin = 0
         // v38（ITEM R2）：去重口径推翻 v25 的裸 song.id 去重——同一
         // songmid 在「我喜欢」里真实出现两次的条目会被吃掉（验收
@@ -1873,7 +1919,9 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                     return ([], "我喜欢失败：\(result.failure ?? "未知原因")")
                 }
                 return (collected, "我喜欢部分成功：已拉 \(collected.count) 首，"
-                    + "第 \(begin / pageSize + 1) 页失败（\(result.failure ?? "未知原因")）")
+                    + "第 \(begin / pageSize + 1) 页失败（\(result.failure ?? "未知原因")）"
+                    + "（原始 \(rawCollected) 条，解析 \(parsedTotal) 首，"
+                    + "裁剪 \(trimmedTotal) 首）")
             }
             // total 每页都读、取最新（第一页的计数可能已过期）；
             // 只作诊断展示与「响应完全没给 hasmore 时」的兜底收尾，
@@ -1889,6 +1937,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             // hasmore，不拿解析后条数比页长。
             let rawCount = (data["songlist"] as? [[String: Any]])?.count ?? 0
             let page = Self.qqSongs(fromDissData: data)
+            parsedTotal += page.count
             // v39（ITEM S2）：成段重叠裁剪——最长连续对齐的重叠 k。
             let pageKeys = page.map { fullKey($0) }
             var overlap = 0
@@ -1909,6 +1958,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
             let accepted = overlap >= 2
                 ? Array(page.dropFirst(overlap)) : page
+            trimmedTotal += page.count - accepted.count
             collected.append(contentsOf: accepted)
             collectedKeys.append(contentsOf: accepted.map { fullKey($0) })
             rawCollected += rawCount
@@ -1925,12 +1975,17 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         // v39（ITEM S2）：诊断以「已拉 N（原始 R 条）」领起，用户
         // 截图即可对账（N 应等于原 App 实数；R 为服务端原始条目数，
         // 两者差 = 成段重叠裁剪数 + 解析丢弃数）；服务端 total 只作旁证。
+        // v40（ITEM Q2）：扩为三段计数——原始 R（分页收集）→ 解析 P
+        //（成 Song、裁剪前）→ 裁剪 T，出口 N = P − T；第三段
+        //「分区 S 首」由 homeFeed 组装后追加到本条诊断。
         if let total {
             return (collected, "我喜欢成功：已拉 \(collected.count)"
-                + "（原始 \(rawCollected) 条，服务端共 \(total) 首）")
+                + "（原始 \(rawCollected) 条，解析 \(parsedTotal) 首，"
+                + "裁剪 \(trimmedTotal) 首，服务端共 \(total) 首）")
         }
         return (collected, "我喜欢成功：已拉 \(collected.count)"
-            + "（原始 \(rawCollected) 条）")
+            + "（原始 \(rawCollected) 条，解析 \(parsedTotal) 首，"
+            + "裁剪 \(trimmedTotal) 首）")
     }
 
     /// 拉一个普通歌单（DissInfo CgiGetDiss，disstid 为歌单号）。
@@ -2002,15 +2057,117 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     private static func qqSongs(fromDissData data: [String: Any]) -> [Song] {
         let list = data["songlist"] as? [[String: Any]] ?? []
         return list.compactMap { entry in
-            guard var song = Song(
-                from: (entry["song"] as? [String: Any]) ?? entry, source: .qq
-            ) else { return nil }
-            if song.favoriteTime == nil {
-                let outer = Song.extractFavoriteTime(from: [entry])
-                if outer != 0 { song.favoriteTime = outer }
+            let dict = (entry["song"] as? [String: Any]) ?? entry
+            if var song = Song(from: dict, source: .qq) {
+                if song.favoriteTime == nil {
+                    let outer = Song.extractFavoriteTime(from: [entry])
+                    if outer != 0 { song.favoriteTime = outer }
+                }
+                return song
             }
-            return song
+            // v40（ITEM Q2）：字段不全被 Song(from:) 判 nil 的条目
+            // 走兜底成行，不再整首静默丢弃（见 qqFallbackSong）。
+            return Self.qqFallbackSong(from: entry)
         }
+    }
+
+    /// v40（ITEM Q2）：DissInfo 条目的兜底成行。Song(from:) 有两道
+    /// 硬门（id 解析不出 / 标题为空即判 nil），且标题只查传入 dict
+    /// 的顶层，而 id 查 track/song/songInfo 四个容器——条目被
+    /// songInfo 等异形包裹、或内层缺标题键时，id 能过、标题在
+    /// 顶层找不到，整首被丢（v39 设备账：原始 1126 → 出口 1125，
+    /// 裁剪只减 ≥2 对不上，解析丢弃恰 1 是唯一吻合的解释）。
+    /// 兜底口径：容器链里有 mid 用 mid、有数字 id/songid 用数字
+    /// id，两样都没有才真丢弃；标题查各容器、仍缺用占位
+    /// 「未知歌曲」；歌手/数字 id/type/mediaMid/收藏时间尽力带上
+    /// （收藏写接口与合并排序要用）。仅 DissInfo 路用，搜索路
+    /// 的严格解析不动。
+    private static func qqFallbackSong(from entry: [String: Any]) -> Song? {
+        let containers: [[String: Any]] = [
+            entry["song"] as? [String: Any],
+            entry["songInfo"] as? [String: Any],
+            entry["track"] as? [String: Any],
+            entry,
+        ].compactMap { $0 }
+        var mid: String?
+        midSearch: for key in ["qq_mid", "mid", "songmid",
+                               "song_mid", "track_mid"] {
+            for container in containers {
+                if let value = container[key] as? String, !value.isEmpty {
+                    mid = value
+                    break midSearch
+                }
+            }
+        }
+        var numericID: Int64?
+        for container in containers {
+            if let value = container["id"] as? Int {
+                numericID = Int64(value); break
+            }
+            if let value = container["songid"] as? Int {
+                numericID = Int64(value); break
+            }
+            if let value = container["id"] as? String,
+               let number = Int64(value) {
+                numericID = number; break
+            }
+            if let value = container["songid"] as? String,
+               let number = Int64(value) {
+                numericID = number; break
+            }
+        }
+        guard let id = mid ?? numericID.map(String.init) else { return nil }
+        var title = ""
+        for container in containers {
+            if let value = (container["songname"] as? String)
+                ?? (container["name"] as? String)
+                ?? (container["title"] as? String), !value.isEmpty {
+                title = value
+                break
+            }
+        }
+        if title.isEmpty { title = "未知歌曲" }
+        var artist = ""
+        for container in containers {
+            if let value = container["singer"] as? String {
+                artist = value
+                break
+            }
+            if let singers = container["singer"] as? [[String: Any]] {
+                let joined = singers
+                    .compactMap { $0["name"] as? String }
+                    .joined(separator: " / ")
+                if !joined.isEmpty { artist = joined; break }
+            }
+        }
+        var songType: Int?
+        for container in containers {
+            if let value = container["type"] as? Int {
+                songType = value
+                break
+            }
+        }
+        var fileDict: [String: Any]?
+        for container in containers {
+            if let file = container["file"] as? [String: Any] {
+                fileDict = file
+                break
+            }
+        }
+        let mediaMid = (fileDict?["media_mid"] as? String)
+            ?? (fileDict?["strMediaMid"] as? String)
+            ?? (entry["media_mid"] as? String)
+            ?? (entry["strMediaMid"] as? String)
+        let favoriteTime = Song.extractFavoriteTime(
+            from: containers + [entry]
+        )
+        return Song(
+            id: id, title: title, artist: artist, album: nil,
+            source: .qq, duration: 0, coverURL: nil,
+            mediaMid: mediaMid,
+            qqNumericId: numericID, qqSongType: songType,
+            favoriteTime: favoriteTime == 0 ? nil : favoriteTime
+        )
     }
 
     /// 从 RecommendFeed 的 data 里找每日歌单卡的 dissid（安卓 findDailyCard +
