@@ -1026,11 +1026,18 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             ) ?? []
         case .qishui:
             // v28：汽水歌单详情（/playlist/detail/ 签名分页）。
+            // v30（B 审计④）：不再 try? 吞掉错误——失败原文已由
+            // QishuiClient 记进 lastPlaylistError（含 HTTP 状态 +
+            // 服务端 message 摘要），HomeViewModel 拉空时据此显示。
             guard let qishuiSession else { return [] }
-            return (try? await QishuiClient.shared.playlistSongs(
-                playlistID: ref.id, ownerID: ref.ownerID ?? "",
-                record: QishuiRecord(session: qishuiSession)
-            )) ?? []
+            do {
+                return try await QishuiClient.shared.playlistSongs(
+                    playlistID: ref.id, ownerID: ref.ownerID ?? "",
+                    record: QishuiRecord(session: qishuiSession)
+                )
+            } catch {
+                return []
+            }
         }
     }
 
