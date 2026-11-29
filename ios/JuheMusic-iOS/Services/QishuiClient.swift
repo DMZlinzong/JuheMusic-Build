@@ -481,7 +481,20 @@ final class QishuiClient: ObservableObject {
     private static let platformBase = "https://open.douyin.com/api/luna/v1/platform"
     private static let tokenBase = "https://open.qishui.com/api/luna/v1/platform"
 
-    init(urlSession: URLSession = .shared) {
+    /// v36（ITEM P3）：与 MusicSourceAPI 同款的专用会话——.shared
+    /// 的 resource 超时是 7 天，汽水搜索是多页串行（≤3 页）+ 换证
+    /// + 28001003 整段重试，每发只有 URLRequest 的 20 秒空闲超时
+    /// 兜底，整链合法时长可达数分钟且无总闸。专用配置给每发请求
+    /// 加 30 秒总时长硬顶。
+    static let apiSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 20
+        configuration.timeoutIntervalForResource = 30
+        configuration.waitsForConnectivity = false
+        return URLSession(configuration: configuration)
+    }()
+
+    init(urlSession: URLSession = QishuiClient.apiSession) {
         self.urlSession = urlSession
     }
 
@@ -624,6 +637,11 @@ final class QishuiClient: ObservableObject {
         let response: URLResponse
         do {
             (data, response) = try await urlSession.data(for: request)
+        } catch let error as URLError where error.code == .cancelled {
+            // v36（ITEM P3）：取消原样透传——旧版把 URLError
+            // .cancelled 也包成「网络请求失败（已取消）」，上层
+            // （搜索看门狗 / 首页槽位重试）分不清取消与真失败。
+            throw CancellationError()
         } catch {
             throw QishuiError.server("汽水音乐网络请求失败（\(error.localizedDescription)）")
         }
