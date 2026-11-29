@@ -28,6 +28,15 @@ struct MusicSession: Codable, Equatable {
     /// 注意 Cookie 里的 login_type 是安卓映射后的值（与原样值不同），不能混用；
     /// 旧会话为 nil，此时从 Cookie 的 login_type 解析（v20 存的正是原样值）。
     var qqLoginType: Int? = nil
+    /// v24：QQ 登录落点直存的 uin 与 musickey 原值（Login 响应字段直取，
+    /// 见 LoginService.qqMusicQRLogin）。vkey（UrlGetVkey）的 authst 只从
+    /// qqMusicKey 字段构造，不再从 credential 的 Cookie 串反解——v23 的
+    /// 反解一旦失败（键名/格式对不上）会静默退化成无 authst 的 comm，
+    /// 表现正是推荐/我喜欢正常、唯独 vkey 全候选逐文件 result=101404
+    /// （V24-AUDIT A.4-1）。旧会话解码兼容为 nil，此时 vkey 不带 authst，
+    /// 播放诊断会明示「authst缺失」，需退出 QQ 重新扫码登录一次补齐。
+    var qqUin: String? = nil
+    var qqMusicKey: String? = nil
 
     var isExpired: Bool {
         guard let expiresAt else { return false }
