@@ -124,8 +124,21 @@ final class HomeViewModel: ObservableObject {
                             songs: Self.deduplicated(songs)
                         )
                     case .failure(let error):
-                        let message = (error as? SourceError)?.displayMessage
+                        var message = (error as? SourceError)?.displayMessage
                             ?? error.localizedDescription
+                        // v35（ITEM D）：汽水票据真死时该列明示
+                        // 「登录已过期，请重新扫码」，不给泛化失败
+                        // 文案（搜索已走与播放同一套 ensure-token +
+                        // 28001003 重试，走到这里的 loginExpired /
+                        // tokenExchangeFailed 就是票据被服务端作废）。
+                        if source == .qishui, let qishuiError = error as? QishuiError {
+                            switch qishuiError {
+                            case .loginExpired, .tokenExchangeFailed(_):
+                                message = "登录已过期，请重新扫码"
+                            default:
+                                break
+                            }
+                        }
                         searchGroups[source] = SearchGroupState(errorText: message)
                     }
                     isSearching = Self.searchSourceOrder.contains {
