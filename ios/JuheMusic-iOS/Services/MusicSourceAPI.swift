@@ -196,6 +196,25 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 全量加载不绑、不受影响。
     @TaskLocal static var bypassResponseCache = false
 
+    /// v47：三喜欢槽取数「随机参数破服务端边缘缓存」开关
+    /// （TaskLocal）——绑定期内每发喜欢列表请求都附加一个逐发
+    /// 不同的无害参数 `_juhe_ts`（毫秒时间戳）：QQ 加在 JSON
+    /// body 顶层、网易加在 EAPI payload 内（随明文一起加密）、
+    /// 汽水加在 URL query（签名之后附加、不在签名覆盖内），
+    /// 逐平台不破签的考据见 V47-NOTES。缘起：v46 设备实测自动
+    /// 同步在跑、我方缓存已绕、连验追到 +60 秒，QQ 服务端对同
+    /// 一条查询仍回总数 1124（实际 1123）——最像平台边缘按
+    /// URL/请求体把这条查询缓存了，换个参数即换一条缓存键。
+    /// 绑定点：likedOnlyFeed 三槽（与 bypassResponseCache 并
+    /// 绑）+ homeFeed 三喜欢槽（仅绑本开关，全量加载的喜欢取
+    /// 数同样要破缓存；bypass 的绑定范围维持 v46 不动）。
+    @TaskLocal static var bustServerCache = false
+
+    /// v47：破缓存参数值——每发请求构造时现算，逐发不同。
+    static var juheBustTimestamp: String {
+        "\(Int(Date().timeIntervalSince1970 * 1000))"
+    }
+
     init(session: URLSession = DefaultMusicSourceAPI.apiSession, config: SourceConfiguration = .default) {
         self.session = session
         self.config = config
@@ -721,6 +740,14 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             string: "https://interfacepc.music.163.com/eapi" + urlPath
         ) else { return nil }
         let cookies = Self.neteaseJarCookies(session: session)
+        // v47：喜欢取数绑定期给 payload 加逐发不同的 _juhe_ts。
+        // 不破签：EAPI 的 md5 摘要在 NeteaseEAPI.params 内对最终
+        // 明文 JSON 自洽重算，加字段后摘要随之更新；服务端解密
+        // 后只读已知业务键，未知键忽略（考据见 V47-NOTES）。
+        var payload = payload
+        if Self.bustServerCache {
+            payload["_juhe_ts"] = Self.juheBustTimestamp
+        }
         guard let params = NeteaseEAPI.params(
             path: apiPath, payload: payload, headerBusiness: [:],
             deviceId: NeteaseDeviceID.current(),
@@ -1028,7 +1055,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 }
                 group.addTask {
                     let r = await Self.homeAttempt(
-                        { let x = await self.qqLikedSongs(session: qqSession)
+                        { let x = await Self.$bustServerCache
+                              .withValue(true) {
+                                  await self.qqLikedSongs(session: qqSession)
+                              }
                           return (x.songs, x.diagnostic) },
                         isFailed: { songs, diag in
                             songs.isEmpty && !diag.contains("成功") }
@@ -1063,7 +1093,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 }
                 group.addTask {
                     let r = await Self.homeAttempt(
-                        { let x = await self.neteaseLibrary(session: neteaseSession)
+                        { let x = await Self.$bustServerCache
+                              .withValue(true) {
+                                  await self.neteaseLibrary(session: neteaseSession)
+                              }
                           return ((x.likedSongs, x.likedDiagnostic,
                                    x.collectedItems, x.collectedDiagnostic),
                                   x.likedDiagnostic) },
@@ -1091,7 +1124,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             if let qishuiSession {
                 group.addTask {
                     let r = await Self.homeAttempt(
-                        { let x = await self.qishuiLikedSongs(session: qishuiSession)
+                        { let x = await Self.$bustServerCache
+                              .withValue(true) {
+                                  await self.qishuiLikedSongs(session: qishuiSession)
+                              }
                           return (x.songs, x.diagnostic) },
                         isFailed: { songs, diag in
                             songs.isEmpty && !diag.contains("成功") }
@@ -1347,7 +1383,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                     let r = await Self.homeAttempt(
                         { let x = await Self.$bypassResponseCache
                               .withValue(true) {
-                                  await self.qqLikedSongs(session: qqSession)
+                                  await Self.$bustServerCache
+                                      .withValue(true) {
+                                          await self.qqLikedSongs(session: qqSession)
+                                      }
                               }
                           return (x.songs, x.diagnostic) },
                         isFailed: { songs, diag in
@@ -1363,7 +1402,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                     let r = await Self.homeAttempt(
                         { let x = await Self.$bypassResponseCache
                               .withValue(true) {
-                                  await self.neteaseLibrary(session: neteaseSession)
+                                  await Self.$bustServerCache
+                                      .withValue(true) {
+                                          await self.neteaseLibrary(session: neteaseSession)
+                                      }
                               }
                           return ((x.likedSongs, x.likedDiagnostic,
                                    x.collectedItems, x.collectedDiagnostic),
@@ -1382,7 +1424,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                     let r = await Self.homeAttempt(
                         { let x = await Self.$bypassResponseCache
                               .withValue(true) {
-                                  await self.qishuiLikedSongs(session: qishuiSession)
+                                  await Self.$bustServerCache
+                                      .withValue(true) {
+                                          await self.qishuiLikedSongs(session: qishuiSession)
+                                      }
                               }
                           return (x.songs, x.diagnostic) },
                         isFailed: { songs, diag in
@@ -2725,7 +2770,7 @@ enum SourceEndpoints {
         module: String, method: String, param: [String: Any], session: MusicSession
     ) throws -> URLRequest {
         let key = "\(module).\(method)"
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "comm": qqUserDataComm(session: session),
             key: [
                 "module": module,
@@ -2733,6 +2778,13 @@ enum SourceEndpoints {
                 "param": param,
             ] as [String: Any],
         ]
+        // v47：喜欢取数绑定期给 body 顶层加逐发不同的 _juhe_ts
+        // 破服务端边缘缓存。此路不带 g_tk、无签名（鉴权靠
+        // Cookie + comm.authst），分发器只读 comm 与模块键，
+        // 未知顶层键忽略，不破签（考据见 V47-NOTES）。
+        if DefaultMusicSourceAPI.bustServerCache {
+            body["_juhe_ts"] = DefaultMusicSourceAPI.juheBustTimestamp
+        }
         guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") else {
             throw SourceError.notConfigured("无法构造 QQ 用户数据请求")
         }
