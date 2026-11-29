@@ -1334,9 +1334,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return "\(area)失败：\(error.localizedDescription)"
     }
 
-    /// 汽水我喜欢（/me/collection/mixed/ 签名分页，见 QishuiClient）。
-    /// v39（ITEM S1）：诊断行并入客户端的原始回话探针（命中键 /
-    /// 原始条目数 vs 解析数 / 首条键名，只记键名与计数），失败时
+    /// 汽水我喜欢（v42 定版：歌单路——accountPlaylists 找
+    /// base_info.type==1 的喜欢歌单再拉 /playlist/detail/，
+    /// 见 QishuiClient.likedSongs；旧 /me/collection/mixed/ 是
+    /// 同步对账路、本账号 total 0）。诊断行并入客户端探针
+    /// （歌单数 / 原始条目数 vs 解析数，只记计数），失败时
     /// 也带上已记录的请求事实部分。
     private func qishuiLikedSongs(
         session: MusicSession
