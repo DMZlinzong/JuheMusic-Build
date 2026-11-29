@@ -39,6 +39,10 @@ final class PlaybackService: NSObject, ObservableObject {
     @Published private(set) var isLoading = false
     /// v22：最近一次播放尝试的诊断行（取址结果 / 播放器错误），播放页小字展示。
     @Published private(set) var lastDiagnostic: String?
+    /// v32（BUG 1）：最近一次取址/加载失败的显著错误。非 nil 时播放器处于
+    /// 明确失败态（无 item 在播、进度归零、图标为播放态），播放页在标题
+    /// 下方显著展示本文案，不再只有底部诊断小字；下一次 play() 开始时清掉。
+    @Published private(set) var playbackError: String?
     /// v22：当前歌曲实际命中的音质文案（进度条中间的质量标签用，如「极高音质」）。
     @Published private(set) var currentQualityText: String?
 
@@ -54,6 +58,9 @@ final class PlaybackService: NSObject, ObservableObject {
     private var lastSavedPosition: TimeInterval = 0
     private var restoredOnce = false
     private var pendingSeek: TimeInterval?
+    /// v32（BUG 1）：播放代次。每次 play() 自增，resolve/歌词落地前校验 —
+    /// 连点切歌时慢的那次不许覆盖新的（标题/音频/歌词串位的一半成因）。
+    private var playGeneration = 0
     private var cancellables = Set<AnyCancellable>()
 
     init(
@@ -105,24 +112,71 @@ final class PlaybackService: NSObject, ObservableObject {
     // MARK: - 播放控制
 
     /// 播一首歌（解析地址后播放）。`startAt` 为续播进度。
+    /// v32（BUG 1 重写）：v31 及之前的 catch 只复位 isLoading 就返回 —
+    /// playQueue/next/previous 在调 play 前已把 currentSong 改成新歌，
+    /// 旧 item 还在出声、进度照走、isPlaying 仍为 true，于是「标题是
+    /// 新歌、声音是旧歌、图标显示暂停、进度乱跳」的假象全齐。现在：
+    /// - 一进 play 就清空上一首的歌词（切歌/失败都不许留旧词）；
+    /// - resolve 成功才换 item；被更新一次 play 取代的落地直接丢弃；
+    /// - resolve 失败走 enterFailedState：停掉旧 item、进度归零、
+    ///   isPlaying=false、playbackError 显著报错，状态完全自洽。
     func play(song: Song, startAt: TimeInterval = 0) async {
+        playGeneration += 1
+        let generation = playGeneration
         isLoading = true
-        defer { isLoading = false }
+        playbackError = nil
+        lyrics = .empty
         do {
             let session = sessionStore.session(for: song.source)
             let source = try await resolver.resolve(song: song, quality: .auto, session: session)
-            await MainActor.run {
-                self.currentQualityText = source.isFromCache
-                    ? "本地缓存"
-                    : Self.qualityText(for: source.quality)
-                self.startItem(url: source.url, song: song, startAt: startAt)
-            }
-            await loadLyrics(for: song)
+            guard generation == playGeneration else { return }
+            currentQualityText = source.isFromCache
+                ? "本地缓存"
+                : Self.qualityText(for: source.quality)
+            startItem(url: source.url, song: song, startAt: startAt)
+            await loadLyrics(for: song, generation: generation)
         } catch {
-            // 解析失败：不崩溃、不自动跳歌，只停在当前状态；
-            // 调用方（播放页）按 error 显示原因。
+            guard generation == playGeneration else { return }
+            if error is CancellationError {
+                isLoading = false
+                return
+            }
+            enterFailedState(song: song, error: error)
+        }
+        if generation == playGeneration {
             isLoading = false
         }
+    }
+
+    /// v32（BUG 1）：取址失败的收敛态 — 旧 item 必须停掉，不许留
+    /// 「新标题 + 旧声音」的半截状态。currentSong 保持调用方已设定的
+    /// 目标歌（标题与失败提示对得上），但进度归零、图标回播放态、
+    /// 歌词清空（LyricsView 显示「暂无歌词」）、错误显著展示。
+    private func enterFailedState(song: Song, error: Error) {
+        statusObservation?.invalidate()
+        statusObservation = nil
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        isPlaying = false
+        position = 0
+        duration = song.duration
+        lyrics = .empty
+        currentQualityText = nil
+        playbackError = Self.failureMessage(for: error)
+        updateNowPlaying()
+        persistProgress(force: true)
+    }
+
+    /// 失败文案：优先用取址层刚写下的诊断行（带服务端 code 与具体
+    /// 原因，如「条目 code=-110 未登录取不到地址」），没有再退回
+    /// 错误自身描述。
+    private static func failureMessage(for error: Error) -> String {
+        let diagnostic = PlaybackDiagnosticCenter.shared.lastLine
+        if !diagnostic.isEmpty { return diagnostic }
+        if let sourceError = error as? SourceError {
+            return sourceError.errorDescription ?? "播放失败，请重试"
+        }
+        return error.localizedDescription
     }
 
     /// 播一个队列，从指定下标开始。
@@ -142,6 +196,10 @@ final class PlaybackService: NSObject, ObservableObject {
             updateNowPlaying()
             persistProgress(force: true)
         } else {
+            // v32（BUG 1）：失败态/无 item 时不许把 isPlaying 拨成 true —
+            // 没东西可播还显示暂停图标，正是录像里的假象之一。恢复播放
+            // 只能靠重新 play()（点行/上一曲/下一曲都会重新取址）。
+            guard player.currentItem != nil, playbackError == nil else { return }
             player.play()
             isPlaying = true
             updateNowPlaying()
@@ -210,6 +268,10 @@ final class PlaybackService: NSObject, ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.isPlaying = false
+                    // v32（BUG 1）：item 加载失败同样进显著失败态（与
+                    // 取址失败一致），不只写底部诊断小字。
+                    self.playbackError =
+                        "播放器错误（\(song.source.displayName)）：\(message)"
                     PlaybackDiagnosticCenter.shared.record(
                         "播放器错误（\(song.source.displayName)）：\(message)"
                     )
@@ -248,12 +310,18 @@ final class PlaybackService: NSObject, ObservableObject {
         }
     }
 
-    private func loadLyrics(for song: Song) async {
+    /// v32（BUG 1/2）：歌词落地前校验代次与当前歌 — 切歌后慢回来的
+    /// 上一首歌词不许落到新歌头上（串歌的第二成因）。play() 入口已先
+    /// 清空 lyrics，校验不过就保持空（显示「暂无歌词」）。
+    private func loadLyrics(for song: Song, generation: Int) async {
+        let loaded: ParsedLyrics
         if let local = LyricsService.loadLocalLyrics(for: song) {
-            lyrics = local
-            return
+            loaded = local
+        } else {
+            loaded = await LyricsService.fetchLyrics(for: song, using: api)
         }
-        lyrics = await LyricsService.fetchLyrics(for: song, using: api)
+        guard generation == playGeneration, currentSong == song else { return }
+        lyrics = loaded
     }
 
     private func configureAudioSession() {
