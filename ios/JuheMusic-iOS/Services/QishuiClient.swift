@@ -916,7 +916,7 @@ extension QishuiClient {
             album: QishuiJSON.str(albumLink, "name"),
             source: .qishui,
             duration: TimeInterval(QishuiJSON.num(base, "duration_ms")) / 1000,
-            coverURL: cover.isEmpty ? nil : cover,
+            coverURL: cover.isEmpty ? nil : URL(string: cover),
             mediaMid: nil,
             favoriteTime: favoriteTime == 0 ? nil : favoriteTime
         )
