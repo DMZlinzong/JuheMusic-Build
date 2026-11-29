@@ -77,87 +77,72 @@ struct PlayerView: View {
     private let favoriteAPI = DefaultMusicSourceAPI()
 
     var body: some View {
-        // v35（ITEM C，第三轮定因）：GeometryReader 提到最外层——它
-        // 量到的是 fullScreenCover 给的真实视口，而不是任何子视图
-        // 的尺寸。v34 把 GeometryReader 放在 ZStack 里、背景封面图
-        // （resizable+scaledToFill 且无定框）以图片自身像素尺寸
-        // （实测约 786pt = 2×视口 393）把 ZStack 撑大，GeometryReader
-        // 忠实量到 786、硬列宽跟着错：控制行实测宽 742pt 居中溢出
-        // （上一曲中心距屏左仅 12pt、下载/队列钮飞出屏外、滑块轨道
-        // 同宽）。现背景在本层按 geo 尺寸显式定框 + clipped，图片
-        // 再大也撑不动任何东西；列宽 = min(视口, 宽屏 720)。
-        GeometryReader { geo in
-            let columnWidth = min(
-                geo.size.width,
-                horizontalSizeClass == .regular ? 720 : geo.size.width
-            )
-            ZStack {
+        // v35（ITEM C）定因保留：背景封面图（resizable+scaledToFill
+        // 且无定框）会以图片自身像素尺寸（实测约 786pt = 2×视口）
+        // 撑大容器、带歪一切按容器量宽的布局——故背景必须显式定框
+        // + clipped，图片再大也撑不动任何东西。
+        // v37（ITEM Q1）：改标准安全区结构。v36 把 ignoresSafeArea
+        // 加在根层 GeometryReader 本体上，背景是满屏了，但 reader
+        // 撑满全屏后自报 safeAreaInsets 恒为 0，前景按它手算补的
+        // 边距等于没补（顶 +6 / 底 +14），标题/顶栏顶进状态栏与
+        // 灵动岛（15:41 真机截图）。现只有背景层 ignoresSafeArea
+        // 出血满屏，前景回正常布局流，系统安全区自动生效，不再
+        // 手算任何 inset；宽屏 720 限宽改由前景 maxWidth 承担。
+        ZStack {
+            GeometryReader { geo in
                 backgroundView
                     .frame(width: geo.size.width, height: geo.size.height)
                     .clipped()
-                VStack(spacing: 0) {
-                    header
-                    // v32（BUG 1）：取址/加载失败的显著提示 — 标题正下方
-                    // 橙字 + 图标整行展示。v35：去掉 v34 的显式硬宽
-                    // frame（列宽已由根层量准），Text 保持弹性宽在
-                    // 列内换行。
-                    if let playbackError = playback.playbackError {
-                        HStack(alignment: .top, spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                            Text(playbackError)
-                                .multilineTextAlignment(.leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .font(.footnote)
-                        .foregroundStyle(.orange)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 10)
-                    }
-                    // v35（ITEM I）：收藏写失败提示（乐观翻转已回滚）。
-                    if let favoriteNotice {
-                        Text(favoriteNotice)
-                            .font(.footnote)
-                            .foregroundStyle(.orange)
+            }
+            .ignoresSafeArea()
+            VStack(spacing: 0) {
+                header
+                // v32（BUG 1）：取址/加载失败的显著提示 — 标题正下方
+                // 橙字 + 图标整行展示。Text 保持弹性宽在列内换行。
+                if let playbackError = playback.playbackError {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                        Text(playbackError)
                             .multilineTextAlignment(.leading)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.top, 8)
                     }
-                    LyricsView(onDarkBackground: true)
-                        .frame(maxHeight: .infinity)
-                    progressSection
-                        .padding(.top, 10)
-                    transportRow
-                        .padding(.top, 14)
-                    if let diagnostic = playback.lastDiagnostic {
-                        Text(diagnostic)
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.55))
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, 12)
-                    }
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 10)
                 }
-                .padding(.horizontal, 22)
-                // v36（ITEM P1）：根层已 ignoresSafeArea、geo 是真
-                // 全屏尺寸——前景内容改按 geo.safeAreaInsets 补回
-                // 安全区内边距（上 = 状态栏高 + 6，下 = 小横条
-                // 高 + 14），布局位置与 v35 一致，只是不再露白。
-                .padding(.top, geo.safeAreaInsets.top + 6)
-                .padding(.bottom, geo.safeAreaInsets.bottom + 14)
-                .frame(width: columnWidth)
-                .frame(maxWidth: .infinity, alignment: .center)
+                // v35（ITEM I）：收藏写失败提示（乐观翻转已回滚）。
+                if let favoriteNotice {
+                    Text(favoriteNotice)
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 8)
+                }
+                LyricsView(onDarkBackground: true)
+                    .frame(maxHeight: .infinity)
+                progressSection
+                    .padding(.top, 10)
+                transportRow
+                    .padding(.top, 14)
+                if let diagnostic = playback.lastDiagnostic {
+                    Text(diagnostic)
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.55))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 12)
+                }
             }
-            .frame(width: geo.size.width, height: geo.size.height)
+            .padding(.horizontal, 22)
+            .padding(.top, 6)
+            .padding(.bottom, 14)
+            .frame(maxWidth: horizontalSizeClass == .regular ? 720 : .infinity)
         }
-        // v36（ITEM P1）：播放页上下白边定因——GeometryReader 此前
-        // 量到的是安全区内矩形（fullScreenCover 里上下各被让出一
-        // 截），背景封面按该矩形定框铺，矩形外露出 cover 底层白
-        // 色。根层 ignoresSafeArea 后 geo = 真全屏，背景铺满整屏；
-        // 前景仍靠 safeAreaInsets 补回内边距留在安全区内（见上）。
-        .ignoresSafeArea()
         .sheet(isPresented: $showQueue) {
             QueueView()
         }
