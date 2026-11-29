@@ -30,6 +30,7 @@ SWIFT_SOURCES = [
     "JuheMusic-iOS/Services/QueueStore.swift",
     "JuheMusic-iOS/Services/DownloadService.swift",
     "JuheMusic-iOS/Services/RecommendationsService.swift",
+    "JuheMusic-iOS/Services/QishuiClient.swift",
     "JuheMusic-iOS/ViewModels/HomeViewModel.swift",
     "JuheMusic-iOS/Views/HomeView.swift",
     "JuheMusic-iOS/Views/PlayerView.swift",
@@ -38,6 +39,7 @@ SWIFT_SOURCES = [
     "JuheMusic-iOS/Views/DownloadsView.swift",
     "JuheMusic-iOS/Views/SettingsView.swift",
     "JuheMusic-iOS/Views/QRLoginView.swift",
+    "JuheMusic-iOS/Views/NeteaseWebLoginView.swift",
     "JuheMusic-iOS/Views/DownloadOptionsSheet.swift",
 ]
 
@@ -48,7 +50,7 @@ GROUPS = {
     "Views": [p for p in SWIFT_SOURCES if "/Views/" in p],
 }
 
-FRAMEWORKS = ["AVFoundation", "MediaPlayer"]
+FRAMEWORKS = ["AVFoundation", "MediaPlayer", "WebKit"]
 
 
 def uid(seed):
