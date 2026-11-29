@@ -22,6 +22,7 @@
 		ACE1C9EFA0E2CD5805DC7257 /* QueueStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB5C8E68F4962A00889F8A1F /* QueueStore.swift */; };
 		8D3A287FCD407AA1FD07997A /* DownloadService.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0E8F98BAAC8039A457D7DEF /* DownloadService.swift */; };
 		ADDE5F196453F05D3FD58D21 /* RecommendationsService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3ED36C2E299CEE02D6CA9041 /* RecommendationsService.swift */; };
+		77C286ABA4457D14217F8023 /* QishuiClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E7FD0B64B9C99211E23A0F1 /* QishuiClient.swift */; };
 		77145ACF024FBC630FFEB07D /* HomeViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6B6143BF4108260C15A03BD /* HomeViewModel.swift */; };
 		344935CF87489CF95F231E96 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD704D25F9832596F8EE4D54 /* HomeView.swift */; };
 		81B3C2DE9BF62BCCC6EEE42C /* PlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B33690CF5F340D1682EDBF2 /* PlayerView.swift */; };
@@ -52,6 +53,7 @@
 		DB5C8E68F4962A00889F8A1F /* QueueStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueueStore.swift; sourceTree = "<group>"; };
 		D0E8F98BAAC8039A457D7DEF /* DownloadService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadService.swift; sourceTree = "<group>"; };
 		3ED36C2E299CEE02D6CA9041 /* RecommendationsService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecommendationsService.swift; sourceTree = "<group>"; };
+		5E7FD0B64B9C99211E23A0F1 /* QishuiClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QishuiClient.swift; sourceTree = "<group>"; };
 		A6B6143BF4108260C15A03BD /* HomeViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeViewModel.swift; sourceTree = "<group>"; };
 		BD704D25F9832596F8EE4D54 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
 		1B33690CF5F340D1682EDBF2 /* PlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerView.swift; sourceTree = "<group>"; };
@@ -106,6 +108,7 @@
 				DB5C8E68F4962A00889F8A1F /* QueueStore.swift */,
 				D0E8F98BAAC8039A457D7DEF /* DownloadService.swift */,
 				3ED36C2E299CEE02D6CA9041 /* RecommendationsService.swift */,
+				5E7FD0B64B9C99211E23A0F1 /* QishuiClient.swift */,
 			);
 			name = Services;
 			path = Services;
@@ -259,6 +262,7 @@
 				ACE1C9EFA0E2CD5805DC7257 /* QueueStore.swift in Sources */,
 				8D3A287FCD407AA1FD07997A /* DownloadService.swift in Sources */,
 				ADDE5F196453F05D3FD58D21 /* RecommendationsService.swift in Sources */,
+				77C286ABA4457D14217F8023 /* QishuiClient.swift in Sources */,
 				77145ACF024FBC630FFEB07D /* HomeViewModel.swift in Sources */,
 				344935CF87489CF95F231E96 /* HomeView.swift in Sources */,
 				81B3C2DE9BF62BCCC6EEE42C /* PlayerView.swift in Sources */,
