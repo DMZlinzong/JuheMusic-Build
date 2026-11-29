@@ -84,6 +84,10 @@ struct PlayerView: View {
                         .font(.caption2)
                         .foregroundStyle(.white.opacity(0.55))
                         .multilineTextAlignment(.center)
+                        // v31：诊断含长地址/长串，强制在列宽内换行，
+                        // 不许按理想宽度把内容列撑出屏幕（见 LyricsView 定因）。
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity)
                         .padding(.top, 12)
                 }
             }
