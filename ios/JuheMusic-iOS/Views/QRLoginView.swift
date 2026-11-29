@@ -15,7 +15,10 @@ struct QRLoginView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 20) {
-                Text("用\(loginService.source.displayName) App 扫码登录")
+                // v28：汽水的码是给抖音 App 扫的（抖音 OAuth），标题不能写汽水 App。
+                Text(loginService.source == .qishui
+                     ? "用抖音 App 扫码登录汽水音乐"
+                     : "用\(loginService.source.displayName) App 扫码登录")
                     .font(.headline)
                 // v23（工作流 G）：网易登录路径明示。扫码时网易云里提示
                 // 的登录设备类型也随路径不同，用户据此分辨当前是哪条路。
@@ -48,6 +51,13 @@ struct QRLoginView: View {
                         Text(loginService.qqShowingPtlogin
                              ? "这是 QQ 扫码（旧）：请用 QQ App 扫一扫确认；QQ 音乐扫它会跳转到下载页。QQ 音乐码获取失败时才会显示这张码。"
                              : "这是 QQ 音乐 App 的码：用 QQ 音乐扫一扫扫它；二维码过期会自动换一张，不用着急；同一手机点“保存二维码并打开 QQ 音乐 App”，在 QQ 音乐的扫一扫里选相册里的二维码确认；也可以用另一台设备的 QQ 音乐扫一扫扫这个二维码。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    } else if loginService.source == .qishui {
+                        // v28：汽水走抖音 OAuth——扫码后要在抖音里点「确认授权」，
+                        // 不是登录确认页；文案按抖音的实际交互写。
+                        Text("请使用抖音 App 扫描并确认授权。同一手机点“保存二维码并打开抖音 App”，在抖音的扫一扫里选相册里的二维码确认授权；也可以用另一台设备的抖音扫一扫扫这个二维码。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -85,9 +95,14 @@ struct QRLoginView: View {
                             loginService.saveQRAndOpenQQMusicApp()
                         }
                         .buttonStyle(.borderedProminent)
-                    } else if loginService.source != .qq {
+                    } else if loginService.source == .netease {
                         Button("保存二维码并打开网易云 App") {
                             loginService.saveQRAndOpenNeteaseApp()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    } else if loginService.source == .qishui {
+                        Button("保存二维码并打开抖音 App") {
+                            loginService.saveQRAndOpenDouyinApp()
                         }
                         .buttonStyle(.borderedProminent)
                     }
@@ -129,6 +144,15 @@ struct QRLoginView: View {
                 if loginService.source == .netease,
                    !loginService.neteasePathAttempts.isEmpty {
                     Text(loginService.neteasePathAttempts)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                // v28 诊断：汽水 guard 自检结论 + 过期提示——guard 是
+                // 手工 DER 移植，自检失败要在扫码页直接看得见。
+                if loginService.source == .qishui,
+                   !loginService.qishuiDiagnostic.isEmpty {
+                    Text(loginService.qishuiDiagnostic)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
