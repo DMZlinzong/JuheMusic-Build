@@ -189,6 +189,16 @@ struct HomeView: View {
                         }
                     }
                 }
+                // v25（审计 E）：歌单拉空提示就地显示在被点的
+                // 「推荐歌单」分区正下方——用户点卡片时视线就在这里。
+                // v24 把它放在整页最底部（所有分区与诊断行之下），
+                // 实际等于不可见。
+                if section.title == "推荐歌单",
+                   let notice = viewModel.playlistNotice {
+                    Text(notice)
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
             }
             // v21 诊断：QQ 每日推荐/我喜欢的逐项成败（含服务端 code）小字显示，
             // 失败时截图这一行就能定位，不再静默兜底。
@@ -196,12 +206,6 @@ struct HomeView: View {
                 Text(diagnostic)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-            }
-            // v24：点开推荐歌单拉空时的提示（原先静默返回、点击像装死）。
-            if let notice = viewModel.playlistNotice {
-                Text(notice)
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
             }
         }
     }
