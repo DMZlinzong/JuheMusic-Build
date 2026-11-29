@@ -66,6 +66,17 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
     /// filename = prefix + songmid + mediaMid + "." + ext（smali 核实）。
     /// 网易歌曲没有这个字段，为 nil。
     var mediaMid: String? = nil
+    /// v35（ITEM I）：QQ 歌曲的数字 id 与 type（搜索/DissInfo 条目的
+    /// id/type 字段）——收藏写接口（PlaylistDetailWrite 的 v_songInfo）
+    /// 要数字 songId + songType，而 Song.id 存的是 songmid，两者不同，
+    /// 解析时顺手留下。旧数据解码为 nil，此时 QQ 收藏会明示缺 id。
+    var qqNumericId: Int64? = nil
+    var qqSongType: Int? = nil
+    /// v35（ITEM K）：显示用来源覆盖标签（如「网易云盘」）——云盘歌
+    /// 本体仍是网易源（取址走网易正路），只在合并列表里把来源标成
+    /// 网易云盘。nil 时按 source.displayName 显示。
+    var sourceLabel: String? = nil
+
     /// v28：收藏时间（epoch 毫秒），首页合并收藏按它交错排序（新在前）。
     /// 取数对标安卓 FavoriteTimeKt：从条目及其包裹对象里按
     /// collect_time / collect_timestamp / collected_at / added_at /
