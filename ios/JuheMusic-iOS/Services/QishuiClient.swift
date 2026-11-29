@@ -378,7 +378,10 @@ enum QishuiGuard {
 
 enum QishuiError: LocalizedError {
     /// 服务端明确的登录失效码（28000011/28000015/28000016/10007）。
-    case loginExpired
+    /// v37（ITEM Q2）：关联值带服务端原始 err code + message 摘要——
+    /// 此前抛错时把 code 丢了，上层一律映射成「登录失效」一句，
+    /// 真因（到底哪个码、服务端原文说什么）全被吞掉，无从定因。
+    case loginExpired(String)
     /// client_token 换证失败（多半是存着的 ticket 已被服务端作废）。
     case tokenExchangeFailed(String)
     /// v34（ITEM 4）：err 28001003 access_token 无效——可恢复错误：
@@ -391,7 +394,10 @@ enum QishuiError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .loginExpired: return "汽水音乐登录失效，请重新登录"
+        case .loginExpired(let detail):
+            return detail.isEmpty
+                ? "汽水音乐登录失效，请重新登录"
+                : "汽水音乐登录失效，请重新登录（\(detail)）"
         case .tokenExchangeFailed(let detail):
             return "汽水登录已过期，请重新扫码（换证失败：\(detail)）"
         case .accessTokenInvalid: return "汽水音乐 access_token 无效"
@@ -668,7 +674,12 @@ final class QishuiClient: ObservableObject {
         if err != 0 {
             if err == 28000011 || err == 28000015 || err == 28000016 || err == 10007 {
                 markTicketExpired()
-                throw QishuiError.loginExpired
+                // v37（ITEM Q2）：带上原始 err code + 服务端 message
+                // 摘要，别再把真因吞成一句泛化「登录失效」。
+                let summary = Self.serverMessageSummary(data: data)
+                throw QishuiError.loginExpired(
+                    "err \(err)" + (summary.isEmpty ? "" : "：\(summary)")
+                )
             }
             // v34（ITEM 4）：28001003 = access_token 无效，先不判死——
             // 抛给 platform() 作废旧 client_token、重换并重试一次。
@@ -735,7 +746,7 @@ final class QishuiClient: ObservableObject {
             // 登录失效（.loginExpired，http() 已置位）才按票据作废处理；
             // 网络抖动/服务端泛错误原样抛、不动过期标记，免得一次抖动
             // 就把好票据误报成「登录已过期」。
-            if record != nil, case .loginExpired = error {
+            if record != nil, case .loginExpired(_) = error {
                 throw QishuiError.tokenExchangeFailed(error.localizedDescription)
             }
             throw error
@@ -756,7 +767,14 @@ final class QishuiClient: ObservableObject {
         guard let key = QishuiGuard.privateKey(fromPKCS8Base64: record.key) else {
             throw QishuiError.server("汽水音乐本地凭证损坏，请重新扫码登录")
         }
-        let timestamp = Int(Date().timeIntervalSince1970)
+        // v37（ITEM Q2 定因）：时间戳必须是**毫秒**——安卓 guard()
+        // 用 System.currentTimeMillis() 原值拼签名串与 client-data
+        // 的 timestamp（smali 实证，无除法）。iOS 此前用秒：签名串与
+        // client-data 自洽（验签能过），但数据面（/media/mget/）
+        // 按毫秒判时间戳新鲜度，秒值被读成 1970 年 → 判登录失效；
+        // /me/ 一类端点不查新鲜度，所以喜欢能拉、歌播不了。注意
+        // commonParams 的 _timestamp 安卓是除 1000 的秒，不要混。
+        let timestamp = Int(Date().timeIntervalSince1970 * 1000)
         let content = "ticket=\(record.ticket)"
             + "&path=/api/luna/v1/platform\(path)"
             + "&timestamp=\(timestamp)"
@@ -817,7 +835,9 @@ final class QishuiClient: ObservableObject {
                 )
             } catch QishuiError.accessTokenInvalid {
                 markTicketExpired()
-                throw QishuiError.loginExpired
+                throw QishuiError.loginExpired(
+                    "err 28001003：access_token 无效（换证重试后仍失败）"
+                )
             }
         }
     }
@@ -1242,11 +1262,44 @@ extension QishuiClient {
 
     /// 取播放直链：优先实体内嵌的 video_model 候选，其次 url_player_info
     /// 二跳（Result.Data.PlayInfoList）；所有候选必须过可信域名 + 未加密校验。
+    /// v37（ITEM Q2）：对齐安卓 source() 的双路取址——安卓是
+    /// listOf(true, false) 循环：先签名（登录）路取实体+解析，
+    /// 请求失败或响应异常就换未签名（公开，client_token）路再来
+    /// 一次，两路都败才算失败（错误收集成「登录：…；公开：…」）。
+    /// iOS 此前只有签名一路：签名被服务端拒（回登录失效码）就
+    /// 直接判死、报「登录失效」，而 mget 实体本身公开路可读
+    /// （歌词路一直是未签名 mget 且正常）——这就是「新登录、能
+    /// 搜、喜欢能拉、唯独播不了」的最后一环。现两路都试：公开
+    /// 路救回时清掉签名路误置的 ticketExpired 标记；两路全败抛
+    /// 合并错误（两路原文都在，含原始 err code，可直接定因）。
     func resolvePlayURL(song: Song, record: QishuiRecord?) async throws -> String {
         guard let record, record.isUsable else {
             throw QishuiError.server("汽水音乐需要登录后播放，请先扫码登录")
         }
-        let entity = try await trackEntity(id: song.id, record: record, signed: true)
+        var failures: [String] = []
+        for signed in [true, false] {
+            do {
+                let url = try await resolvePlayURLOnce(
+                    song: song, record: record, signed: signed
+                )
+                if !signed { clearTicketExpired() }
+                return url
+            } catch {
+                failures.append(
+                    "\(signed ? "登录" : "公开")：\(error.localizedDescription)"
+                )
+            }
+        }
+        throw QishuiError.server(
+            "汽水音乐取址失败（\(failures.joined(separator: "；"))）"
+        )
+    }
+
+    /// 单路取址（签名与否由 signed 决定），逻辑与旧 resolvePlayURL 一致。
+    private func resolvePlayURLOnce(
+        song: Song, record: QishuiRecord, signed: Bool
+    ) async throws -> String {
+        let entity = try await trackEntity(id: song.id, record: record, signed: signed)
         let playerInfo = QishuiJSON.obj(entity, "player_info")
         let full = QishuiJSON.obj(playerInfo, "full")
         let modelInfo = QishuiJSON.obj(full, "video_model_info")
