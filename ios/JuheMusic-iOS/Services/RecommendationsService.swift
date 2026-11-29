@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// 歌单引用（v23 工作流 D）：推荐歌单区的项指向一个平台歌单，
 /// 点开时再拉歌单内歌曲打开歌单页。v28：加 Codable（首页缓存落盘用）。
@@ -194,6 +195,14 @@ final class RecommendationsService: ObservableObject {
     /// 5 首（实际 4 首）——v45 的 +15 秒单发兜底也没接住，平台
     /// 列表陈旧期有时超过 15 秒，故阶梯尾巴拉到 60 秒。
     private static let favoritesBurstDelays: [TimeInterval] = [3, 5, 7, 15, 30]
+    /// v47：前台心跳追验——连验阶梯走完键集仍未变时，只要 App
+    /// 还在前台就每 30 秒再验一发，最长追 5 分钟（心跳阶段自
+    /// 身的上限，从第一发心跳排程起算）。停机条件：键集变化 /
+    /// App 退后台（心跳步入口查 applicationState）/ 全量 load
+    /// 开始（令牌作废）/ 5 分钟到点，任一即停；每步只排一发
+    /// 后继、停后无残留任务，不泄漏。
+    private static let favoritesHeartbeatInterval: TimeInterval = 30
+    private static let favoritesHeartbeatLimit: TimeInterval = 300
 
     init() {
         // 启动即渲染缓存：用当前会话算账号键，键对得上就把落盘的
@@ -461,10 +470,19 @@ final class RecommendationsService: ObservableObject {
     /// burstSeries：期间发生全量 load 或新的前台触发，令牌
     /// 作废、旧连验整轮终止；连验步醒来见 load 在途同样在
     /// 让路处终止本轮（不续排）。
+    /// v47 心跳追验：阶梯走完（burstStep 到延迟表长）键集仍未
+    /// 变时转入心跳阶段——burstStep 停在表长、每 30 秒再验一
+    /// 发（heartbeatStartedAt 记心跳阶段起点，最长追 5 分钟）。
+    /// 心跳步入口先查 applicationState，非 .active 即整轮终止
+    /// （退后台必停）；其余停机条件与连验同（键集变 / 令牌作废
+    /// / load 让路 / 到点）。另：每发取数完成（不论是否发布、
+    /// 键集是否变化）都刷新诊断里的「最近校验」时间，用户能
+    /// 看见它在追、不是死了。
     func revalidateFavoritesIfStale(
         api: MusicSourceAPI, qqSession: MusicSession?,
         neteaseSession: MusicSession?, qishuiSession: MusicSession?,
-        burstStep: Int = 0, burstSeries: Int = 0
+        burstStep: Int = 0, burstSeries: Int = 0,
+        heartbeatStartedAt: Date? = nil
     ) async {
         let key = Self.accountKey(
             qq: qqSession, netease: neteaseSession, qishui: qishuiSession
@@ -489,6 +507,7 @@ final class RecommendationsService: ObservableObject {
              loadInFlight: loadInFlight,
              burstSeries: series,
              burstAlive: alive,
+             appActive: UIApplication.shared.applicationState == .active,
              preKeys: Set(
                  (sections.first { $0.title == "收藏歌曲" }?.allSongs ?? [])
                      .filter { $0.sourceLabel == nil }
@@ -498,6 +517,11 @@ final class RecommendationsService: ObservableObject {
         // v46：连验步令牌已作废（期间有全量 load 或新的前台
         // 触发）→ 整轮终止；尤其不得走下面 fallback 的全量 load。
         if !state.burstAlive { return }
+        // v47：心跳步（heartbeatStartedAt 非空）醒来时 App 已
+        // 不在前台 → 整轮终止，不再续排——退后台必停。睡眠期
+        // 间回过前台的情形由 scenePhase 的新一轮前台触发领新
+        // 令牌、本步会在上面令牌关先死，不会双跑。
+        if heartbeatStartedAt != nil, !state.appActive { return }
         // v45：全量 load 在途 → 让路。它发布时即完成一次收藏同步
         // 并按其来源（手动下拉/自动）盖戳；此处若领新一代，只会
         // 把它的发布资格作废、再由本重验盖「自动」戳——正是 v44
@@ -542,14 +566,15 @@ final class RecommendationsService: ObservableObject {
             qqSession: qqSession, neteaseSession: neteaseSession,
             qishuiSession: qishuiSession, cloudSongs: cloudSnapshot
         )
-        let keysUnchanged = await MainActor.run { () -> Bool in
+        let outcome = await MainActor.run {
+            () -> (published: Bool, keysUnchanged: Bool) in
             favoritesRevalidationInFlight = false
             guard generation == self.loadGeneration,
                   !Task.isCancelled,
                   result.anySuccess,
                   let index = self.sections.firstIndex(
                       where: { $0.title == "收藏歌曲" }
-                  ) else { return false }
+                  ) else { return (published: false, keysUnchanged: false) }
             self.sections[index] = result.section
             FavoritesState.shared.replace(result.section.allSongs ?? [])
             // v44：合并新喜欢段后盖「收藏同步 HH:mm:ss 自动」戳。
@@ -561,6 +586,13 @@ final class RecommendationsService: ObservableObject {
                 at: Date(), source: "自动"
             )
             self.lastFavoritesSyncAt = Date()
+            // v47：本发校验完成时间一并盖进诊断（落盘版也带），
+            // 与「收藏同步」戳并列——键集没变时同步戳也会更新，
+            // 但全槽失败等未发布情形靠下面 outcome.published
+            // 为假的补盖，两路合起来保证每发取数都留时间。
+            self.lastDiagnostic = Self.stampingLastCheck(
+                into: self.lastDiagnostic ?? "", at: Date()
+            )
             HomeFeedCacheStore.save(
                 sections: self.sections,
                 diagnostic: self.lastDiagnostic ?? "",
@@ -574,15 +606,30 @@ final class RecommendationsService: ObservableObject {
                     .filter { $0.sourceLabel == nil }
                     .map { "\($0.source.rawValue)|\($0.id)" }
             )
-            return postKeys == state.preKeys
+            return (published: true,
+                    keysUnchanged: postKeys == state.preKeys)
         }
+        // v47：取数完成但未发布（全槽失败 / 被新一代取代 /
+        // 被取消）→ 发布块没盖成「最近校验」，在此补盖——每发
+        // 真正打过网络的重验都在诊断里留完成时间。未发布即
+        // 不续排（与 v46 同口径：连验只在成功发布且键集未变
+        // 时继续）。
+        if !outcome.published {
+            await MainActor.run {
+                self.lastDiagnostic = Self.stampingLastCheck(
+                    into: self.lastDiagnostic ?? "", at: Date()
+                )
+            }
+            return
+        }
+        guard outcome.keysUnchanged else { return }
+        let series = state.burstSeries
         // v46 短促连验续排：键集未变且阶梯未走完（burstStep
         // 0…4 对应延迟表 3/5/7/15/30 秒，累计 ≈+3/+8/+15/
         // +30/+60 秒、最多 5 发）→ 排下一发，携本轮令牌；下一
         // 发入口会核对令牌与 load 在途，作废/让路即整轮终止。
-        if keysUnchanged, burstStep < Self.favoritesBurstDelays.count {
+        if burstStep < Self.favoritesBurstDelays.count {
             let delay = Self.favoritesBurstDelays[burstStep]
-            let series = state.burstSeries
             Task { [weak self] in
                 try? await Task.sleep(
                     nanoseconds: UInt64(delay * 1_000_000_000)
@@ -594,6 +641,30 @@ final class RecommendationsService: ObservableObject {
                     burstStep: burstStep + 1, burstSeries: series
                 )
             }
+            return
+        }
+        // v47 心跳追验：阶梯走完键集仍未变 → 每 30 秒再验一
+        // 发，burstStep 停在延迟表长、靠 heartbeatStartedAt
+        // 记心跳阶段起点；满 5 分钟即停。下一发入口先查令牌
+        // 与前台状态（退后台必停），并沿用 load 让路；键集
+        // 一变在上面 guard 处自然终止。每步只排一发后继，
+        // 任一停机条件命中后链条断开、无残留任务。
+        let heartbeatStart = heartbeatStartedAt ?? Date()
+        guard Date().timeIntervalSince(heartbeatStart)
+                < Self.favoritesHeartbeatLimit else { return }
+        Task { [weak self] in
+            try? await Task.sleep(
+                nanoseconds: UInt64(
+                    Self.favoritesHeartbeatInterval * 1_000_000_000
+                )
+            )
+            await self?.revalidateFavoritesIfStale(
+                api: api, qqSession: qqSession,
+                neteaseSession: neteaseSession,
+                qishuiSession: qishuiSession,
+                burstStep: burstStep, burstSeries: series,
+                heartbeatStartedAt: heartbeatStart
+            )
         }
     }
 
@@ -612,6 +683,25 @@ final class RecommendationsService: ObservableObject {
             .split(separator: "；", omittingEmptySubsequences: true)
             .map(String.init)
             .filter { !$0.hasPrefix("收藏同步 ") }
+        segments.append(stamp)
+        return segments.joined(separator: "；")
+    }
+
+    /// v47：给诊断串盖「最近校验 HH:mm:ss」戳——最近一次前台
+    /// 重验取数完成的时刻，不论那一发有没有发布、键集有没有
+    /// 变化。旧戳整段摘除后在末尾追加新戳，永不累积；与
+    /// 「收藏同步」戳互不干扰（各自只摘自己前缀的段）。用户
+    /// 看页脚即可确认心跳追验还活着、在按 30 秒节奏推进。
+    private static func stampingLastCheck(
+        into diagnostic: String, at date: Date
+    ) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        let stamp = "最近校验 \(formatter.string(from: date))"
+        var segments = diagnostic
+            .split(separator: "；", omittingEmptySubsequences: true)
+            .map(String.init)
+            .filter { !$0.hasPrefix("最近校验 ") }
         segments.append(stamp)
         return segments.joined(separator: "；")
     }
