@@ -300,6 +300,18 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         let midLabel = song.mediaMid == nil
             ? "无mediaMid,用songmid"
             : (midIsValid ? "mediaMid" : "mediaMid非法,用songmid")
+        // v24（V24-AUDIT A.5）：身份与 mid 拆开打印——authst 只报有/无
+        // 与长度（值不进诊断），直存字段为空时明示「authst缺失」；
+        // songmid、mediaMid 及其来源分开列，下次截图即可在审计
+        // A.4-1（authst 缺失）与 A.4-2（mid 对错位）之间一锤定音。
+        let authstLabel: String
+        if let storedKey = session?.qqMusicKey, !storedKey.isEmpty {
+            authstLabel = "authst=有（长\(storedKey.count)）"
+        } else {
+            authstLabel = "authst缺失"
+        }
+        let midDetail = "songmid=\(song.id) mediaMid=\(song.mediaMid ?? "无")"
+            + "（\(midLabel)） \(authstLabel)"
         var attempts: [String] = []
         var lastTopCode: Int?
         for candidate in Self.qqCandidates(quality: quality, allowDolby: allowDolby) {
@@ -378,7 +390,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                let url = URL(string: urlString) {
                 PlaybackDiagnosticCenter.shared.record(
                     "QQ音乐 取址 code=\(lastTopCode ?? 0) 成功：\(filename)"
-                    + "（mid=\(midLabel)）result=\(result) purl长=\(part.count)"
+                    + "（\(midDetail)）result=\(result) purl长=\(part.count)"
                     + " host=\(url.host ?? "?")"
                 )
                 return AudioSource(
@@ -390,7 +402,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             attempts.append("\(filename):result=\(result) purl长=\(part.count) 探测全404")
         }
         PlaybackDiagnosticCenter.shared.record(
-            "QQ音乐 取址 code=\(lastTopCode ?? -1) 未取到地址（mid=\(midLabel)）："
+            "QQ音乐 取址 code=\(lastTopCode ?? -1) 未取到地址（\(midDetail)）："
             + attempts.joined(separator: "；")
         )
         throw SourceError.noURLReturned
@@ -705,6 +717,16 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
             return collected
         case .netease:
+            // v24（工作流 C，审计 C.2/C.4-1）：详情改走官方 EAPI 游客
+            // 直连（与工作流 B 匿名取址同通道，歌单详情是公开端点）。
+            // v23 走中继 ncm/playlist/detail，该路由要登录态——本机未
+            // 登录时必 401 返回空，正是推荐歌单点不开的根因。EAPI 拉空
+            // 且有会话时才回落中继（中继仅作有会话备选）。
+            if let songs = await neteaseEAPIPlaylistSongs(id: ref.id),
+               !songs.isEmpty {
+                return songs
+            }
+            guard let neteaseSession else { return [] }
             guard let json = await neteaseRelayJSON(
                 path: "ncm/playlist/detail",
                 query: ["id": ref.id], session: neteaseSession
@@ -714,6 +736,40 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
             return tracks.compactMap { Song(from: $0, source: .netease) }
         }
+    }
+
+    /// v24：网易歌单详情官方 EAPI 直连（游客 deviceId、无登录 Cookie）：
+    /// POST /api/v6/playlist/detail，payload {id, n: 100000, s: 8}，
+    /// 构造与 neteaseAnonymousResolve 同款（interfacepc + EAPI 密文 +
+    /// 桌面指纹头）。响应 {code: 200, playlist: {tracks: [...]}} 与中继
+    /// 同形状，Song 解析不变。任何一步失败返回 nil，调用方决定回落。
+    private func neteaseEAPIPlaylistSongs(id: String) async -> [Song]? {
+        let apiPath = "/api/v6/playlist/detail"
+        let payload: [String: Any] = ["id": id, "n": 100000, "s": 8]
+        guard let params = NeteaseEAPI.params(
+            path: apiPath, payload: payload, headerBusiness: [:],
+            deviceId: NeteaseDeviceID.current(),
+            requestId: "\(Int(Date().timeIntervalSince1970 * 1000))_\(Int.random(in: 1000...9999))"
+        ) else { return nil }
+        var request = URLRequest(
+            url: URL(string: "https://interfacepc.music.163.com/eapi/v6/playlist/detail")!
+        )
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        request.setValue(NeteaseEAPI.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+        request.httpBody = "params=\(params)".data(using: .utf8)
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (json["code"] as? Int) == 200,
+              let playlist = json["playlist"] as? [String: Any],
+              let tracks = playlist["tracks"] as? [[String: Any]] else {
+            return nil
+        }
+        return tracks.compactMap { Song(from: $0, source: .netease) }
     }
 
     /// QQ 推荐歌单（安卓 recommendedPlaylists 原样）：cgi
@@ -1162,7 +1218,8 @@ enum SourceEndpoints {
     static func qqResolveRequest(
         song: Song, filename: String, session: MusicSession?
     ) throws -> URLRequest {
-        let uin = session?.accountID ?? "0"
+        // v24：uin 优先登录落点直存字段 qqUin，退回 accountID。
+        let uin = session?.qqUin ?? session?.accountID ?? "0"
         let body: [String: Any] = [
             "comm": qqVkeyComm(session: session),
             "music.vkey.GetVkey.UrlGetVkey": [
@@ -1201,7 +1258,10 @@ enum SourceEndpoints {
     static func qqVkeyComm(session: MusicSession?) -> [String: Any] {
         var comm: [String: Any]
         if let session {
-            comm = qqUserDataComm(session: session)
+            // v24：authst 只从直存字段 session.qqMusicKey 构造（见
+            // qqUserDataComm(session:musicKey:) 注释）；字段为空即不带
+            // authst，播放诊断会明示「authst缺失」，不再静默匿名化。
+            comm = qqUserDataComm(session: session, musicKey: session.qqMusicKey)
         } else {
             comm = [
                 "ct": 11, "cv": 7658, "v": 7658,
@@ -1304,6 +1364,17 @@ enum SourceEndpoints {
     /// 缺了会被当成未登录（v20 之前 iOS 根本没有这组 comm，是每日推荐/我喜欢
     /// 加载不出来的根因之一）。
     static func qqUserDataComm(session: MusicSession) -> [String: Any] {
+        // 用户数据路径（qqCGIRequest）：musickey 沿 v21 的 Cookie 反解，
+        // 行为不变（每日推荐/我喜欢已真机验证可用）。
+        qqUserDataComm(session: session, musicKey: qqMusicKey(from: session))
+    }
+
+    /// musicKey 显式传入版。v24：vkey 路径（qqVkeyComm）只传登录落点
+    /// 直存字段 session.qqMusicKey——反解失败会静默丢 authst，是全候选
+    /// result=101404 的头号嫌疑（V24-AUDIT A.4-1），vkey 不再走反解。
+    static func qqUserDataComm(
+        session: MusicSession, musicKey: String?
+    ) -> [String: Any] {
         var comm: [String: Any] = [
             "ct": 11,
             "cv": 7658,
@@ -1317,7 +1388,7 @@ enum SourceEndpoints {
         ]
         // 安卓：凭证有效（有 musicid + musickey）时才加 qq / authst / tmeLoginType。
         if !session.accountID.isEmpty, session.accountID != "0",
-           let musicKey = qqMusicKey(from: session) {
+           let musicKey, !musicKey.isEmpty {
             comm["qq"] = session.accountID
             comm["authst"] = musicKey
             if let loginType = qqLoginType(from: session) {
@@ -1359,6 +1430,9 @@ enum SourceEndpoints {
     }
 
     /// 从会话 Cookie 串里取 musickey（qm_keyst 优先，退 qqmusic_key）。
+    /// v24：仅用户数据 comm（qqUserDataComm 无参版）还在用；vkey 的
+    /// authst 已改直存字段 session.qqMusicKey，禁止从这里取（反解失败
+    /// 静默丢 authst 是 101404 头号嫌疑，见 V24-AUDIT A.4-1）。
     private static func qqMusicKey(from session: MusicSession) -> String? {
         qqCookieValue("qm_keyst", from: session) ?? qqCookieValue("qqmusic_key", from: session)
     }
