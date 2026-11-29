@@ -396,38 +396,22 @@ struct HomeView: View {
         }
     }
 
-    /// v27：收藏歌曲直列——分区头（标题 + 「全部 >」，与其它区一致，
-    /// 打开完整收藏页）+ 未登录占位行（原样保留）+ 前 20 首歌行。
+    /// v27：收藏歌曲直列 + 未登录占位行（原样保留）。
     /// 点行以合并收藏为队列、从该首开始播（与歌单页点行一致）。
-    /// v28：列表上方工具行加「定位正在播放」——按 source+id 在完整
-    /// 合并列表里找当前曲：在首页直列范围内（前 20 首）就滚动到
-    /// 该行并短暂高亮；收藏了但排在 20 首之外、或根本不在收藏里，
-    /// 都给小字提示，不无反应。
+    /// v28：列表上方工具行加「定位正在播放」。
+    /// v32（用户 11-29 12:34 追加）：改**全量内联显示** — 不再只预览
+    /// 前 20 首、其余收进「全部 >」二级页：合并收藏完整列表直接铺在
+    /// 首页，行走 LazyVStack 懒加载（一千多首不一次性全实例化）；
+    /// 「全部 >」入口删除；原分区标题行整行删掉 — 英雄区「全部喜欢」
+    /// 已是本区标题，且合并列表不该挂任何单个平台名（真机截图里标题
+    /// 曾挂着单个平台名、底下却是别平台的歌，名不副实）。
+    /// 「定位正在播放」在全量列表上继续可用（任意位置都滚得到）。
     private func favoritesListBlock(
         section: RecommendationSection, songs: [Song], proxy: ScrollViewProxy
     ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(section.title)
-                    .font(.headline)
-                Spacer()
-                if !songs.isEmpty {
-                    Button {
-                        playlistRoute = PlaylistRoute(
-                            title: section.title, songs: songs
-                        )
-                    } label: {
-                        HStack(spacing: 2) {
-                            Text("全部")
-                            Image(systemName: "chevron.right")
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            // v28 工具行：定位正在播放 + 未找到提示。
+            // v32：工具行只剩「定位正在播放」+ 未找到提示（标题与
+            // 「全部 >」已随全量内联一并删除，见上方注释）。
             HStack(spacing: 10) {
                 Button {
                     locateCurrentFavorite(songs: songs, proxy: proxy)
@@ -449,35 +433,37 @@ struct HomeView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
-            ForEach(Array(songs.prefix(20).enumerated()), id: \.element.id) { pair in
-                FavoriteSongRow(
-                    song: pair.element,
-                    isPlaying: playback.currentSong == pair.element
-                ) {
-                    Task { await playback.playQueue(songs, startingAt: pair.offset) }
+            // v32：全量渲染走 LazyVStack — 行身份与滚动锚点都用下标
+            // （唯一且稳定，合并列表里同 id 重复条目也不会撞身份）。
+            LazyVStack(alignment: .leading, spacing: 12) {
+                ForEach(Array(songs.enumerated()), id: \.offset) { pair in
+                    FavoriteSongRow(
+                        song: pair.element,
+                        isPlaying: playback.currentSong == pair.element
+                    ) {
+                        Task { await playback.playQueue(songs, startingAt: pair.offset) }
+                    }
+                    .id(pair.offset)
+                    .background(
+                        highlightedFavoriteIndex == pair.offset
+                            ? Color.accentColor.opacity(0.18)
+                            : Color.clear
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
-                .id(pair.offset)
-                .background(
-                    highlightedFavoriteIndex == pair.offset
-                        ? Color.accentColor.opacity(0.18)
-                        : Color.clear
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 10))
             }
         }
     }
 
     /// 首页收藏列表的定位逻辑（v28）：当前曲按 source+id 匹配。
+    /// v32：列表已全量内联，任意下标都直接滚动+高亮，不再有
+    /// 「在 20 首之外、去完整列表定位」的分支。
     private func locateCurrentFavorite(songs: [Song], proxy: ScrollViewProxy) {
         guard let current = playback.currentSong,
               let index = songs.firstIndex(where: {
                   $0.source == current.source && $0.id == current.id
               }) else {
             showFavoriteLocateHint("当前歌曲不在收藏列表")
-            return
-        }
-        guard index < 20 else {
-            showFavoriteLocateHint("当前歌曲在收藏里，点「全部」打开完整列表定位")
             return
         }
         favoriteLocateHint = nil
