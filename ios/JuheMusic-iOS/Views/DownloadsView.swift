@@ -9,10 +9,14 @@ import SwiftUI
 /// isActive 传入，切到本页即 reload；下载状态变化也 reload，
 /// 刚下完切过来/停在本页都能立刻看到。音频行显示登记表里的
 /// 标题/歌手（旧文件按文件名回解），点击可播。
+/// v41：每行加删除按钮（按文件名基名删整首：音频+同名封面/歌词+
+/// 登记），右上角「全部删除」带二次确认；删的正是当前播放歌曲时
+/// 先经 PlaybackService.handleDeletedDownload 顺延/停播，再删文件。
 struct DownloadsView: View {
     @EnvironmentObject private var downloadService: DownloadService
     @EnvironmentObject private var playback: PlaybackService
     @State private var files: [DownloadedFile] = []
+    @State private var showDeleteAllConfirm = false
 
     /// 本页是否为当前选中页（根容器 opacity 切页的激活信号）。
     var isActive: Bool = false
@@ -37,6 +41,25 @@ struct DownloadsView: View {
                 }
             }
             .navigationTitle("下载")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(role: .destructive) {
+                        showDeleteAllConfirm = true
+                    } label: {
+                        Label("全部删除", systemImage: "trash")
+                    }
+                    .disabled(files.isEmpty)
+                }
+            }
+            .confirmationDialog(
+                "删除全部下载？", isPresented: $showDeleteAllConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("全部删除", role: .destructive) { deleteAll() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将删除全部已下载的音频、封面与歌词文件，此操作不可恢复。")
+            }
             .task { reload() }
             .onAppear { reload() }
             .onChange(of: isActive) { _, active in
@@ -50,27 +73,31 @@ struct DownloadsView: View {
 
     @ViewBuilder
     private func row(for file: DownloadedFile) -> some View {
+        let baseName = file.url.deletingPathExtension().lastPathComponent
         if file.element == .audio, let song = displaySong(for: file) {
-            Button {
-                Task { await playback.playQueue([song], startingAt: 0) }
-            } label: {
-                HStack {
-                    Image(systemName: icon(for: file.element))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(song.title)
-                            .font(.subheadline)
-                            .lineLimit(1)
-                        Text("\(song.artist) · \(file.element.displayName) · \(formatSize(file.sizeBytes))")
-                            .font(.caption)
+            HStack {
+                Button {
+                    Task { await playback.playQueue([song], startingAt: 0) }
+                } label: {
+                    HStack {
+                        Image(systemName: icon(for: file.element))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(song.title)
+                                .font(.subheadline)
+                                .lineLimit(1)
+                            Text("\(song.artist) · \(file.element.displayName) · \(formatSize(file.sizeBytes))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Image(systemName: "play.circle")
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
                     }
-                    Spacer()
-                    Image(systemName: "play.circle")
-                        .foregroundStyle(.secondary)
                 }
+                .buttonStyle(.plain)
+                deleteButton(baseName: baseName)
             }
-            .buttonStyle(.plain)
         } else {
             HStack {
                 Image(systemName: icon(for: file.element))
@@ -83,7 +110,48 @@ struct DownloadsView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                deleteButton(baseName: baseName)
             }
+        }
+    }
+
+    /// 逐首删除按钮（v41）：按基名删整首歌的全部本地文件。
+    private func deleteButton(baseName: String) -> some View {
+        Button(role: .destructive) {
+            deleteSong(baseName: baseName)
+        } label: {
+            Image(systemName: "trash")
+                .foregroundStyle(.red)
+                .padding(6)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+    }
+
+    /// 删一首：先让播放侧处理「删的正是当前歌曲」（顺延/停播），
+    /// 再删文件，最后 reload 让该行立即消失。
+    private func deleteSong(baseName: String) {
+        Task {
+            await playback.handleDeletedDownload(baseName: baseName)
+            downloadService.deleteDownload(baseName: baseName)
+            reload()
+        }
+    }
+
+    /// 全部删除：当前歌曲若在已下载集合里，同样先走播放侧处理。
+    private func deleteAll() {
+        let baseNames = Set(files.map {
+            $0.url.deletingPathExtension().lastPathComponent
+        })
+        Task {
+            if let current = playback.currentSong,
+               baseNames.contains(current.safeFileBaseName) {
+                await playback.handleDeletedDownload(
+                    baseName: current.safeFileBaseName
+                )
+            }
+            downloadService.deleteAllDownloads()
+            reload()
         }
     }
 
