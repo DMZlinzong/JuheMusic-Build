@@ -32,9 +32,6 @@ struct HomeView: View {
                 .onChange(of: viewModel.keyword) { _, _ in
                     viewModel.searchKeywordChanged()
                 }
-                .onChange(of: viewModel.selectedSource) { _, _ in
-                    viewModel.sourceChanged()
-                }
                 // v21：登录态变化（登录成功/退出）后自动重拉推荐——v20 之前
                 // 只在首页出现与切音源时拉一次，在设置页登录完回到首页，
                 // 每日推荐/我喜欢永远不刷新。
@@ -65,10 +62,9 @@ struct HomeView: View {
                     // TextField 放在 VStack 第一个，位置由顺序定死：标题 → 搜索框 →
                     // 音源切换 → 推荐/搜索结果；底部只留播放条 + 导航栏。
                     searchField
-                    // v23（工作流 D）：首页内容已改双平台聚合，音源切换只对
-                    // 搜索有意义——只在搜索态显示切换，推荐态不再出现。
+                    // v31：搜索改三源同搜分组展示，不再有单音源切换器
+                    // （见 searchResultsSection）；非搜索态仍是推荐聚合。
                     if !viewModel.keyword.trimmingCharacters(in: .whitespaces).isEmpty {
-                        sourcePicker
                         searchResultsSection
                     } else {
                         recommendationsSection(proxy: proxy)
@@ -124,33 +120,123 @@ struct HomeView: View {
         }
     }
 
-    private var sourcePicker: some View {
-        Picker("音源", selection: $viewModel.selectedSource) {
-            ForEach(MusicSource.allCases) { source in
-                Text(source.displayName).tag(source)
-            }
-        }
-        .pickerStyle(.segmented)
-        .accessibilityLabel("音源选择")
-    }
-
     // MARK: - 搜索结果
 
+    /// v31：已收藏判定集——用已加载的收藏数据（推荐服务「收藏歌曲」区
+    /// 的完整合并列表），按 source+id 匹配（不用 Song 全字段 ==，避免
+    /// 时长/专辑等字段差异导致漏判）。命中只标「已收藏」纯显示：
+    /// iOS 没有收藏切换接口，不做假按钮（与 v27 收藏行的定版一致）。
+    private var favoriteKeySet: Set<String> {
+        let favorites = viewModel.recommendationsService.sections
+            .first { $0.title == "收藏歌曲" }?.allSongs ?? []
+        return Set(favorites.map { "\($0.source.rawValue)|\($0.id)" })
+    }
+
+    private func favoriteKey(_ song: Song) -> String {
+        "\(song.source.rawValue)|\(song.id)"
+    }
+
+    /// v31（用户 2026-11-29 12:18 安卓截图定版）：搜索三平台同时搜、
+    /// 按平台分组同屏——顶部「已加载 N 首」+「播放搜索结果」（按展示
+    /// 顺序合并播放）；每组平台名 +「播放本列」+ 歌曲直列；单源失败
+    /// 只在该组显示失败小字。宽屏三栏并排、竖屏手机上下堆叠，分组与
+    /// 顺序恒为 网易云 → QQ音乐 → 汽水。此前 v30 及更早是单音源分段
+    /// 切换 + 平铺一列，已按截图重构、切换器删除。
     private var searchResultsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if viewModel.isSearching {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("已加载 \(viewModel.totalSearchCount) 首")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    Task { await viewModel.playAllSearchResults(playback: playback) }
+                } label: {
+                    Label("播放搜索结果", systemImage: "play.fill")
+                        .font(.subheadline)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.accentColor)
+                .disabled(viewModel.totalSearchCount == 0)
+            }
+            if viewModel.isSearching, viewModel.totalSearchCount == 0,
+               !viewModel.hasSearchError {
                 ProgressView("搜索中…")
                     .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.top, 40)
-            } else if let message = viewModel.errorMessage, viewModel.searchResults.isEmpty {
-                Text(message)
+                    .padding(.top, 24)
+            }
+            if horizontalSizeClass == .regular {
+                HStack(alignment: .top, spacing: 16) {
+                    ForEach(HomeViewModel.searchSourceOrder, id: \.self) { source in
+                        searchGroupColumn(source)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 20) {
+                    ForEach(HomeViewModel.searchSourceOrder, id: \.self) { source in
+                        searchGroupColumn(source)
+                    }
+                }
+            }
+            if !viewModel.isSearching, viewModel.totalSearchCount == 0,
+               !viewModel.hasSearchError {
+                Text("没有找到相关歌曲")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.top, 40)
+                    .padding(.top, 24)
+            }
+        }
+    }
+
+    /// 搜索分组一栏：组头（平台名 + 播放本列）+ 状态（加载/失败/无结果）
+    /// 或歌曲直列。点行以本组为队列、从该首开始播。
+    private func searchGroupColumn(_ source: MusicSource) -> some View {
+        let state = viewModel.searchGroups[source]
+        let songs = state?.songs ?? []
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(source.displayName)
+                    .font(.headline)
+                Spacer()
+                Button {
+                    Task { await viewModel.playSearchGroup(source, playback: playback) }
+                } label: {
+                    Label("播放本列", systemImage: "play.fill")
+                        .font(.caption)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.accentColor)
+                .disabled(songs.isEmpty)
+            }
+            if state?.isLoading == true {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("搜索中…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else if let errorText = state?.errorText {
+                Text(errorText)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else if songs.isEmpty {
+                Text("暂无结果")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             } else {
-                ForEach(viewModel.searchResults) { song in
-                    SongRow(song: song, isPlaying: playback.currentSong == song) {
-                        Task { await viewModel.playResult(song, playback: playback) }
+                ForEach(songs) { song in
+                    SearchSongRow(
+                        song: song,
+                        isPlaying: playback.currentSong == song,
+                        isFavorite: favoriteKeySet.contains(favoriteKey(song))
+                    ) {
+                        Task {
+                            await viewModel.playSearchResult(
+                                song, in: songs, playback: playback
+                            )
+                        }
                     }
                 }
             }
@@ -1026,6 +1112,60 @@ struct SongRow: View {
                     .padding(.vertical, 3)
                     .background(Color.secondary.opacity(0.15))
                     .clipShape(Capsule())
+                if isPlaying {
+                    Image(systemName: "waveform")
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// v31：搜索结果行——与 SongRow 同款版式（封面 + 标题 + 歌手·专辑），
+/// 来源标签换成「已收藏」标记：行所在分组已标明平台，不再逐行重复；
+/// 在收藏里的歌显示红心 +「已收藏」纯显示（iOS 无收藏切换接口，
+/// 不做假按钮，与 FavoriteSongRow 的定版一致）。
+struct SearchSongRow: View {
+    var song: Song
+    var isPlaying: Bool
+    var isFavorite: Bool
+    var onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 12) {
+                AsyncImage(url: song.coverURL) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().scaledToFill()
+                    default:
+                        Color.secondary.opacity(0.2)
+                    }
+                }
+                .frame(width: 48, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(song.title)
+                        .font(.subheadline)
+                        .fontWeight(isPlaying ? .semibold : .regular)
+                        .lineLimit(1)
+                    Text("\(song.artist)\(song.album.map { " · \($0)" } ?? "")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if isFavorite {
+                    HStack(spacing: 3) {
+                        Image(systemName: "heart.fill")
+                        Text("已收藏")
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                }
                 if isPlaying {
                     Image(systemName: "waveform")
                         .foregroundStyle(Color.accentColor)
