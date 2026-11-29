@@ -1,11 +1,14 @@
 import Foundation
 
 /// 歌单引用（v23 工作流 D）：推荐歌单区的项指向一个平台歌单，
-/// 点开时再拉歌单内歌曲打开歌单页。
-struct PlaylistRef: Equatable {
+/// 点开时再拉歌单内歌曲打开歌单页。v28：加 Codable（首页缓存落盘用）。
+struct PlaylistRef: Equatable, Codable {
     var source: MusicSource
     var id: String
     var title: String
+    /// v28：汽水歌单详情要 owner_id（/playlist/detail/ 的 owner_id 参数）；
+    /// QQ/网易不用，保持 nil（默认值，不影响既有构造点）。
+    var ownerID: String? = nil
 }
 
 /// 推荐内容：一组 + 若干项。项要么是一首歌（可直接播），要么是一个关键词
@@ -25,7 +28,7 @@ struct RecommendationItem: Identifiable {
     /// 占位行用这个字段标明是哪个平台）。
     var sourceTag: String?
 
-    /// 显示用来源标签：QQ音乐 / 网易云音乐。
+    /// 显示用来源标签：QQ音乐 / 网易云音乐 / 汽水音乐。
     var displaySourceTag: String? {
         song?.source.displayName ?? playlist?.source.displayName ?? sourceTag
     }
@@ -51,13 +54,94 @@ final class RecommendationsService: ObservableObject {
     /// 用户和开发都看不到原因。
     @Published private(set) var lastDiagnostic: String?
 
+    /// v28（用户 11-29 11:39 追加）：缓存的账号键与刷新时间（内存侧）。
+    /// 账号键 = 三平台 accountID 拼串（汽水 accountID 即 uid）；任一
+    /// 平台登录/退出/换号都会让键变化 → 旧缓存立即作废、强制刷新，
+    /// 绝不串号。刷新时间用于 10 分钟 TTL（切后台回来不无条件重拉）。
+    private var lastAccountKey: String?
+    private var lastRefreshAt: Date?
+    /// 缓存有效期：10 分钟内且账号键未变、非强制时直接用缓存不发请求。
+    private static let cacheTTL: TimeInterval = 600
+
+    init() {
+        // 启动即渲染缓存：用当前会话算账号键，键对得上就把落盘的
+        // 首页数据先同步填进 sections——App 打开主页立刻有内容，
+        // 不再整页白屏转圈等网络（用户 11-29 11:39）。
+        let store = SessionStore.shared
+        let key = Self.accountKey(
+            qq: store.session(for: .qq),
+            netease: store.session(for: .netease),
+            qishui: store.session(for: .qishui)
+        )
+        if let cached = HomeFeedCacheStore.load(matchingKey: key) {
+            sections = cached.sections
+            lastDiagnostic = cached.diagnostic
+            lastAccountKey = key
+            lastRefreshAt = cached.savedAt
+        }
+    }
+
+    static func accountKey(
+        qq: MusicSession?, netease: MusicSession?, qishui: MusicSession?
+    ) -> String {
+        "qq=\(qq?.accountID ?? "-")|wy=\(netease?.accountID ?? "-")|qs=\(qishui?.accountID ?? "-")"
+    }
+
+    /// 缓存失效入口：账号变化由 accountKey 不匹配自动处理；将来 iOS
+    /// 若加收藏切换（增减爱心），改完必须调本方法（或直接 load(force:
+    /// true)），否则下次打开会复活旧数据——当前 iOS 无收藏写入口，
+    /// 收藏变化只来自登录态变化（键变自动失效）与他端修改（TTL 兜底）。
+    func invalidateCache() {
+        HomeFeedCacheStore.clear()
+        lastRefreshAt = nil
+    }
+
     /// v23（工作流 D）：首页改双平台聚合——每日推荐 + 推荐歌单（上部）与
     /// 收藏歌曲（下部）都把 QQ 与网易的真实内容合并展示、逐项标来源；
     /// 某平台的内容需登录而未登录时给占位行，不造假。两平台都拿不到
     /// 任何真实内容时才退本地快捷搜索兜底（并在诊断里写明）。
-    func load(api: MusicSourceAPI, qqSession: MusicSession?, neteaseSession: MusicSession?) async {
-        await MainActor.run { isLoading = true }
-        let result = await api.homeFeed(qqSession: qqSession, neteaseSession: neteaseSession)
+    /// v28：缓存先行——内存无内容时先读落盘缓存同步渲染；缓存未过期
+    /// （10 分钟）且账号键未变、非 force 时直接返回不发请求；需要刷新
+    /// 时后台静默拉取、原地替换（不清空已有内容）；整页 isLoading 只在
+    /// 完全没有任何内容（首装/从未成功）时才置位。force 用于下拉刷新
+    /// 与登录态变化后的显式刷新。
+    func load(api: MusicSourceAPI, qqSession: MusicSession?, neteaseSession: MusicSession?, qishuiSession: MusicSession?, force: Bool = false) async {
+        let key = Self.accountKey(
+            qq: qqSession, netease: neteaseSession, qishui: qishuiSession
+        )
+        // 1. 内存无内容 → 先读盘渲染（init 已灌过一次，这里兜底
+        //    会话在 init 后才就绪的情况）。
+        let memoryEmpty = await MainActor.run { sections.isEmpty }
+        if memoryEmpty, let cached = HomeFeedCacheStore.load(matchingKey: key) {
+            await MainActor.run {
+                self.sections = cached.sections
+                self.lastDiagnostic = cached.diagnostic
+                self.lastAccountKey = key
+                self.lastRefreshAt = cached.savedAt
+            }
+        }
+        var state = await MainActor.run {
+            (hasContent: !sections.isEmpty, lastKey: lastAccountKey,
+             lastRefresh: lastRefreshAt)
+        }
+        // 账号键变了（登录/退出/换号）而内存里还是旧账号的内容：
+        // 先清掉再刷新，绝不把上一个账号的收藏短暂显示给新账号。
+        if state.hasContent, let lastKey = state.lastKey, lastKey != key {
+            await MainActor.run { self.sections = [] }
+            state.hasContent = false
+        }
+        // 2. 缓存仍新鲜且账号没变、非强制 → 不重拉（切后台回来走这里）。
+        let fresh = state.lastRefresh.map {
+            Date().timeIntervalSince($0) < Self.cacheTTL
+        } ?? false
+        if !force, state.hasContent, fresh, state.lastKey == key {
+            return
+        }
+        // 3. 静默刷新：只有完全没内容时才亮整页加载态。
+        if !state.hasContent {
+            await MainActor.run { isLoading = true }
+        }
+        let result = await api.homeFeed(qqSession: qqSession, neteaseSession: neteaseSession, qishuiSession: qishuiSession)
         let hasRealContent = result.sections.contains { section in
             section.items.contains { $0.song != nil || $0.playlist != nil }
         }
@@ -65,14 +149,24 @@ final class RecommendationsService: ObservableObject {
             if hasRealContent {
                 self.sections = result.sections
                 self.lastDiagnostic = result.diagnostic
-            } else {
+                // 只有真实内容才落盘（本地兜底不进缓存，免得把
+                // 快捷搜索当数据缓存下来）。
+                HomeFeedCacheStore.save(
+                    sections: result.sections,
+                    diagnostic: result.diagnostic,
+                    accountKey: key
+                )
+            } else if !state.hasContent {
                 self.sections = Self.localFallback(source: .qq)
                 self.lastDiagnostic = result.diagnostic
-                    + "；两平台暂无可展示内容，已显示本地快捷搜索"
+                    + "；暂无可展示内容，已显示本地快捷搜索"
+            } else {
+                // 有旧内容时刷新失败/无内容：保留旧内容只更新诊断，
+                // 不拿兜底覆盖用户正在看的列表。
+                self.lastDiagnostic = result.diagnostic
             }
-            // v26（审计 §2.1 次要瑕疵）：关灯与 sections 赋值收回同一
-            // MainActor 块。此前 defer 把 isLoading=false 扔进游离
-            // Task，与 sections 赋值无顺序保证。
+            self.lastAccountKey = key
+            self.lastRefreshAt = Date()
             self.isLoading = false
         }
     }
@@ -89,5 +183,106 @@ final class RecommendationsService: ObservableObject {
                 )
             }
         )]
+    }
+}
+
+// MARK: - 首页数据落盘缓存（v28，用户 11-29 11:39）
+
+/// 首页数据（每日推荐 / 推荐歌单 / 合并收藏 + 计数与诊断）的落盘
+/// 快照：Codable JSON 存 Application Support/JuheMusic/，内含账号键
+/// （三平台 accountID 拼串）——加载时键对不上直接忽略，账号变了
+/// 绝不串。RecommendationItem/Section 本身不是 Codable（带 UUID），
+/// 经下面的 DTO 转换；Song / PlaylistRef 是 Codable 直接存。
+private struct HomeFeedDiskCache: Codable {
+    var savedAt: TimeInterval
+    var accountKey: String
+    var diagnostic: String?
+    var sections: [SectionDTO]
+
+    struct SectionDTO: Codable {
+        var title: String
+        var items: [ItemDTO]
+        var allSongs: [Song]?
+    }
+
+    struct ItemDTO: Codable {
+        var title: String
+        var subtitle: String?
+        var song: Song?
+        var keyword: String?
+        var playlist: PlaylistRef?
+        var isPlaceholder: Bool
+        var sourceTag: String?
+    }
+}
+
+private enum HomeFeedCacheStore {
+    static func load(
+        matchingKey key: String
+    ) -> (sections: [RecommendationSection], diagnostic: String?, savedAt: Date)? {
+        guard let url = fileURL(),
+              let data = try? Data(contentsOf: url),
+              let cache = try? JSONDecoder().decode(HomeFeedDiskCache.self, from: data),
+              cache.accountKey == key else { return nil }
+        let sections = cache.sections.map { dto in
+            RecommendationSection(
+                title: dto.title,
+                items: dto.items.map { item in
+                    RecommendationItem(
+                        title: item.title, subtitle: item.subtitle,
+                        song: item.song, keyword: item.keyword,
+                        playlist: item.playlist,
+                        isPlaceholder: item.isPlaceholder,
+                        sourceTag: item.sourceTag
+                    )
+                },
+                allSongs: dto.allSongs
+            )
+        }
+        return (sections, cache.diagnostic,
+                Date(timeIntervalSince1970: cache.savedAt))
+    }
+
+    static func save(
+        sections: [RecommendationSection], diagnostic: String, accountKey: String
+    ) {
+        guard let url = fileURL() else { return }
+        let cache = HomeFeedDiskCache(
+            savedAt: Date().timeIntervalSince1970,
+            accountKey: accountKey,
+            diagnostic: diagnostic,
+            sections: sections.map { section in
+                HomeFeedDiskCache.SectionDTO(
+                    title: section.title,
+                    items: section.items.map { item in
+                        HomeFeedDiskCache.ItemDTO(
+                            title: item.title, subtitle: item.subtitle,
+                            song: item.song, keyword: item.keyword,
+                            playlist: item.playlist,
+                            isPlaceholder: item.isPlaceholder,
+                            sourceTag: item.sourceTag
+                        )
+                    },
+                    allSongs: section.allSongs
+                )
+            }
+        )
+        guard let data = try? JSONEncoder().encode(cache) else { return }
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? data.write(to: url, options: .atomic)
+    }
+
+    static func clear() {
+        guard let url = fileURL() else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private static func fileURL() -> URL? {
+        FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask
+        ).first?.appendingPathComponent("JuheMusic/home-feed-cache.json")
     }
 }
