@@ -506,7 +506,15 @@ final class QishuiClient: ObservableObject {
     @discardableResult
     func runGuardSelfCheckIfNeeded() -> String {
         if selfCheckDone, let result = guardSelfCheckResult { return result }
-        let result = QishuiGuard.selfCheck()
+        var result = QishuiGuard.selfCheck()
+        // v35（ITEM G）：client-data 形状断言——jsonEscaped 必须产出
+        // `"<串>"`（字符串字面量），绝不能是旧 bug 的 `["<串>"]` 数组形。
+        let probe = Self.jsonEscaped("ts_sign-probe")
+        if probe.hasPrefix("\""), !probe.hasPrefix("[") {
+            result += "；client-data 形状通过（字符串字面量）"
+        } else {
+            result += "；client-data 形状异常：\(probe)"
+        }
         selfCheckDone = true
         Task { @MainActor in self.guardSelfCheckResult = result }
         return result
@@ -705,20 +713,19 @@ final class QishuiClient: ObservableObject {
         do {
             json = try await http(url: url).json
         } catch let error as QishuiError {
-            // 换证失败且手里有存着的 ticket：多半是 ticket 被服务端作废
-            // （安卓 2026-11-29 审计的失效分叉 B），明示过期、不静默。
-            if record != nil {
-                markTicketExpired()
+            // v35（ITEM G）：换证失败不再一律判票据死——只有服务端明确回
+            // 登录失效（.loginExpired，http() 已置位）才按票据作废处理；
+            // 网络抖动/服务端泛错误原样抛、不动过期标记，免得一次抖动
+            // 就把好票据误报成「登录已过期」。
+            if record != nil, case .loginExpired = error {
                 throw QishuiError.tokenExchangeFailed(error.localizedDescription)
             }
             throw error
         }
         let token = QishuiJSON.str(json, "client_token")
         guard !token.isEmpty else {
-            if record != nil {
-                markTicketExpired()
-                throw QishuiError.tokenExchangeFailed("服务端未返回 client_token")
-            }
+            // v35（ITEM G）：client/token/get 是匿名端点、不带 ticket，
+            // 它回空 token 证明不了票据死活，不置过期标记。
             throw QishuiError.server("汽水音乐未返回 client_token")
         }
         clientToken = token
@@ -752,12 +759,19 @@ final class QishuiClient: ObservableObject {
         ]
     }
 
+    /// 把字符串转成带引号的 JSON 字符串字面量（供手工拼 client-data）。
+    /// v35（ITEM G 定因）：旧实现把字符串包进数组序列化得到 `["<值>"]`，
+    /// dropFirst/dropLast 算出了正确的 `"<值>"` 却没返回它——三元非空
+    /// 分支返回了未裁剪原文，于是 client-data 里的 ts_sign/req_sign 全是
+    /// JSON 数组而非字符串，与安卓 JsonObject 的字符串形逐字节不一致，
+    /// 数据面端点验 guard 不过 → 回登录失效码（登录链 /me/info/ 校验
+    /// 宽松能过，造成"刚登录是好的、重进就失效"的假象）。改为真正返回
+    /// 裁剪后的字面量；空串/失败返回 `""`。
     private static func jsonEscaped(_ string: String) -> String {
         guard let data = try? JSONSerialization.data(withJSONObject: [string]),
               let text = String(data: data, encoding: .utf8),
-              text.count >= 2 else { return "\"\"" }
+              text.count >= 4 else { return "\"\"" }
         return String(text.dropFirst().dropLast())
-            .isEmpty ? "\"\"" : String(text)
     }
 
     // MARK: 平台信封（安卓 platform()：common_params.user_id + 签名/令牌二选一）
