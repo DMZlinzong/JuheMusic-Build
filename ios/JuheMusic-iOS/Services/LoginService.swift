@@ -445,7 +445,8 @@ final class LoginService: NSObject, ObservableObject {
     /// 用户数据接口（每日推荐 / 我喜欢）的硬前提，见 qqMusicQRLogin。
     /// ptlogin 兜底路径没有这两个值，保持 nil（收藏会提示重新登录）。
     private func qqSaveSession(
-        nickname: String?, encryptUin: String? = nil, loginType: Int? = nil
+        nickname: String?, encryptUin: String? = nil, loginType: Int? = nil,
+        uin: String? = nil, musicKey: String? = nil
     ) async {
         let accountID = cookieJar["uin"] ?? ""
         guard !accountID.isEmpty else {
@@ -460,6 +461,10 @@ final class LoginService: NSObject, ObservableObject {
         )
         session.qqEncryptUin = encryptUin
         session.qqLoginType = loginType
+        // v24：uin / musickey 直存专用字段（vkey 的 authst 只认字段，
+        // 不再从 credential 反解，见 SessionStore 字段注释）。
+        session.qqUin = uin
+        session.qqMusicKey = musicKey
         sessionStore.save(session)
         await MainActor.run { self.state = .success }
     }
@@ -720,7 +725,9 @@ final class LoginService: NSObject, ObservableObject {
             await qqSaveSession(
                 nickname: nil,
                 encryptUin: encryptUin.isEmpty ? nil : encryptUin,
-                loginType: loginType
+                loginType: loginType,
+                uin: musicIdString,
+                musicKey: musicKey
             )
             return await MainActor.run { self.state == .success }
         } catch {
@@ -957,27 +964,37 @@ final class LoginService: NSObject, ObservableObject {
     /// 失败或轮询终局失败才回落。扫码页文案带路径名（neteasePathName 与
     /// statusDetail 的【网页端】/【PC 端】前缀），每轮 poll code 追加进
     /// statusDetail 的「码序」（F 的诊断要求），截图即可定版卡在哪一步。
+    /// v24（V24-AUDIT B.3）：顺序对调回 PC/EAPI 主路、网页端兜底；
+    /// 网页端按真实网页流补齐形状（unikey type=1 + noCheckToken、poll
+    /// type=1、二维码内容带 chainId），删掉 v23 的 type=3 混血形状；
+    /// 轮询改读全响应体：-462/8810 带 verifyUrl/redirectUrl 时把验证页
+    /// 地址写进状态文案供用户打开，8821 是通道级终局裁决——显示服务端
+    /// message 原文并停轮询，不再无限转圈误导用户去 App 里找验证页。
     private func neteaseLoginFlow() async {
-        // G：网页端主路（最多 3 张码，失败尽快回落 PC 端做 A/B）。
-        if await neteaseLoginRun(kind: .web, maxCodes: 3) == .loggedIn {
-            return
-        }
-        if Task.isCancelled { return }
-        // PC/EAPI 兜底：先安卓同款 header，取 key 失败再用旧 header 变体。
-        switch await neteaseLoginRun(kind: .pcMain, maxCodes: 6) {
+        // v24（V24-AUDIT B.3-1）：顺序对调——PC/EAPI 提回第一路先单独
+        // 验证（v23 真机只跑到网页路就停了，EAPI 在 v23 构造下实际未被
+        // 验证到，「EAPI 也卡」是 v22 旧结论）；网页端降为兜底。
+        switch await neteaseLoginRun(kind: .pcMain, maxCodes: 3) {
         case .loggedIn:
             return
         case .keyFetchFailed:
-            _ = await neteaseLoginRun(kind: .pcLegacyHeader, maxCodes: 6)
-        case .exhausted:
-            return
+            // 取 key 失败再用旧 header 变体试一次，仍不行才回落网页端。
+            if await neteaseLoginRun(kind: .pcLegacyHeader, maxCodes: 3) == .loggedIn {
+                return
+            }
+        case .exhausted, .terminal:
+            break
         }
+        if Task.isCancelled { return }
+        _ = await neteaseLoginRun(kind: .web, maxCodes: 3)
     }
 
     private enum NeteaseRunResult {
         case loggedIn
         case keyFetchFailed
         case exhausted
+        /// v24：服务端终局裁决（如 8821），message 已原样显示，停轮询。
+        case terminal
     }
 
     /// 登录路径种类：网页端（WEAPI）/ PC 端安卓 header / PC 端旧 header 变体。
@@ -1032,15 +1049,22 @@ final class LoginService: NSObject, ObservableObject {
     ) async -> NeteaseRunResult {
         let deviceId = NeteaseDeviceID.current()
         await MainActor.run { self.neteasePathName = kind.label }
-        for _ in 0..<maxCodes {
+        var runResult: NeteaseRunResult = .exhausted
+        codeLoop: for _ in 0..<maxCodes {
             if Task.isCancelled { return .exhausted }
             // 1. 取 key。
+            // v24：unikey 形状按路径分开——PC/EAPI 是 type=3（安卓同款）；
+            // 网页端按真实网页流是 type=1 且带 noCheckToken（v23 网页路
+            // 塞 PC 的 type=3 是混血形状，审计 B.2-1/B.3-2 已定版删除）。
+            let unikeyPayload: [String: Any] = kind == .web
+                ? ["type": 1, "noCheckToken": true]
+                : ["type": 3]
             let key: String
             do {
                 guard let keyRequest = neteaseLoginRequest(
                     kind: kind,
                     apiPath: "/api/login/qrcode/unikey",
-                    payload: ["type": 3],
+                    payload: unikeyPayload,
                     legacyBusiness: ["type": "3"],
                     deviceId: deviceId
                 ) else {
@@ -1068,8 +1092,12 @@ final class LoginService: NSObject, ObservableObject {
                 fail("网络异常，请重试")
                 return .keyFetchFailed
             }
-            // 2. 本地生成二维码（内容与安卓侧一致，两条路径共用）。
-            let qrContent = "https://music.163.com/login?codekey=\(key)"
+            // 2. 本地生成二维码。PC 路内容与安卓侧一致；v24：网页路按
+            // 真实网页流在内容后带客户端生成的 chainId（审计 B.2-3 的
+            // 形状缺项），每张码现生成一个。
+            let qrContent = kind == .web
+                ? "https://music.163.com/login?codekey=\(key)&chainId=\(UUID().uuidString)"
+                : "https://music.163.com/login?codekey=\(key)"
             guard let qrImage = Self.makeQRCode(from: qrContent) else {
                 fail("二维码生成失败，请重试")
                 return .exhausted
@@ -1092,10 +1120,15 @@ final class LoginService: NSObject, ObservableObject {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 if Task.isCancelled { return .exhausted }
                 do {
+                    // v24：poll 的 type 同样按路径分开——PC/EAPI 是
+                    // 字符串 "3"（安卓同款），网页流是整数 1。
+                    let pollPayload: [String: Any] = kind == .web
+                        ? ["key": key, "type": 1]
+                        : ["key": key, "type": "3"]
                     guard let pollRequest = neteaseLoginRequest(
                         kind: kind,
                         apiPath: "/api/login/qrcode/client/login",
-                        payload: ["key": key, "type": "3"],
+                        payload: pollPayload,
                         legacyBusiness: ["key": key, "type": "3"],
                         deviceId: deviceId
                     ) else {
@@ -1157,24 +1190,55 @@ final class LoginService: NSObject, ObservableObject {
                     case 800:
                         // 二维码过期：跳出内层，外层自动取新码继续。
                         break pollLoop
-                    case -462, 8810, 8821:
-                        // v9：风控不是终局错误，不 fail，继续轮询。用户在网易云音乐里点确认并
-                        // 完成验证后，轮询会返 803 成功。R4：首次出现时记下轮询次数与是否到过 802。
-                        // v23（F）：安卓 BindingViewModel 对 800–803 之外的码同样是
-                        // 「保持同 key 继续轮询」，与此处一致；码序诊断能直接证明
-                        // 服务端到底回了什么序列。
+                    case -462, 8810:
+                        // v24（审计 B.0/B.3-3）：轮询改读全响应体。-462 的
+                        // 「验证」是一个网页（响应体 verifyUrl 指向
+                        // st.music.163.com 验证页），网易 App 里根本没有
+                        // 这一步——v9–v23 只读 code 就把整段响应丢了，
+                        // 然后无限提示用户去完成一个不存在的步骤。现把
+                        // 验证页地址写进状态文案供用户打开（message 有则
+                        // 一并带上）；完成验证后轮询仍可能返 803，继续轮询。
                         if riskControlNote == nil {
                             riskControlNote = "（第 \(pollIndex + 1) 次轮询，\(sawScanned ? "已扫码待确认" : "未扫码")）"
                         }
+                        let serverMessage = (json["message"] as? String) ?? ""
+                        let verifyURL = (json["verifyUrl"] as? String)
+                            ?? (json["redirectUrl"] as? String)
+                            ?? ((json["data"] as? [String: Any])?["verifyUrl"] as? String)
+                            ?? ""
+                        var verifyBase = "网易要求完成验证"
+                        if !serverMessage.isEmpty {
+                            verifyBase += "：\(serverMessage)"
+                        }
+                        if !verifyURL.isEmpty {
+                            verifyBase += "。请打开验证页完成验证，完成后回到这里等登录成功：\(verifyURL)"
+                        } else {
+                            verifyBase += "，请在网易云音乐里点确认并完成验证"
+                        }
+                        verifyBase += riskControlNote ?? ""
                         await MainActor.run {
                             if sawScanned { self.state = .scanned }
                             self.statusDetail = self.neteaseStatusText(
-                                kind: kind,
-                                "网易要求完成验证，请在网易云音乐里点确认并完成验证\(riskControlNote ?? "")",
-                                codes: pollCodes
+                                kind: kind, verifyBase, codes: pollCodes
                             )
                         }
                         continue
+                    case 8821:
+                        // v24（审计 B.0/B.3-3）：8821 是服务端对这条登录
+                        // 通道/客户端身份的终局裁决（实测原文「请切换其他
+                        // 登录方式或升级新版本再试」），不存在 App 内验证
+                        // 步骤。把 message 原文显示出来并停轮询（置
+                        // .terminal，外层据此换路径或收尾），不再无限转圈。
+                        let serverMessage = (json["message"] as? String)
+                            ?? "服务端拒绝了此登录方式（8821），请换一条路径再试"
+                        await MainActor.run {
+                            self.statusDetail = self.neteaseStatusText(
+                                kind: kind, serverMessage, codes: pollCodes
+                            )
+                            self.state = .failed(serverMessage)
+                        }
+                        runResult = .terminal
+                        break codeLoop
                     default:
                         // 安卓同款：未知码不终局，保持同 key 继续轮询。
                         await MainActor.run {
@@ -1190,10 +1254,14 @@ final class LoginService: NSObject, ObservableObject {
                 }
             }
             if Task.isCancelled { return .exhausted }
-            // 轮询结束（过期或 90 次走完）：外层自动取新码继续。
+            // 轮询结束（过期或 150 次走完）：外层自动取新码继续。
         }
-        await MainActor.run { self.state = .expired }
-        return .exhausted
+        // v24：终局裁决（8821）已把服务端原文写进状态文案并置 .failed，
+        // 这里不再覆盖成「二维码已过期」。
+        if runResult != .terminal {
+            await MainActor.run { self.state = .expired }
+        }
+        return runResult
     }
 
     /// 组装一条网易 EAPI 请求：URL 为 interfacepc + "eapi/" + apiPath 去掉 "/api/" 前缀；
