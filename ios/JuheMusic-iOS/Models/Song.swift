@@ -72,6 +72,13 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
     /// 解析时顺手留下。旧数据解码为 nil，此时 QQ 收藏会明示缺 id。
     var qqNumericId: Int64? = nil
     var qqSongType: Int? = nil
+    /// v43（ITEM W1）：汽水歌单条目级的 media_id（条目在歌单命名
+    /// 空间里的身份，与 track 的 base_info.id 未必同值——安卓
+    /// songFromEntry 在 base_info.id 缺失时即以 media_id 当条目
+    /// id 并能 mget 到整实体）。解析喜欢歌单/歌单详情时顺手留下，
+    /// 取消收藏时除 track id 外再按它补发一发（见 QishuiClient
+    /// .setCollected）。非歌单来源为 nil；旧数据解码为 nil。
+    var qishuiMediaID: String? = nil
     /// v35（ITEM K）：显示用来源覆盖标签（如「网易云盘」）——云盘歌
     /// 本体仍是网易源（取址走网易正路），只在合并列表里把来源标成
     /// 网易云盘。nil 时按 source.displayName 显示。
