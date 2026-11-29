@@ -141,13 +141,23 @@ struct PlayerView: View {
                     }
                 }
                 .padding(.horizontal, 22)
-                .padding(.top, 6)
-                .padding(.bottom, 14)
+                // v36（ITEM P1）：根层已 ignoresSafeArea、geo 是真
+                // 全屏尺寸——前景内容改按 geo.safeAreaInsets 补回
+                // 安全区内边距（上 = 状态栏高 + 6，下 = 小横条
+                // 高 + 14），布局位置与 v35 一致，只是不再露白。
+                .padding(.top, geo.safeAreaInsets.top + 6)
+                .padding(.bottom, geo.safeAreaInsets.bottom + 14)
                 .frame(width: columnWidth)
                 .frame(maxWidth: .infinity, alignment: .center)
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
+        // v36（ITEM P1）：播放页上下白边定因——GeometryReader 此前
+        // 量到的是安全区内矩形（fullScreenCover 里上下各被让出一
+        // 截），背景封面按该矩形定框铺，矩形外露出 cover 底层白
+        // 色。根层 ignoresSafeArea 后 geo = 真全屏，背景铺满整屏；
+        // 前景仍靠 safeAreaInsets 补回内边距留在安全区内（见上）。
+        .ignoresSafeArea()
         .sheet(isPresented: $showQueue) {
             QueueView()
         }
