@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 首页：搜索 + 推荐。自适应布局（iPhone 窄屏 / iPad 宽屏通用）：
 /// - 窄屏（compact）：单列；推荐按钮用 AdaptiveRecommendationRow，
@@ -139,11 +140,18 @@ struct HomeView: View {
     /// v31（用户 2026-11-29 12:18 安卓截图定版）：搜索三平台同时搜、
     /// 按平台分组同屏——顶部「已加载 N 首」+「播放搜索结果」（按展示
     /// 顺序合并播放）；每组平台名 +「播放本列」+ 歌曲直列；单源失败
-    /// 只在该组显示失败小字。宽屏三栏并排、竖屏手机上下堆叠，分组与
-    /// 顺序恒为 网易云 → QQ音乐 → 汽水。此前 v30 及更早是单音源分段
-    /// 切换 + 平铺一列，已按截图重构、切换器删除。
+    /// 只在该组显示失败小字。分组与顺序恒为 网易云 → QQ音乐 → 汽水。
+    /// 此前 v30 及更早是单音源分段切换 + 平铺一列，已按截图重构、
+    /// 切换器删除。
+    /// v34（ITEM 2，用户 12:59 定版）：三列在任何尺寸都同屏并排
+    /// （v31 只在宽屏并排、iPhone 竖屏上下堆叠——汽水列被压在 QQ 的
+    /// 二十多行之下，滚不到就等于不存在，真机报「汽水组根本不出现」；
+    /// 数据其实三源都回了，截图「已加载 60 首」即证）。每列结果在
+    /// 列内独立纵向滚动（本区给定高度，嵌在首页外层滚动里）；每列
+    /// 恒渲染：有结果显结果、无结果显空、失败显原因小字、未开始显
+    /// 搜索中，绝不整组消失。
     private var searchResultsSection: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("已加载 \(viewModel.totalSearchCount) 首")
                     .font(.subheadline)
@@ -159,83 +167,87 @@ struct HomeView: View {
                 .foregroundStyle(Color.accentColor)
                 .disabled(viewModel.totalSearchCount == 0)
             }
-            if viewModel.isSearching, viewModel.totalSearchCount == 0,
-               !viewModel.hasSearchError {
-                ProgressView("搜索中…")
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.top, 24)
-            }
-            if horizontalSizeClass == .regular {
-                HStack(alignment: .top, spacing: 16) {
-                    ForEach(HomeViewModel.searchSourceOrder, id: \.self) { source in
-                        searchGroupColumn(source)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 20) {
-                    ForEach(HomeViewModel.searchSourceOrder, id: \.self) { source in
-                        searchGroupColumn(source)
-                    }
+            HStack(alignment: .top, spacing: 10) {
+                ForEach(HomeViewModel.searchSourceOrder, id: \.self) { source in
+                    searchGroupColumn(source)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            .frame(height: searchColumnsHeight)
             if !viewModel.isSearching, viewModel.totalSearchCount == 0,
                !viewModel.hasSearchError {
                 Text("没有找到相关歌曲")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.top, 24)
+                    .padding(.top, 8)
             }
         }
     }
 
-    /// 搜索分组一栏：组头（平台名 + 播放本列）+ 状态（加载/失败/无结果）
-    /// 或歌曲直列。点行以本组为队列、从该首开始播。
+    /// 三列滚动区高度：屏幕高约六成，夹在 360–560 之间——搜索框、
+    /// 区头、迷你卡与标签栏之外尽量多给结果区，小屏也不溢出。
+    private var searchColumnsHeight: CGFloat {
+        min(560, max(360, UIScreen.main.bounds.height * 0.58))
+    }
+
+    /// 搜索分组一列：组头（平台名 + 播放本列）+ 状态（加载/失败/
+    /// 无结果）或列内独立滚动的歌曲列。点行以本组为队列、从该首开始播。
     private func searchGroupColumn(_ source: MusicSource) -> some View {
         let state = viewModel.searchGroups[source]
         let songs = state?.songs ?? []
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 4) {
                 Text(source.displayName)
-                    .font(.headline)
-                Spacer()
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
                 Button {
                     Task { await viewModel.playSearchGroup(source, playback: playback) }
                 } label: {
                     Label("播放本列", systemImage: "play.fill")
-                        .font(.caption)
+                        .font(.caption2)
+                        .lineLimit(1)
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(Color.accentColor)
                 .disabled(songs.isEmpty)
             }
-            if state?.isLoading == true {
-                HStack(spacing: 8) {
+            if state == nil || state?.isLoading == true {
+                HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.small)
                     Text("搜索中…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                Spacer(minLength: 0)
             } else if let errorText = state?.errorText {
                 Text(errorText)
                     .font(.caption)
                     .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
             } else if songs.isEmpty {
                 Text("暂无结果")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
             } else {
-                ForEach(songs) { song in
-                    SearchSongRow(
-                        song: song,
-                        isPlaying: playback.currentSong == song,
-                        isFavorite: favoriteKeySet.contains(favoriteKey(song))
-                    ) {
-                        Task {
-                            await viewModel.playSearchResult(
-                                song, in: songs, playback: playback
-                            )
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(songs) { song in
+                            SearchSongColumnRow(
+                                song: song,
+                                isPlaying: playback.currentSong == song,
+                                isFavorite: favoriteKeySet.contains(favoriteKey(song))
+                            ) {
+                                Task {
+                                    await viewModel.playSearchResult(
+                                        song, in: songs, playback: playback
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1156,6 +1168,60 @@ struct SearchSongRow: View {
                     Image(systemName: "waveform")
                         .foregroundStyle(Color.accentColor)
                 }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// v34（ITEM 2）：三列并排用的紧凑行——列宽只有整屏三分之一，
+/// 全宽 SearchSongRow（48 封面 + 心形文字）塞不下：小封面 + 标题
+/// 两行 + 歌手一行 + 红心小图标。点行播放与已收藏标记与全宽行一致。
+struct SearchSongColumnRow: View {
+    var song: Song
+    var isPlaying: Bool
+    var isFavorite: Bool
+    var onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(alignment: .top, spacing: 6) {
+                AsyncImage(url: song.coverURL) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().scaledToFill()
+                    default:
+                        Color.secondary.opacity(0.2)
+                    }
+                }
+                .frame(width: 34, height: 34)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(song.title)
+                        .font(.caption)
+                        .fontWeight(isPlaying ? .semibold : .medium)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 3) {
+                        Text(song.artist)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if isFavorite {
+                            Image(systemName: "heart.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                        }
+                        if isPlaying {
+                            Image(systemName: "waveform")
+                                .font(.caption2)
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
             }
             .contentShape(Rectangle())
         }
