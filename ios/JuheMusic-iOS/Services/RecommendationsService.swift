@@ -162,6 +162,18 @@ final class RecommendationsService: ObservableObject {
     /// 缓存有效期：10 分钟内且账号键未变、非强制时直接用缓存不发请求。
     private static let cacheTTL: TimeInterval = 600
 
+    /// v43（ITEM W2）：上次「收藏同步成功」的时间——全量 load 发布
+    /// 真实内容、或前台重验发布时更新；init 读到落盘缓存时以缓存
+    /// 时间起算。前台重验的短阈值闸看它，不看 lastRefreshAt
+    /// （后者在刷新失败时也会被 load 更新，不能代表收藏新鲜）。
+    private var lastFavoritesSyncAt: Date?
+    /// v43（ITEM W2）：前台重验阈值——距上次收藏同步超过 60 秒，
+    /// 回前台/回首页标签时绕过 10 分钟 TTL 只重拉三喜欢槽。
+    private static let favoritesRevalidateThreshold: TimeInterval = 60
+    /// v43（ITEM W2）：重验在途标记，防 scenePhase 与切标签两路
+    /// 触发叠跑（60 秒闸本身也会挡住紧随其后的第二次）。
+    private var favoritesRevalidationInFlight = false
+
     init() {
         // 启动即渲染缓存：用当前会话算账号键，键对得上就把落盘的
         // 首页数据先同步填进 sections——App 打开主页立刻有内容，
@@ -177,6 +189,9 @@ final class RecommendationsService: ObservableObject {
             lastDiagnostic = cached.diagnostic
             lastAccountKey = key
             lastRefreshAt = cached.savedAt
+            // v43（ITEM W2）：落盘缓存里的收藏即视为在 savedAt
+            // 同步过，前台重验的 60 秒闸从它起算。
+            lastFavoritesSyncAt = cached.savedAt
             // v35（ITEM I）：缓存渲染时也把收藏态先灌上，
             // 播放页爱心不等网络回来就有正确状态。
             FavoritesState.shared.replace(
@@ -344,6 +359,9 @@ final class RecommendationsService: ObservableObject {
             if hasRealContent {
                 self.sections = result.sections
                 self.lastDiagnostic = result.diagnostic
+                // v43（ITEM W2）：全量加载发布真实内容即一次完整
+                // 的收藏同步，前台重验的 60 秒闸从此刻起算。
+                self.lastFavoritesSyncAt = Date()
                 // v35（ITEM I）：合并收藏同步进共享收藏态，
                 // 播放页爱心据此显示/翻转。
                 FavoritesState.shared.replace(
@@ -369,6 +387,119 @@ final class RecommendationsService: ObservableObject {
             self.lastRefreshAt = Date()
             self.isLoading = false
         }
+    }
+
+    /// v43（ITEM W2）：前台重验——用户在 QQ/网易/汽水原平台改了
+    /// 收藏，切回聚合时首页 10 分钟 TTL 不再把旧列表钉死：距上次
+    /// 收藏同步超过 60 秒时绕过 TTL，只重拉三平台喜欢槽
+    /// （MusicSourceAPI.likedOnlyFeed），只替换「收藏歌曲」分区，
+    /// 并按 load() 的发布顺序同步 FavoritesState（随后 HomeView
+    /// 的 onChange 触发 reconcile，与新分区自洽、恒为空操作，
+    /// R4 口径不变）与落盘缓存；其余分区与整页加载态一概不动。
+    /// 失败口径：槽内回退上次好数据；任一已登录槽失败且无上次
+    /// 好数据时整份不发布，保持现状、绝不清空。尚无内容、没有
+    /// 「收藏歌曲」分区（只有本地兜底）或账号键已变时转全量
+    /// load(force: true)——账号变化本就该整页换新。
+    /// 触发点：HomeView 的 scenePhase 回到 .active、以及切回首页
+    /// 标签（isActiveTab 变 true），两路都过同一 60 秒闸。
+    func revalidateFavoritesIfStale(
+        api: MusicSourceAPI, qqSession: MusicSession?,
+        neteaseSession: MusicSession?, qishuiSession: MusicSession?
+    ) async {
+        let key = Self.accountKey(
+            qq: qqSession, netease: neteaseSession, qishui: qishuiSession
+        )
+        let state = await MainActor.run {
+            (hasFavorites: sections.contains { $0.title == "收藏歌曲" },
+             lastKey: lastAccountKey,
+             lastSync: lastFavoritesSyncAt ?? lastRefreshAt,
+             inFlight: favoritesRevalidationInFlight)
+        }
+        guard state.hasFavorites, state.lastKey == key else {
+            await load(api: api, qqSession: qqSession,
+                       neteaseSession: neteaseSession,
+                       qishuiSession: qishuiSession, force: true)
+            return
+        }
+        if state.inFlight { return }
+        if let lastSync = state.lastSync,
+           Date().timeIntervalSince(lastSync)
+               < Self.favoritesRevalidateThreshold {
+            return
+        }
+        // 云盘快照：商店已加载用商店（云盘页刷新也会更新它，
+        // 是最新的一份）；本会话还没加载过则从当前分区里取带
+        // sourceLabel 的云盘行——那正是上次好数据中的云盘集合，
+        // 不重拉也不丢。
+        let cloudSnapshot: [Song] = await MainActor.run {
+            if NeteaseCloudStore.shared.loaded {
+                return NeteaseCloudStore.shared.songs
+            }
+            guard let section = sections.first(
+                where: { $0.title == "收藏歌曲" }
+            ) else { return [] }
+            return (section.allSongs
+                ?? section.items.compactMap { $0.song })
+                .filter { $0.sourceLabel != nil }
+        }
+        // 与 load() 共用代次闸：重验领新一代，在途的全量加载
+        // 结果不得再覆盖这份更新的收藏；反之亦然。
+        let generation = await MainActor.run { () -> Int in
+            favoritesRevalidationInFlight = true
+            loadGeneration += 1
+            return loadGeneration
+        }
+        let result = await api.likedOnlyFeed(
+            qqSession: qqSession, neteaseSession: neteaseSession,
+            qishuiSession: qishuiSession, cloudSongs: cloudSnapshot
+        )
+        await MainActor.run {
+            favoritesRevalidationInFlight = false
+            guard generation == self.loadGeneration,
+                  !Task.isCancelled,
+                  result.anySuccess,
+                  let index = self.sections.firstIndex(
+                      where: { $0.title == "收藏歌曲" }
+                  ) else { return }
+            self.sections[index] = result.section
+            FavoritesState.shared.replace(result.section.allSongs ?? [])
+            self.lastDiagnostic = Self.mergingLikedDiagnostics(
+                previous: self.lastDiagnostic,
+                liked: result.likedDiagnostics
+            )
+            self.lastFavoritesSyncAt = Date()
+            HomeFeedCacheStore.save(
+                sections: self.sections,
+                diagnostic: self.lastDiagnostic ?? "",
+                accountKey: key
+            )
+        }
+    }
+
+    /// v43（ITEM W2）：把新拉到的三喜欢槽诊断段换进旧诊断串——
+    /// 段以「；」连接，按「QQ 我喜欢 / 网易 我喜欢 / 汽水 我喜欢」
+    /// 前缀定位旧段整段替换，旧串里没有的追加到末尾；其余槽的段
+    /// 仍是上次全量加载的事实，原样保留。
+    private static func mergingLikedDiagnostics(
+        previous: String?, liked: [String]
+    ) -> String {
+        let prefixes = ["QQ 我喜欢", "网易 我喜欢", "汽水 我喜欢"]
+        var segments = (previous ?? "")
+            .split(separator: "；", omittingEmptySubsequences: true)
+            .map(String.init)
+        for line in liked {
+            guard let prefix = prefixes.first(
+                where: { line.hasPrefix($0) }
+            ) else { continue }
+            if let index = segments.firstIndex(
+                where: { $0.hasPrefix(prefix) }
+            ) {
+                segments[index] = line
+            } else {
+                segments.append(line)
+            }
+        }
+        return segments.joined(separator: "；")
     }
 
     /// 本地兜底：快捷搜索入口。不是服务器推荐数据，不要冒充。
