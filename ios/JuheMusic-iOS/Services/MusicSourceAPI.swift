@@ -1559,11 +1559,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return "\(area)失败：\(error.localizedDescription)"
     }
 
-    /// 汽水我喜欢（v42 定版：歌单路——accountPlaylists 找
-    /// base_info.type==1 的喜欢歌单再拉 /playlist/detail/，
-    /// 见 QishuiClient.likedSongs；旧 /me/collection/mixed/ 是
-    /// 同步对账路、本账号 total 0）。诊断行并入客户端探针
-    /// （歌单数 / 原始条目数 vs 解析数，只记计数），失败时
+    /// 汽水我喜欢（v48：双集合合并——喜欢歌单 /playlist/detail/
+    /// + 收藏集 /me/collection/mixed/ 按 track id 去重，见
+    /// QishuiClient.likedSongs；v42 只读歌单路，v47 设备实证
+    /// 新加的歌落进收藏集、歌单长期不更新）。诊断行并入客户端
+    /// 探针（歌单 N / 收藏集 M / 合并 K，只记计数），失败时
     /// 也带上已记录的请求事实部分。
     private func qishuiLikedSongs(
         session: MusicSession
@@ -2018,6 +2018,64 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return (playlists, "")
     }
 
+    /// v48：网易我喜欢强一致源——likelist 专用口（Web 端读喜欢
+    /// id 全集的 /song/like/list，EAPI 等价 apiPath 见
+    /// V48-NOTES 选型）拿 id 全集，再 /api/v3/song/detail 按
+    /// 500 一批补全成 Song，并按 likelist 的 id 顺序重排（不
+    /// 依赖详情口返回序）。任一环失败（请求 nil / code 非 200 /
+    /// ids 空 / 详情批失败或解析 0）返回 nil，调用方整条回退
+    /// 歌单路，不半路混用。likelist 无时间戳：补全的歌
+    /// favoriteTime 为 nil，按既有合并规则以网易块序参与排序。
+    private func neteaseLikedViaLikelist(
+        session: MusicSession
+    ) async -> [Song]? {
+        let uid = session.accountID
+        guard !uid.isEmpty, uid != "netease" else { return nil }
+        guard let json = await neteaseEAPIJSON(
+            apiPath: "/api/song/like/list",
+            payload: ["uid": uid],
+            session: session
+        ), (json["code"] as? Int) == 200,
+           let rawIDs = json["ids"] as? [Any], !rawIDs.isEmpty else {
+            return nil
+        }
+        var ids: [String] = []
+        var seenIDs: Set<String> = []
+        for raw in rawIDs {
+            let value: String?
+            if let number = raw as? NSNumber { value = number.stringValue }
+            else if let text = raw as? String { value = text }
+            else { value = nil }
+            if let value, !value.isEmpty, seenIDs.insert(value).inserted {
+                ids.append(value)
+            }
+        }
+        guard !ids.isEmpty else { return nil }
+        var byID: [String: Song] = [:]
+        for start in stride(from: 0, to: ids.count, by: 500) {
+            let chunk = Array(ids[start..<min(start + 500, ids.count)])
+            let cValue = "[" + chunk.map { id in
+                if let number = Int(id) { return "{\"id\":\(number)}" }
+                return "{\"id\":\"\(id)\"}"
+            }.joined(separator: ",") + "]"
+            guard let detail = await neteaseEAPIJSON(
+                apiPath: "/api/v3/song/detail",
+                payload: ["c": cValue],
+                session: session
+            ), (detail["code"] as? Int) == 200,
+               let songs = detail["songs"] as? [[String: Any]] else {
+                return nil
+            }
+            for dict in songs {
+                if let song = Song(from: dict, source: .netease) {
+                    byID[song.id] = song
+                }
+            }
+        }
+        let ordered = ids.compactMap { byID[$0] }
+        return ordered.isEmpty ? nil : ordered
+    }
+
     /// v26（审计 §4.2）：网易音乐库一次取回——同一份
     /// /api/user/playlist 响应同时产出我喜欢（第一张歌单拉详情，
     /// 即原 neteaseLikedSongs 逻辑）与收藏歌单（subscribed == true
@@ -2026,12 +2084,22 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// collected 两项保留在返回值里但不再被消费）。
     /// v25（审计 F.2）背景：读路已直连官方 EAPI（会话 Cookie 由
     /// neteaseEAPIJSON 并入 header，与安卓网关同构），不再经中继。
+    /// v48：我喜欢先走 likelist 强一致源（neteaseLikedViaLikelist），
+    /// 成功即用它并在诊断标注「likelist N」；失败/空才回退歌单
+    /// 路（标注「歌单回退 N」）。likelist 独立于歌单列表请求——
+    /// 歌单列表挂了而 likelist 通时，我喜欢仍可发布。
     private func neteaseLibrary(
         session: MusicSession
     ) async -> (likedSongs: [Song], likedDiagnostic: String,
                 collectedItems: [RecommendationItem], collectedDiagnostic: String) {
+        let likelistSongs = await neteaseLikedViaLikelist(session: session)
         let (playlists, listFailure) = await neteaseUserPlaylists(session: session)
         guard let playlists else {
+            if let likelistSongs {
+                return (likelistSongs,
+                        "我喜欢成功：\(likelistSongs.count) 首（likelist \(likelistSongs.count)）",
+                        [], "收藏歌单失败：\(listFailure)")
+            }
             return ([], "我喜欢失败：\(listFailure)",
                     [], "收藏歌单失败：\(listFailure)")
         }
@@ -2053,6 +2121,13 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             )
         }
         let collectedDiagnostic = "收藏歌单成功：\(collected.count) 个"
+        // v48：likelist 已拿到就用它（强一致源优先），歌单列表
+        // 本身只剩产出收藏歌单与回退两项职责。
+        if let likelistSongs {
+            return (likelistSongs,
+                    "我喜欢成功：\(likelistSongs.count) 首（likelist \(likelistSongs.count)）",
+                    collected, collectedDiagnostic)
+        }
         guard let first = playlists.first,
               let playlistID = (first["id"] as? Int).map(String.init)
                 ?? (first["id"] as? String) else {
@@ -2065,7 +2140,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             return ([], "我喜欢失败：歌单详情未返回数据",
                     collected, collectedDiagnostic)
         }
-        return (songs, "我喜欢成功：\(songs.count) 首",
+        return (songs, "我喜欢成功：\(songs.count) 首（歌单回退 \(songs.count)）",
                 collected, collectedDiagnostic)
     }
 
