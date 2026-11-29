@@ -879,8 +879,21 @@ final class QishuiClient: ObservableObject {
             let token = try await ensureClientToken(record: record)
             headers = ["access-token": token]
         }
+        // v47：喜欢取数绑定期给 URL query 追加逐发不同的
+        // _juhe_ts 破服务端边缘缓存。加在签名之后且不破签：
+        // guard 签名串只含 ticket/path/timestamp（path 不含
+        // query），且 headers 在上一段已算完；commonParams 本
+        // 就带 _timestamp/_nonce 等 24 项，服务端对未知 query
+        // 项历来忽略，风险低（考据见 V47-NOTES）。
+        var query = commonParams()
+        if DefaultMusicSourceAPI.bustServerCache {
+            query.append((
+                "_juhe_ts",
+                DefaultMusicSourceAPI.juheBustTimestamp
+            ))
+        }
         guard let url = makeURL(
-            Self.platformBase + path, query: commonParams()
+            Self.platformBase + path, query: query
         ) else { throw QishuiError.server("汽水音乐请求地址构造失败") }
         let json = try await http(url: url, jsonBody: merged, headers: headers).json
         return QishuiJSON.obj(json, "data")
