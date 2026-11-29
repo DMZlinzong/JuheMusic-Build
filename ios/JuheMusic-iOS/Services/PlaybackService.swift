@@ -229,6 +229,55 @@ final class PlaybackService: NSObject, ObservableObject {
         await play(song: queue[prevIndex])
     }
 
+    /// 下载页删歌时调用（v41）：按文件名基名匹配（与下载文件名/
+    /// 登记表同一把钥匙，登记歌与按文件名回解的本地歌都能对上）。
+    /// - 删的正是当前歌曲：作废在途解析，从队列摘除同名条目，
+    ///   有剩余就顺延播下一首（下标取模，与 next() 的环绕一致），
+    ///   队列空了就停播并清空当前 item——不留指向已删文件的播放项。
+    /// - 当前歌曲未被删：只把队列里的同名条目摘掉并同步快照。
+    func handleDeletedDownload(baseName: String) async {
+        let remaining = queue.filter { $0.safeFileBaseName != baseName }
+        guard let current = currentSong,
+              current.safeFileBaseName == baseName else {
+            if remaining.count != queue.count {
+                queue = remaining
+                if let song = currentSong,
+                   let idx = remaining.firstIndex(where: {
+                       $0.id == song.id && $0.source == song.source
+                   }) {
+                    currentIndex = idx
+                }
+                persistProgress(force: true)
+            }
+            return
+        }
+        playGeneration += 1
+        queue = remaining
+        guard !remaining.isEmpty else {
+            statusObservation?.invalidate()
+            statusObservation = nil
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            currentSong = nil
+            currentIndex = 0
+            isPlaying = false
+            isLoading = false
+            position = 0
+            duration = 0
+            lyrics = .empty
+            playbackError = nil
+            currentQualityText = nil
+            queueStore.clear()
+            updateNowPlaying()
+            return
+        }
+        let nextIndex = currentIndex % remaining.count
+        currentIndex = nextIndex
+        currentSong = remaining[nextIndex]
+        persistProgress(force: true)
+        await play(song: remaining[nextIndex])
+    }
+
     func seek(to seconds: TimeInterval) {
         let time = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
         player.seek(to: time)
