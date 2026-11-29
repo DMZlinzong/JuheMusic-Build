@@ -2176,14 +2176,243 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return (songs, "每日推荐成功：\(songs.count) 首（歌单 \(dissid)）")
     }
 
-    /// 我喜欢（安卓 likedSongs）：DissInfo 的固定目录 dirid=201 就是“我喜欢”，
-    /// disstid=0；enc_host_uin 必须带 encryptUin，缺失时按安卓同款文案报错，
-    /// 不发注定失败的请求。
+    /// 我喜欢（v49 分发）：先走网页端 fav 资产口强一致源
+    /// （qqLikedSongsViaWebAsset），成功即用它并在诊断标注
+    /// 「网页口 K」；失败/空才整条回退 DissInfo 歌单路
+    /// （qqLikedSongsViaDiss，标注「歌单回退 K」+ 网页口探测
+    /// 摘要）。三条入口（qqUserSections / homeFeed /
+    /// likedOnlyFeed）都只经本方法，重验/心跳自动走新源
+    /// （选型考据见 V49-NOTES）。
+    private func qqLikedSongs(
+        session: MusicSession
+    ) async -> (songs: [Song], diagnostic: String) {
+        let web = await qqLikedSongsViaWebAsset(session: session)
+        if let result = web.result {
+            return result
+        }
+        let fallback = await qqLikedSongsViaDiss(session: session)
+        var diagnostic = fallback.diagnostic
+        if diagnostic.contains("成功") {
+            let marker = "（歌单回退 \(fallback.songs.count)）"
+            let prefix = "我喜欢成功：已拉 \(fallback.songs.count)"
+            if diagnostic.hasPrefix(prefix) {
+                diagnostic.insert(
+                    contentsOf: marker,
+                    at: diagnostic.index(
+                        diagnostic.startIndex, offsetBy: prefix.count
+                    )
+                )
+            } else {
+                diagnostic += marker
+            }
+            if !web.probe.isEmpty {
+                diagnostic += "；网页口：\(web.probe)"
+            }
+        }
+        return (fallback.songs, diagnostic)
+    }
+
+    /// v49：QQ 我喜欢网页端强一致源——老 y.qq.com 个人主页的
+    /// fav 资产口 fcg_get_profile_order_asset（读资产关系本身，
+    /// 不经 DissInfo 的歌单物化；考据见 V49-NOTES）。reqtype
+    /// 歌曲档在公开文档里只剩 0/1 两候选，运行时依次探测：
+    /// code==0、找到歌曲形条目容器、≥1 条成 Song 才算命中。
+    /// result 为 nil 时 probe 带探测摘要，供回退诊断展示。
+    private func qqLikedSongsViaWebAsset(
+        session: MusicSession
+    ) async -> (result: (songs: [Song], diagnostic: String)?,
+                probe: String) {
+        let uin = (session.qqUin ?? session.accountID)
+            .filter { $0 >= "0" && $0 <= "9" }
+        guard !uin.isEmpty else {
+            return (nil, "缺 uin，未发请求")
+        }
+        var probeParts: [String] = []
+        for reqtype in [0, 1] {
+            let attempt = await qqWebAssetAttempt(
+                reqtype: reqtype, session: session
+            )
+            probeParts.append(attempt.probe)
+            if let songs = attempt.songs {
+                return ((songs, "我喜欢成功：\(songs.count) 首"
+                    + "（网页口 \(songs.count)；\(attempt.probe)）"),
+                    attempt.probe)
+            }
+        }
+        return (nil, probeParts.joined(separator: "；"))
+    }
+
+    /// 网页口单档探测：sin/ein 窗口 100 分页（jsososo reqtype=3
+    /// 实证语义），收满 total 或本页条数 < 窗口即停，上限 30
+    /// 页；页首条 key 与上一页相同（服务端忽略 sin 重吐）即
+    /// 停，防灌数。不下去重：同歌在「我喜欢」里合法出现两次
+    /// （v38 实证），保持服务端原序原数。条目解析复用 DissInfo
+    /// 路同款（Song(from:) 严形 + qqFallbackSong 松散形，后者
+    /// 已认老 fcg 的 songname 形）；无歌曲 id 的条目判异形
+    /// 跳过，有 id 却解析不成的计「仅 id」——仓内无已实证的
+    /// QQ 批量详情补全口，不新发明，形状由探针暴露。
+    private func qqWebAssetAttempt(
+        reqtype: Int, session: MusicSession
+    ) async -> (songs: [Song]?, probe: String) {
+        let pageSize = 100
+        var collected: [Song] = []
+        var rawTotal = 0
+        var idOnlyTotal = 0
+        var serverTotal: Int?
+        var lastFirstKey: String?
+        var sin = 0
+        for pageIndex in 0..<30 {
+            let request: URLRequest
+            do {
+                request = try SourceEndpoints.qqFavAssetRequest(
+                    reqtype: reqtype, sin: sin,
+                    ein: sin + pageSize, session: session
+                )
+            } catch {
+                return (nil, "reqtype=\(reqtype) 请求构造失败")
+            }
+            let data: Data
+            do {
+                data = try await perform(request)
+            } catch {
+                if !collected.isEmpty {
+                    return (collected, "reqtype=\(reqtype) 原始 "
+                        + "\(rawTotal) 解析 \(collected.count)"
+                        + "（第 \(pageIndex + 1) 页网络失败，部分成功）")
+                }
+                return (nil, "reqtype=\(reqtype) 请求失败："
+                    + error.localizedDescription)
+            }
+            guard let json = try? JSONSerialization.jsonObject(
+                with: data
+            ) as? [String: Any] else {
+                return (nil, "reqtype=\(reqtype) 响应不是 JSON")
+            }
+            if let code = json["code"] as? Int, code != 0 {
+                return (nil, "reqtype=\(reqtype) code=\(code)")
+            }
+            guard let payload = json["data"] as? [String: Any] else {
+                return (nil, "reqtype=\(reqtype) 响应缺少 data")
+            }
+            // 条目容器：先认已知键名，再退到「data 里第一个歌曲
+            // 形条目数组」的通用扫描（键名未被公开文档实证，
+            // 靠形状认，不靠猜名）。
+            var entries: [[String: Any]]?
+            for key in ["songlist", "list", "songs", "songList"] {
+                if let arr = payload[key] as? [[String: Any]] {
+                    entries = arr
+                    break
+                }
+            }
+            if entries == nil {
+                for value in payload.values {
+                    if let arr = value as? [[String: Any]],
+                       let first = arr.first,
+                       Self.qqAssetEntryHasSongID(first) {
+                        entries = arr
+                        break
+                    }
+                }
+            }
+            guard let pageEntries = entries else {
+                if pageIndex == 0 {
+                    let keys = payload.keys.sorted()
+                        .joined(separator: "/")
+                    return (nil, "reqtype=\(reqtype) 无歌曲容器"
+                        + "（data 键：\(keys)）")
+                }
+                break
+            }
+            if let total = (payload["totalsong"] as? Int)
+                ?? (payload["total"] as? Int)
+                ?? (payload["totalsongnum"] as? Int)
+                ?? (payload["songnum"] as? Int) {
+                serverTotal = total
+            }
+            // 页首 key 重复 = 服务端没吃 sin 在重吐整页，停。
+            if let first = pageEntries.first {
+                let key = Self.qqAssetEntryKey(first)
+                if let key, key == lastFirstKey { break }
+                lastFirstKey = key
+            }
+            rawTotal += pageEntries.count
+            for entry in pageEntries {
+                let dict = (entry["song"] as? [String: Any]) ?? entry
+                guard Self.qqAssetEntryHasSongID(dict)
+                    || Self.qqAssetEntryHasSongID(entry) else {
+                    continue
+                }
+                if let song = Song(from: dict, source: .qq)
+                    ?? Self.qqFallbackSong(from: entry) {
+                    collected.append(song)
+                } else {
+                    idOnlyTotal += 1
+                }
+            }
+            if pageEntries.count < pageSize { break }
+            if let serverTotal, rawTotal >= serverTotal { break }
+            sin += pageSize
+        }
+        var probe = "reqtype=\(reqtype) 原始 \(rawTotal)"
+            + " 解析 \(collected.count)"
+        if idOnlyTotal > 0 { probe += " 仅id \(idOnlyTotal)" }
+        if let serverTotal { probe += " 服务端共 \(serverTotal)" }
+        if collected.isEmpty {
+            return (nil, probe)
+        }
+        return (collected, probe)
+    }
+
+    /// 网页口条目是否带歌曲 id（songmid/mid 字符串或 songid/
+    /// 数字 id）——资产口其他资产类型（歌单/专辑/歌手）的条目
+    /// 靠这一关与歌曲形区分，避免把歌单条目误当歌收下。
+    private static func qqAssetEntryHasSongID(
+        _ entry: [String: Any]
+    ) -> Bool {
+        for key in ["songmid", "mid", "qq_mid"] {
+            if let value = entry[key] as? String, !value.isEmpty {
+                return true
+            }
+        }
+        for key in ["songid", "id"] {
+            if entry[key] is Int { return true }
+            if let value = entry[key] as? String,
+               Int64(value) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 网页口条目的页首去重 key（与 DissInfo 路 fullKey 同
+    /// 口径：id|收藏时间|标题，三样都取不到时用条目键名拼）。
+    private static func qqAssetEntryKey(
+        _ entry: [String: Any]
+    ) -> String? {
+        let dict = (entry["song"] as? [String: Any]) ?? entry
+        let id = (dict["songmid"] as? String)
+            ?? (dict["mid"] as? String)
+            ?? (dict["songid"] as? Int).map(String.init)
+            ?? (dict["id"] as? Int).map(String.init)
+            ?? (dict["songid"] as? String)
+            ?? (dict["id"] as? String)
+        guard let id, !id.isEmpty else { return nil }
+        let title = (dict["songname"] as? String)
+            ?? (dict["name"] as? String)
+            ?? (dict["title"] as? String) ?? ""
+        let favTime = Song.extractFavoriteTime(from: [entry, dict])
+        return "\(id)|\(favTime)|\(title)"
+    }
+
+    /// 我喜欢歌单路（v49 起为回退）：DissInfo 的固定目录
+    /// dirid=201 就是“我喜欢”，disstid=0；enc_host_uin 必须
+    /// 带 encryptUin，缺失时按安卓同款文案报错，不发注定
+    /// 失败的请求。
     /// v23（工作流 C）：分页拉全——安卓 QqMusicRepository.likedSongs 以
     /// offset/limit=100 分页、读第一页的 total（DissInfo data.total_song_num）
     /// 直到收满，最多 100 页。v21 只拉第一页 100 首，真机上用户歌单超过
     /// 100 首时永远只显示 99 首。
-    private func qqLikedSongs(
+    private func qqLikedSongsViaDiss(
         session: MusicSession
     ) async -> (songs: [Song], diagnostic: String) {
         guard let encryptUin = session.qqEncryptUin, !encryptUin.isEmpty else {
@@ -2874,6 +3103,55 @@ enum SourceEndpoints {
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         return request
+    }
+
+    /// v49：QQ 网页端 fav 资产口请求（老 y.qq.com 个人主页
+    /// fcg_get_profile_order_asset，jsososo 实证形状，考据见
+    /// V49-NOTES）：GET c.y.qq.com/fav/fcgi-bin/…，query 带
+    /// ct/cid/userid/reqtype/sin/ein + 网页端通用参数，g_tk
+    /// 按 hash33(musickey) 计算（无 musickey 退 5381），Cookie
+    /// 用会话整串。喜欢取数绑定期追加 _juhe_ts（v47 兼容，
+    /// GET 口的随机参落点，服务端忽略未知 query 是 fcg 惯例）。
+    static func qqFavAssetRequest(
+        reqtype: Int, sin: Int, ein: Int, session: MusicSession
+    ) throws -> URLRequest {
+        let uin = (session.qqUin ?? session.accountID)
+            .filter { $0 >= "0" && $0 <= "9" }
+        var query: [String: String] = [
+            "ct": "20", "cid": "205360956",
+            "userid": uin, "reqtype": String(reqtype),
+            "sin": String(sin), "ein": String(ein),
+            "loginUin": uin, "hostUin": "0",
+            "format": "json", "inCharset": "utf8",
+            "outCharset": "utf-8", "notice": "0",
+            "platform": "yqq.json", "needNewCode": "0",
+            "g_tk": qqGTk(from: session),
+        ]
+        if DefaultMusicSourceAPI.bustServerCache {
+            query["_juhe_ts"] = DefaultMusicSourceAPI.juheBustTimestamp
+        }
+        var request = try get(
+            base: SourceConfiguration.default.qqBaseURL,
+            path: "fav/fcgi-bin/fcg_get_profile_order_asset.fcg",
+            query: query, session: session
+        )
+        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        request.setValue(QQDevice.userAgent, forHTTPHeaderField: "User-Agent")
+        return request
+    }
+
+    /// 网页端 g_tk 标准算法：hash33(musickey)——5381 起，逐字
+    /// hash += (hash << 5) + code，结果 & 0x7fffffff；会话里
+    /// 没有 musickey 时退歌词口实证的无登录值 5381。
+    private static func qqGTk(from session: MusicSession) -> String {
+        guard let key = qqMusicKey(from: session), !key.isEmpty else {
+            return "5381"
+        }
+        var hash: Int64 = 5381
+        for scalar in key.unicodeScalars {
+            hash += (hash << 5) + Int64(scalar.value)
+        }
+        return String(hash & 0x7fffffff)
     }
 
     /// 从会话 Cookie 串里取 musickey（qm_keyst 优先，退 qqmusic_key）。
