@@ -480,7 +480,7 @@ final class QishuiClient: ObservableObject {
     /// 两轮（v30/v38）已对齐安卓、设备仍拉 0，靠这条探针进首页
     /// 诊断行拿原始回话定因（见 V39-NOTES S1 的判读表）。
     private(set) var lastCollectionProbe: String = ""
-    /// v39 探针前缀（请求事实部分，probeCollectionPage 拼接用；
+    /// v42 探针前缀（请求事实部分，likedSongs 拼接用；
     /// 存储属性必须在类主体声明，不能放扩展）。
     private var collectionProbePrefix: String = ""
     /// guard 自检结论（首次登录时跑一次，登录页诊断区显示）。
@@ -1099,227 +1099,82 @@ extension QishuiClient {
         return songs
     }
 
-    /// 我喜欢（/me/collection/mixed/，签名）：分页拉全。
-    /// v40（ITEM Q1）：v39 设备实测 data 四键齐全但 mixed_collections
-    /// 不是字典数组——本轮取数下钻对象内部（collectionEntries）、
-    /// 分页字段兼读 mixed 内层、探针升级为全键值类型形状图。
-    /// v39（ITEM S1）：请求与安卓逐值再核无异（见 V39-NOTES），本轮
-    /// 加原始回话探针（lastCollectionProbe）+ 四键落空时扫 data 值
-    /// 兜底 + media 本体解包，探针随诊断行上首页。
-    /// v38（ITEM R3）：按安卓 collectedTracks 逐项对齐重写——此前
-    /// 拉回恒 0（诊断还报「成功：0 首」）：① 首游标安卓是 ""、
-    /// iOS 发 "0"（v30 在歌单路修过同款、喜欢路漏改）；② 条目
-    /// 数组安卓在 data 层按 mixed_collections → items → media →
-    /// media_list 四键兜底，iOS 只试前两个；③ 主凶是解包键错位：
-    /// 安卓 songFromEntry 走 media.track_entity 链，iOS 却下钻
-    /// media.media_list 当候选——真实条目无 media_list 时候选退化
-    /// 为 media 本体、base_info 为空，逐条被判 nil 静默丢弃。
+    /// 我喜欢（v42 定版，安卓 likedSongs 同构）：**不走**
+    /// /me/collection/mixed/——安卓 likedSongs
+    /// （QishuiRepository$likedSongs$2，kt 275-278）走歌单路：
+    /// accountPlaylists 里找 base_info.type == 1 的喜欢歌单，
+    /// 再 playlistSongs(onlyTracks=true, kind="auto") 拉曲目。
+    /// collectedTracks 是同步对账路，本账号服务器回 total_num=0
+    /// （v41 探针实测）——问错了集合，与解析无关。嫌疑结案：
+    /// uid 安卓/iOS 同源（/me/info/ 的 my_info.id）同类型
+    /// （字符串进 common_params.user_id）；item_types 安卓实发
+    /// ["track"] 与 iOS 旧发逐字一致，且新路根本不发它。
     func likedSongs(record: QishuiRecord) async throws -> [Song] {
-        // v39（ITEM S1）：探针从请求事实起记——uid 只记有/空（布尔），
-        // 不记值；回话部分在每页返回后刷新（见 probeCollectionPage）。
-        collectionProbePrefix = "uid\(record.uid.isEmpty ? "空" : "有")"
+        // 探针（v42 精简）：只记计数与命中事实，不记任何值。
+        collectionProbePrefix = "uid\(record.uid.isEmpty ? "空" : "有")型串"
         lastCollectionProbe = "探针：\(collectionProbePrefix)"
+        let playlists = try await accountPlaylists(record: record)
+        guard let liked = playlists.first(where: { $0.type == 1 }) else {
+            lastCollectionProbe = "探针：\(collectionProbePrefix)"
+                + " 歌单\(playlists.count)个 无type1喜欢歌单"
+            throw QishuiError.server("未找到汽水音乐喜欢歌单")
+        }
+        // 安卓 playlistSongs(kind="auto")：先签名，失败换公开路。
+        do {
+            return try await likedPlaylistSongs(
+                playlistID: liked.id, ownerID: liked.ownerID,
+                record: record, signed: true
+            )
+        } catch {
+            return try await likedPlaylistSongs(
+                playlistID: liked.id, ownerID: liked.ownerID,
+                record: record, signed: false
+            )
+        }
+    }
+
+    /// 喜欢歌单曲目（安卓 playlistSongs 的 onlyTracks=true 分支）：
+    /// /playlist/detail/，body{playlist_id, owner_id, count 100,
+    /// cursor, type 整数 1}，首游标 ""，条目 media_entities ??
+    /// media_list，逐条 songFromEntry 同构解析
+    /// （songFromCollectionEntry），末尾按歌曲 id 去重保序
+    /// （安卓 distinctBy qishuiId）。
+    private func likedPlaylistSongs(
+        playlistID: String, ownerID: String,
+        record: QishuiRecord, signed: Bool
+    ) async throws -> [Song] {
         var songs: [Song] = []
         var cursor = ""
         var seenCursors: Set<String> = []
+        var rawTotal = 0
+        var unpackFailed = 0
         for _ in 0..<500 {
             guard seenCursors.insert(cursor).inserted else { break }
-            let data = try await platform(path: "/me/collection/mixed/", body: [
-                "count": 100, "cursor": cursor, "item_types": ["track"],
-            ], signed: true, record: record)
-            // v40（ITEM Q1）：多层取数（见 collectionEntries）——
-            // v39 设备实测：data 顶层四键齐全、err 0，但
-            // mixed_collections 不是字典数组（四键 + 值扫全落空），
-            // 最可能是对象包着内层数组，本轮下钻对象内部找。
-            let (hitKey, entries) = collectionEntries(from: data)
-            if entries.isEmpty {
-                probeCollectionPage(
-                    data: data, hitKey: "", rawCount: 0, parsedDelta: 0,
-                    typeFiltered: 0, unpackFailed: 0, firstEntry: nil
-                )
-                break
-            }
-            let parsedBefore = songs.count
-            var typeFiltered = 0
-            var unpackFailed = 0
-            var firstEntry: [String: Any]?
+            let data = try await platform(path: "/playlist/detail/", body: [
+                "playlist_id": playlistID, "owner_id": ownerID,
+                "count": 100, "cursor": cursor, "type": 1,
+            ], signed: signed, record: record)
+            var entries = QishuiJSON.arr(data, "media_entities")
+            if entries.isEmpty { entries = QishuiJSON.arr(data, "media_list") }
+            if entries.isEmpty { break }
+            rawTotal += entries.count
             for entry in entries {
-                if firstEntry == nil { firstEntry = entry }
-                switch appendTracks(fromCollectionEntry: entry, into: &songs) {
-                case .added: break
-                case .typeFiltered: typeFiltered += 1
-                case .unpackFailed: unpackFailed += 1
+                if let song = Self.songFromCollectionEntry(entry) {
+                    songs.append(song)
+                } else {
+                    unpackFailed += 1
                 }
             }
-            probeCollectionPage(
-                data: data, hitKey: hitKey, rawCount: entries.count,
-                parsedDelta: songs.count - parsedBefore,
-                typeFiltered: typeFiltered,
-                unpackFailed: unpackFailed, firstEntry: firstEntry
-            )
-            // v40（ITEM Q1）：分页字段 data 层优先、mixed 对象
-            // 内层次之——v39 实测 has_more 键在 data 层却读「无」，
-            // 不排除真值在内层（bool() 本身已兼容 Bool/数字/串）。
-            let mixed = QishuiJSON.obj(data, "mixed_collections")
-            var hasMore = QishuiJSON.bool(data, "has_more")
-            var next = QishuiJSON.str(data, "next_cursor")
-            if data["has_more"] == nil, !mixed.isEmpty {
-                hasMore = QishuiJSON.bool(mixed, "has_more")
-            }
-            if next.isEmpty, !mixed.isEmpty {
-                next = QishuiJSON.str(mixed, "next_cursor")
-            }
-            guard hasMore, !next.isEmpty, next != cursor else { break }
+            lastCollectionProbe = "探针：\(collectionProbePrefix)"
+                + " 喜欢歌单命中 原始\(rawTotal) 解析\(songs.count)"
+                + (unpackFailed > 0 ? " 解包失败\(unpackFailed)" : "")
+            let next = QishuiJSON.str(data, "next_cursor")
+            guard QishuiJSON.bool(data, "has_more"),
+                  !next.isEmpty, next != cursor else { break }
             cursor = next
         }
-        return songs
-    }
-
-    /// v40（ITEM Q1）：收藏条目数组的多层取数，返回 (命中路径, 条目)。
-    /// ① data 层四键直取数组（安卓 collectedTracks 同顺序）；
-    /// ② mixed_collections 为对象时下钻：内层候选键直取 → 内层
-    /// 值扫兜底 → 再下钻一层（内层对象值里的数组键）；
-    /// ③ data 值扫兜底（v39 原路，条目藏在第五种键名下时）。
-    private func collectionEntries(
-        from data: [String: Any]
-    ) -> (hitKey: String, entries: [[String: Any]]) {
-        for key in ["mixed_collections", "items", "media", "media_list"] {
-            let candidate = QishuiJSON.arr(data, key)
-            if !candidate.isEmpty { return (key, candidate) }
-        }
-        let mixed = QishuiJSON.obj(data, "mixed_collections")
-        if !mixed.isEmpty {
-            for key in ["items", "media", "media_list", "list",
-                        "collections", "tracks", "songs",
-                        "mixed_collections"] {
-                let candidate = QishuiJSON.arr(mixed, key)
-                if !candidate.isEmpty {
-                    return ("mixed_collections." + key, candidate)
-                }
-            }
-            for (key, value) in mixed {
-                if let array = value as? [[String: Any]], !array.isEmpty {
-                    return ("mixed_collections.兜底:" + key, array)
-                }
-            }
-            for (outerKey, value) in mixed {
-                guard let inner = value as? [String: Any] else { continue }
-                for (key, innerValue) in inner {
-                    if let array = innerValue as? [[String: Any]],
-                       !array.isEmpty {
-                        return ("mixed_collections.\(outerKey).\(key)", array)
-                    }
-                }
-            }
-        }
-        for (key, value) in data {
-            if let array = value as? [[String: Any]], !array.isEmpty {
-                return ("兜底:" + key, array)
-            }
-        }
-        return ("", [])
-    }
-
-    /// v40（ITEM Q1）：探针用值类型速记——数组记条数、对象记其
-    /// 键名、数字记值、布尔记真假、字符串只记「串」（不记内容）、
-    /// 空值记「空值」。绝不记任何字符串内容与 token/uid 值。
-    private static func probeDescribe(_ value: Any) -> String {
-        if value is NSNull { return "空值" }
-        if let dict = value as? [String: Any] {
-            return "对象{\(dict.keys.sorted().joined(separator: ","))}"
-        }
-        if let array = value as? [Any] { return "数组\(array.count)" }
-        if let number = value as? NSNumber {
-            if CFGetTypeID(number) == CFBooleanGetTypeID() {
-                return number.boolValue ? "布尔真" : "布尔假"
-            }
-            return "数\(number.stringValue)"
-        }
-        if value is String { return "串" }
-        return "其他"
-    }
-
-    /// v39（ITEM S1）：把一页回话的原始形状并进探针——命中键、原始
-    /// 条目数 vs 本页解析增量、类型过滤/解包失败计数、has_more 有无、
-    /// 首条条目的键名集合（条目级 + media 级 + entity 级）。只记键名
-    /// 与计数，绝不记任何值（token/uid/标题都不进探针）。
-    /// v40（ITEM Q1）：探针升级为「形状图」——data 每个顶层键记
-    /// 值类型（probeDescribe：数组条数/对象键名/数字值/布尔真假），
-    /// mixed_collections 为对象时另记内层各键与类型，total_num
-    /// 记实际值，has_more 记原始值与类型（data 层无则看内层）。
-    private func probeCollectionPage(
-        data: [String: Any], hitKey: String, rawCount: Int,
-        parsedDelta: Int, typeFiltered: Int, unpackFailed: Int,
-        firstEntry: [String: Any]?
-    ) {
-        var parts: [String] = []
-        // 能走到这里说明 http() 已放行：HTTP 2xx 且业务 err 为 0
-        //（非 2xx / err≠0 都在 http() 抛错，失败文案自带状态/err）。
-        parts.append("HTTP 2xx err 0")
-        parts.append("键\(hitKey.isEmpty ? "无" : hitKey)")
-        let dataShape = data.keys.sorted().map { key in
-            "\(key)=\(Self.probeDescribe(data[key]!))"
-        }.joined(separator: ",")
-        parts.append("data型[\(dataShape)]")
-        let mixed = QishuiJSON.obj(data, "mixed_collections")
-        if !mixed.isEmpty {
-            let mixedShape = mixed.keys.sorted().map { key in
-                "\(key)=\(Self.probeDescribe(mixed[key]!))"
-            }.joined(separator: ",")
-            parts.append("mixed型[\(mixedShape)]")
-        }
-        parts.append("原始\(rawCount)")
-        parts.append("解析\(parsedDelta)")
-        if typeFiltered > 0 { parts.append("类型滤\(typeFiltered)") }
-        if unpackFailed > 0 { parts.append("解包失败\(unpackFailed)") }
-        if let raw = data["has_more"] {
-            parts.append("has_more原[\(Self.probeDescribe(raw))]")
-        } else if let raw = mixed["has_more"] {
-            parts.append("has_more原[mixed:\(Self.probeDescribe(raw))]")
-        } else {
-            parts.append("has_more原[无键]")
-        }
-        if data["total_num"] != nil {
-            parts.append("total_num \(QishuiJSON.num(data, "total_num"))")
-        } else if mixed["total_num"] != nil {
-            parts.append("total_num \(QishuiJSON.num(mixed, "total_num"))")
-        }
-        if let firstEntry {
-            parts.append("首条键[\(firstEntry.keys.sorted().joined(separator: ","))]")
-            let media = QishuiJSON.obj(firstEntry, "media")
-            if !media.isEmpty {
-                parts.append("media键[\(media.keys.sorted().joined(separator: ","))]")
-            }
-            let entity = QishuiJSON.obj(firstEntry, "entity")
-            if !entity.isEmpty {
-                parts.append("entity键[\(entity.keys.sorted().joined(separator: ","))]")
-            }
-        }
-        lastCollectionProbe = "探针：\(collectionProbePrefix) "
-            + parts.joined(separator: " ")
-    }
-
-    /// appendTracks 的三态结果（v39 探针计数用）。
-    private enum AppendOutcome {
-        case added, typeFiltered, unpackFailed
-    }
-
-    private func appendTracks(
-        fromCollectionEntry entry: [String: Any], into songs: inout [Song]
-    ) -> AppendOutcome {
-        // 条目级类型过滤（安卓 collectedTracks 同款）：type /
-        // item_type 非空且不在 {track, song, 1} 时整条跳过。
-        var type = QishuiJSON.str(entry, "type")
-        if type.isEmpty { type = QishuiJSON.str(entry, "item_type") }
-        if !type.isEmpty,
-           !["track", "song", "1"].contains(type.lowercased()) {
-            return .typeFiltered
-        }
-        if let song = Self.songFromCollectionEntry(entry) {
-            songs.append(song)
-            return .added
-        }
-        return .unpackFailed
+        var seen: Set<String> = []
+        return songs.filter { seen.insert($0.id).inserted }
     }
 
     /// 安卓 songFromEntry 的同构：先拿条目本体当 track 试解析；
@@ -1371,6 +1226,9 @@ extension QishuiClient {
         var id: String
         var name: String
         var ownerID: String
+        /// v42：base_info.type（安卓 likedSongs 据此找喜欢歌单：
+        /// type == 1）。
+        var type: Int64 = 0
     }
 
     /// 我的歌单（/me/playlist/，签名）：歌单接口保留在客户端
@@ -1409,7 +1267,8 @@ extension QishuiClient {
                 playlists.append(QishuiPlaylist(
                     id: id,
                     name: QishuiJSON.str(base, "name"),
-                    ownerID: QishuiJSON.str(base, "owner_id")
+                    ownerID: QishuiJSON.str(base, "owner_id"),
+                    type: QishuiJSON.num(base, "type")
                 ))
             }
             let next = QishuiJSON.str(data, "next_cursor")
