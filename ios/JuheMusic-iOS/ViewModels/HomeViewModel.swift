@@ -1,13 +1,23 @@
 import Combine
 import Foundation
 
-/// 首页 ViewModel：搜索（400ms 防抖）+ 推荐加载 + 音源切换。
+/// v31：搜索分组状态（逐源一份）——三源并发同搜、按平台分组同屏，
+/// 单源失败只落在自己组里，不拖垮整页。
+struct SearchGroupState {
+    var songs: [Song] = []
+    var isLoading = false
+    var errorText: String?
+}
+
+/// 首页 ViewModel：搜索（400ms 防抖、三源并发分组）+ 推荐加载。
 @MainActor
 final class HomeViewModel: ObservableObject {
+    /// v31：搜索分组与展示顺序恒定（网易云 → QQ音乐 → 汽水，对安卓截图）。
+    static let searchSourceOrder: [MusicSource] = [.netease, .qq, .qishui]
+
     @Published var keyword = ""
-    @Published var searchResults: [Song] = []
+    @Published var searchGroups: [MusicSource: SearchGroupState] = [:]
     @Published var isSearching = false
-    @Published var selectedSource: MusicSource = .netease
     @Published var errorMessage: String?
     /// v24：点开推荐歌单拉空时的可见提示。v23 是拉空就静默返回（审计
     /// C.1），用户点了完全没反应；现在拉空把原因写到这里，首页显示。
@@ -36,43 +46,81 @@ final class HomeViewModel: ObservableObject {
             .store(in: &cancellables)
     }
 
-    /// 关键词变化时调用：400ms 防抖后搜索。
+    /// 已加载总数（顶部「已加载 N 首」）。
+    var totalSearchCount: Int {
+        Self.searchSourceOrder.reduce(0) { $0 + (searchGroups[$1]?.songs.count ?? 0) }
+    }
+
+    /// 任一组带失败小字（整页空提示与逐组小字二选一用）。
+    var hasSearchError: Bool {
+        searchGroups.values.contains { $0.errorText != nil }
+    }
+
+    func searchGroupSongs(_ source: MusicSource) -> [Song] {
+        searchGroups[source]?.songs ?? []
+    }
+
+    /// 按展示顺序合并的全部搜索结果（「播放搜索结果」与合并队列用）。
+    func mergedSearchResults() -> [Song] {
+        Self.searchSourceOrder.flatMap { searchGroupSongs($0) }
+    }
+
+    /// 关键词变化时调用：400ms 防抖后三源并发搜索（v31 安卓同款分组）。
+    /// 每源独立落地：先回来的先显示，失败只写进自己组的小字。
     func searchKeywordChanged() {
         searchTask?.cancel()
         let keyword = keyword.trimmingCharacters(in: .whitespaces)
         guard !keyword.isEmpty else {
-            searchResults = []
+            searchGroups = [:]
             isSearching = false
+            errorMessage = nil
             return
         }
         isSearching = true
+        errorMessage = nil
+        let api = api
         searchTask = Task {
             try? await Task.sleep(nanoseconds: 400_000_000)
             guard !Task.isCancelled else { return }
-            do {
-                let results = try await api.search(keyword: keyword, source: selectedSource)
-                guard !Task.isCancelled else { return }
-                searchResults = results
-                errorMessage = results.isEmpty ? "没有找到相关歌曲" : nil
-                isSearching = false
-            } catch {
-                guard !Task.isCancelled else { return }
-                errorMessage = (error as? SourceError)?.displayMessage
-                    ?? error.localizedDescription
-                isSearching = false
+            for source in Self.searchSourceOrder {
+                searchGroups[source] = SearchGroupState(isLoading: true)
+            }
+            await withTaskGroup(
+                of: (MusicSource, Result<[Song], Error>).self
+            ) { group in
+                for source in Self.searchSourceOrder {
+                    group.addTask {
+                        do {
+                            return (source, .success(
+                                try await api.search(keyword: keyword, source: source)
+                            ))
+                        } catch {
+                            return (source, .failure(error))
+                        }
+                    }
+                }
+                for await (source, result) in group {
+                    // 关键词已被新输入取代时，旧结果不许落地。
+                    guard !Task.isCancelled,
+                          keyword == self.keyword.trimmingCharacters(in: .whitespaces)
+                    else { return }
+                    switch result {
+                    case .success(let songs):
+                        searchGroups[source] = SearchGroupState(songs: songs)
+                    case .failure(let error):
+                        let message = (error as? SourceError)?.displayMessage
+                            ?? error.localizedDescription
+                        searchGroups[source] = SearchGroupState(errorText: message)
+                    }
+                    isSearching = Self.searchSourceOrder.contains {
+                        searchGroups[$0]?.isLoading == true
+                    }
+                }
             }
         }
     }
 
-    /// 音源切换：清空搜索结果并重载推荐。
-    func sourceChanged() {
-        searchResults = []
-        keyword = ""
-        errorMessage = nil
-        Task { await loadRecommendations() }
-    }
-
-    /// v23（工作流 D）：首页是双平台聚合，与搜索用的 selectedSource 无关，
+    /// v23（工作流 D）：首页是双平台聚合，与搜索的分组状态无关，
     /// 两边会话都传给推荐服务合并加载。v28：三边会话（含汽水）。
     /// v28：缓存先行在 RecommendationsService.load 内（先渲染落盘
     /// 缓存、未过期不重拉）；force=true 供下拉刷新绕过 TTL。
@@ -112,9 +160,26 @@ final class HomeViewModel: ObservableObject {
         return songs
     }
 
-    /// 播搜索结果中的一首（整组结果进队列，从该下标开始）。
-    func playResult(_ song: Song, playback: PlaybackService) async {
-        guard let index = searchResults.firstIndex(of: song) else { return }
-        await playback.playQueue(searchResults, startingAt: index)
+    /// v31：点搜索结果中的一首——以它所在平台组为队列、从该首开始播
+    /// （与该组「播放本列」同一队列语义）。
+    func playSearchResult(
+        _ song: Song, in groupSongs: [Song], playback: PlaybackService
+    ) async {
+        guard let index = groupSongs.firstIndex(of: song) else { return }
+        await playback.playQueue(groupSongs, startingAt: index)
+    }
+
+    /// v31：顶部「播放搜索结果」——按展示顺序合并三组为队列、从头播。
+    func playAllSearchResults(playback: PlaybackService) async {
+        let merged = mergedSearchResults()
+        guard !merged.isEmpty else { return }
+        await playback.playQueue(merged, startingAt: 0)
+    }
+
+    /// v31：每组「播放本列」——只以该组为队列、从头播。
+    func playSearchGroup(_ source: MusicSource, playback: PlaybackService) async {
+        let songs = searchGroupSongs(source)
+        guard !songs.isEmpty else { return }
+        await playback.playQueue(songs, startingAt: 0)
     }
 }
