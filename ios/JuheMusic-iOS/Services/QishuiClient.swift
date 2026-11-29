@@ -381,6 +381,12 @@ enum QishuiError: LocalizedError {
     case loginExpired
     /// client_token 换证失败（多半是存着的 ticket 已被服务端作废）。
     case tokenExchangeFailed(String)
+    /// v34（ITEM 4）：err 28001003 access_token 无效——可恢复错误：
+    /// platform() 捕获后作废内存里的 client_token、重新换证并重试
+    /// 一次；重试仍中才转 loginExpired。此前该码不被识别、直接落
+    /// 泛化 .server：不刷新、不重试、不置过期标记，播放取址当场死、
+    /// 首页收藏被吞成 0（真机实证）。
+    case accessTokenInvalid
     case server(String)
 
     var errorDescription: String? {
@@ -388,6 +394,7 @@ enum QishuiError: LocalizedError {
         case .loginExpired: return "汽水音乐登录失效，请重新登录"
         case .tokenExchangeFailed(let detail):
             return "汽水登录已过期，请重新扫码（换证失败：\(detail)）"
+        case .accessTokenInvalid: return "汽水音乐 access_token 无效"
         case .server(let message): return message
         }
     }
@@ -583,6 +590,8 @@ final class QishuiClient: ObservableObject {
         headers: [String: String] = [:]
     ) async throws -> (json: [String: Any], headers: [String: String]) {
         var request = URLRequest(url: url)
+        // v34：统一 20 秒超时（与网易 EAPI 同规矩，不许无限挂住）。
+        request.timeoutInterval = 20
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         if let jsonBody {
@@ -635,6 +644,11 @@ final class QishuiClient: ObservableObject {
                 markTicketExpired()
                 throw QishuiError.loginExpired
             }
+            // v34（ITEM 4）：28001003 = access_token 无效，先不判死——
+            // 抛给 platform() 作废旧 client_token、重换并重试一次。
+            if err == 28001003 {
+                throw QishuiError.accessTokenInvalid
+            }
             let summary = Self.serverMessageSummary(data: data)
             throw QishuiError.server(
                 "汽水音乐服务异常 (err \(err))"
@@ -672,6 +686,13 @@ final class QishuiClient: ObservableObject {
     }
 
     // MARK: client_token 换证（只存内存；失败 = ticket 大概率已被作废）
+
+    /// v34（ITEM 4）：作废内存里缓存的 client_token——下一次
+    /// ensureClientToken 必然重新换证。此前 token 一旦换到就永久
+    /// 缓存、无任何失效通道，服务端判它无效后全 App 无路可走。
+    func invalidateClientToken() {
+        clientToken = ""
+    }
 
     func ensureClientToken(record: QishuiRecord?) async throws -> String {
         if !clientToken.isEmpty { return clientToken }
@@ -743,7 +764,33 @@ final class QishuiClient: ObservableObject {
 
     /// 返回响应 data 对象。signed=true 走 guard 头（access-token=ticket），
     /// 否则走 client_token。record 为 nil 时只能走未签名（搜索等公开面）。
+    /// v34（ITEM 4）：遇 28001003（access_token 无效）先自愈——作废
+    /// 缓存的 client_token、重新换证、整段重试一次（签名路重试时
+    /// guard 头按新时间戳重签）；重试仍中 28001003 才判登录过期，
+    /// 按既有文案提示重新扫码。收藏（/me/collection/mixed/ 签名路）
+    /// 与取址、搜索同走这条恢复路。
     func platform(
+        path: String, body: [String: Any], signed: Bool,
+        record: QishuiRecord?
+    ) async throws -> [String: Any] {
+        do {
+            return try await platformOnce(
+                path: path, body: body, signed: signed, record: record
+            )
+        } catch QishuiError.accessTokenInvalid {
+            invalidateClientToken()
+            do {
+                return try await platformOnce(
+                    path: path, body: body, signed: signed, record: record
+                )
+            } catch QishuiError.accessTokenInvalid {
+                markTicketExpired()
+                throw QishuiError.loginExpired
+            }
+        }
+    }
+
+    private func platformOnce(
         path: String, body: [String: Any], signed: Bool,
         record: QishuiRecord?
     ) async throws -> [String: Any] {
@@ -1191,6 +1238,7 @@ extension QishuiClient {
             throw QishuiError.server("汽水音乐没有返回可播放地址")
         }
         var request = URLRequest(url: url)
+        request.timeoutInterval = 20
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         guard let (data, response) = try? await urlSession.data(for: request),
               let httpResponse = response as? HTTPURLResponse,
