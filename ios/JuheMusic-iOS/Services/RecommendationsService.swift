@@ -191,13 +191,85 @@ final class RecommendationsService: ObservableObject {
         "qq=\(qq?.accountID ?? "-")|wy=\(netease?.accountID ?? "-")|qs=\(qishui?.accountID ?? "-")"
     }
 
-    /// 缓存失效入口：账号变化由 accountKey 不匹配自动处理；将来 iOS
-    /// 若加收藏切换（增减爱心），改完必须调本方法（或直接 load(force:
-    /// true)），否则下次打开会复活旧数据——当前 iOS 无收藏写入口，
-    /// 收藏变化只来自登录态变化（键变自动失效）与他端修改（TTL 兜底）。
+    /// 缓存失效入口：账号变化由 accountKey 不匹配自动处理。
+    /// v38（ITEM R4）订正：v35 起 iOS 已有收藏写入口（播放页爱心），
+    /// 收藏变化不再靠本方法/TTL 兜底——改由 reconcileFavorites 在
+    /// 切换当下同步补丁 sections 并回写落盘缓存（见下）。
     func invalidateCache() {
         HomeFeedCacheStore.clear()
         lastRefreshAt = nil
+    }
+
+    /// v38（ITEM R4）：收藏切换后即时补丁首页「收藏歌曲」区。
+    /// 此前断点：播放页爱心只改 FavoritesState（爱心态），首页
+    /// 列表/英雄区计数的数据源 sections 与落盘缓存无人通知，
+    /// 在聚合里收藏/取消成功（原平台已确认落库）后，首页要等
+    /// 下次全量刷新（还被 10 分钟 TTL 挡）才变，冷启动更会被
+    /// 落盘旧缓存复活。现在 HomeView 观察 FavoritesState.songs，
+    /// 每次变化（乐观翻转与失败回滚都经它）调本方法对齐：
+    /// - 删行：真收藏行（sourceLabel == nil）里键不在状态集的；
+    ///   云盘行（sourceLabel != nil）不是点赞收藏，永不动。
+    /// - 加行：状态集里缺的新收藏按状态集顺序（新收藏在前）
+    ///   整段插到列表头部，并给 favoriteTime 补当前时间，
+    ///   与合并排序口径一致。
+    /// - items 预览同步重建（占位行 + 前 60 首），英雄区计数由
+    ///   sections 派生、自动跟着变。
+    /// - 补丁后按当前账号键回写落盘缓存，冷启动不复活旧列表。
+    /// load() 发布新数据时先以新 sections 重建 FavoritesState，
+    /// 随后触发的 reconcile 与新数据自洽、恒为空操作。
+    func reconcileFavorites(withLikes likes: [Song]) {
+        let apply = {
+            guard let index = self.sections.firstIndex(
+                where: { $0.title == "收藏歌曲" }
+            ) else { return }
+            var section = self.sections[index]
+            let all = section.allSongs
+                ?? section.items.compactMap { $0.song }
+            let key: (Song) -> String = {
+                "\($0.source.rawValue)|\($0.id)"
+            }
+            let stateKeys = Set(likes.map(key))
+            var patched = all.filter { song in
+                song.sourceLabel != nil || stateKeys.contains(key(song))
+            }
+            let presentKeys = Set(
+                patched.filter { $0.sourceLabel == nil }.map(key)
+            )
+            let now = Int64(Date().timeIntervalSince1970 * 1000)
+            let additions = likes
+                .filter { !presentKeys.contains(key($0)) }
+                .map { song -> Song in
+                    var song = song
+                    if song.favoriteTime == nil { song.favoriteTime = now }
+                    return song
+                }
+            patched = additions + patched
+            let changed = patched.count != all.count
+                || zip(patched, all).contains { pair in
+                    key(pair.0) != key(pair.1)
+                        || pair.0.sourceLabel != pair.1.sourceLabel
+                }
+            guard changed else { return }
+            section.allSongs = patched
+            let placeholders = section.items.filter { $0.isPlaceholder }
+            section.items = placeholders + patched.prefix(60).map {
+                RecommendationItem(
+                    title: $0.title, subtitle: $0.artist,
+                    song: $0, keyword: nil
+                )
+            }
+            self.sections[index] = section
+            if let accountKey = self.lastAccountKey {
+                HomeFeedCacheStore.save(
+                    sections: self.sections,
+                    diagnostic: self.lastDiagnostic ?? "",
+                    accountKey: accountKey
+                )
+            }
+        }
+        if Thread.isMainThread { apply() } else {
+            Task { @MainActor in apply() }
+        }
     }
 
     /// v23（工作流 D）：首页改双平台聚合——每日推荐 + 推荐歌单（上部）与
