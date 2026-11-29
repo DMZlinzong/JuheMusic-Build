@@ -423,7 +423,7 @@ final class RecommendationsService: ObservableObject {
         allowFollowUp: Bool = true
     ) async {
         let key = Self.accountKey(
-            qq: qqSession, netease: neteaseSession, qishuiSession: qishuiSession
+            qq: qqSession, netease: neteaseSession, qishui: qishuiSession
         )
         let state = await MainActor.run {
             (hasFavorites: sections.contains { $0.title == "收藏歌曲" },
