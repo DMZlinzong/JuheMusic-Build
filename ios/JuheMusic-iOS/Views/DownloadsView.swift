@@ -3,9 +3,19 @@ import SwiftUI
 /// 下载页：已下载到本地的文件列表。
 /// 保存位置：应用沙盒 Documents/JuheMusic（对标安卓 Download/JuheMusic），
 /// 可在 iPhone/iPad 的“文件”App → 我的 iPhone → 聚合音乐 → JuheMusic 里看到。
+/// v38（ITEM R1）：根容器三页常驻 ZStack 靠 opacity 切页，本页的
+/// .task/.onAppear 只在进程启动时跑一次——此前切到本页从不刷新，
+/// 列表恒停在启动瞬间的快照（通常为空）。现由 ContentView 把
+/// isActive 传入，切到本页即 reload；下载状态变化也 reload，
+/// 刚下完切过来/停在本页都能立刻看到。音频行显示登记表里的
+/// 标题/歌手（旧文件按文件名回解），点击可播。
 struct DownloadsView: View {
     @EnvironmentObject private var downloadService: DownloadService
+    @EnvironmentObject private var playback: PlaybackService
     @State private var files: [DownloadedFile] = []
+
+    /// 本页是否为当前选中页（根容器 opacity 切页的激活信号）。
+    var isActive: Bool = false
 
     var body: some View {
         NavigationStack {
@@ -21,18 +31,7 @@ struct DownloadsView: View {
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(files) { file in
-                            HStack {
-                                Image(systemName: icon(for: file.element))
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(file.fileName)
-                                        .font(.subheadline)
-                                        .lineLimit(1)
-                                    Text("\(file.element.displayName) · \(formatSize(file.sizeBytes))")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                            }
+                            row(for: file)
                         }
                     }
                 }
@@ -40,7 +39,75 @@ struct DownloadsView: View {
             .navigationTitle("下载")
             .task { reload() }
             .onAppear { reload() }
+            .onChange(of: isActive) { _, active in
+                if active { reload() }
+            }
+            .onChange(of: downloadService.states) { _, _ in
+                reload()
+            }
         }
+    }
+
+    @ViewBuilder
+    private func row(for file: DownloadedFile) -> some View {
+        if file.element == .audio, let song = displaySong(for: file) {
+            Button {
+                Task { await playback.playQueue([song], startingAt: 0) }
+            } label: {
+                HStack {
+                    Image(systemName: icon(for: file.element))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(song.title)
+                            .font(.subheadline)
+                            .lineLimit(1)
+                        Text("\(song.artist) · \(file.element.displayName) · \(formatSize(file.sizeBytes))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Image(systemName: "play.circle")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .buttonStyle(.plain)
+        } else {
+            HStack {
+                Image(systemName: icon(for: file.element))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(file.fileName)
+                        .font(.subheadline)
+                        .lineLimit(1)
+                    Text("\(file.element.displayName) · \(formatSize(file.sizeBytes))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+        }
+    }
+
+    /// 音频行展示/播放用的 Song：优先下载登记表（真 id/来源，
+    /// 播放时解析链先命中下载同步的播放缓存、再网络、最后离线
+    /// 同名文件回退）；旧文件无登记时按文件名「歌手 - 歌名」回解
+    /// （按第一个 " - " 切分，拼回 safeFileBaseName 恒等往返，
+    /// 离线回退按基名扫目录必中），来源无从得知时按网易构造，
+    /// 其网络解析会快速失败、最终落到离线文件。
+    private func displaySong(for file: DownloadedFile) -> Song? {
+        let baseName = file.url.deletingPathExtension().lastPathComponent
+        if let registered = DownloadService.registeredSong(forFileBaseName: baseName) {
+            return registered
+        }
+        let parts = baseName.components(separatedBy: " - ")
+        guard parts.count >= 2 else { return nil }
+        let artist = parts[0].trimmingCharacters(in: .whitespaces)
+        let title = parts.dropFirst().joined(separator: " - ")
+            .trimmingCharacters(in: .whitespaces)
+        guard !title.isEmpty else { return nil }
+        return Song(
+            id: "local-file-\(baseName)", title: title, artist: artist,
+            album: nil, source: .netease, duration: 0, coverURL: nil
+        )
     }
 
     private func reload() {
