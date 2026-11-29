@@ -167,11 +167,14 @@ final class RecommendationsService: ObservableObject {
     /// 时间起算。前台重验的短阈值闸看它，不看 lastRefreshAt
     /// （后者在刷新失败时也会被 load 更新，不能代表收藏新鲜）。
     private var lastFavoritesSyncAt: Date?
-    /// v43（ITEM W2）：前台重验阈值——距上次收藏同步超过 60 秒，
-    /// 回前台/回首页标签时绕过 10 分钟 TTL 只重拉三喜欢槽。
-    private static let favoritesRevalidateThreshold: TimeInterval = 60
+    /// v43（ITEM W2）立、v44 订正：前台重验合并窗——回前台/回首页
+    /// 标签每次都重验，仅当上次收藏同步完成不足 5 秒时合并跳过
+    /// （防 scenePhase 与切标签两路同刻触发的重复请求）。v43 的
+    /// 60 秒闸实测挡住的正是「原平台取消后立刻切回」的那一次
+    /// （距冷启动同步常不足 60 秒），v44 起不再设新鲜度门槛。
+    private static let favoritesRevalidateThreshold: TimeInterval = 5
     /// v43（ITEM W2）：重验在途标记，防 scenePhase 与切标签两路
-    /// 触发叠跑（60 秒闸本身也会挡住紧随其后的第二次）。
+    /// 触发叠跑（合并窗也会挡住紧随其后的第二次）。
     private var favoritesRevalidationInFlight = false
 
     init() {
@@ -190,7 +193,7 @@ final class RecommendationsService: ObservableObject {
             lastAccountKey = key
             lastRefreshAt = cached.savedAt
             // v43（ITEM W2）：落盘缓存里的收藏即视为在 savedAt
-            // 同步过，前台重验的 60 秒闸从它起算。
+            // 同步过，前台重验的合并窗从它起算。
             lastFavoritesSyncAt = cached.savedAt
             // v35（ITEM I）：缓存渲染时也把收藏态先灌上，
             // 播放页爱心不等网络回来就有正确状态。
@@ -296,7 +299,7 @@ final class RecommendationsService: ObservableObject {
     /// 时后台静默拉取、原地替换（不清空已有内容）；整页 isLoading 只在
     /// 完全没有任何内容（首装/从未成功）时才置位。force 用于下拉刷新
     /// 与登录态变化后的显式刷新。
-    func load(api: MusicSourceAPI, qqSession: MusicSession?, neteaseSession: MusicSession?, qishuiSession: MusicSession?, force: Bool = false) async {
+    func load(api: MusicSourceAPI, qqSession: MusicSession?, neteaseSession: MusicSession?, qishuiSession: MusicSession?, force: Bool = false, syncSource: String = "自动") async {
         let key = Self.accountKey(
             qq: qqSession, netease: neteaseSession, qishui: qishuiSession
         )
@@ -358,9 +361,14 @@ final class RecommendationsService: ObservableObject {
         await MainActor.run {
             if hasRealContent {
                 self.sections = result.sections
-                self.lastDiagnostic = result.diagnostic
+                // v44：诊断盖「收藏同步 HH:mm:ss 自动/手动」戳，
+                // 用户截图可自证这份列表是哪一秒、由自动重验还是
+                // 手动下拉同步的（落盘也存带戳版）。
+                self.lastDiagnostic = Self.stampingFavoritesSync(
+                    into: result.diagnostic, at: Date(), source: syncSource
+                )
                 // v43（ITEM W2）：全量加载发布真实内容即一次完整
-                // 的收藏同步，前台重验的 60 秒闸从此刻起算。
+                // 的收藏同步，前台重验的合并窗从此刻起算。
                 self.lastFavoritesSyncAt = Date()
                 // v35（ITEM I）：合并收藏同步进共享收藏态，
                 // 播放页爱心据此显示/翻转。
@@ -371,7 +379,7 @@ final class RecommendationsService: ObservableObject {
                 // 快捷搜索当数据缓存下来）。
                 HomeFeedCacheStore.save(
                     sections: result.sections,
-                    diagnostic: result.diagnostic,
+                    diagnostic: self.lastDiagnostic ?? result.diagnostic,
                     accountKey: key
                 )
             } else if !state.hasContent {
@@ -389,31 +397,44 @@ final class RecommendationsService: ObservableObject {
         }
     }
 
-    /// v43（ITEM W2）：前台重验——用户在 QQ/网易/汽水原平台改了
-    /// 收藏，切回聚合时首页 10 分钟 TTL 不再把旧列表钉死：距上次
-    /// 收藏同步超过 60 秒时绕过 TTL，只重拉三平台喜欢槽
-    /// （MusicSourceAPI.likedOnlyFeed），只替换「收藏歌曲」分区，
-    /// 并按 load() 的发布顺序同步 FavoritesState（随后 HomeView
-    /// 的 onChange 触发 reconcile，与新分区自洽、恒为空操作，
-    /// R4 口径不变）与落盘缓存；其余分区与整页加载态一概不动。
+    /// v43（ITEM W2）立、v44 订正：前台重验——用户在 QQ/网易/汽水
+    /// 原平台改了收藏，切回聚合时首页 10 分钟 TTL 不再把旧列表
+    /// 钉死：绕过 TTL 只重拉三平台喜欢槽（MusicSourceAPI
+    /// .likedOnlyFeed），只替换「收藏歌曲」分区，并按 load() 的
+    /// 发布顺序同步 FavoritesState（随后 HomeView 的 onChange
+    /// 触发 reconcile，与新分区自洽、恒为空操作，R4 口径不变）
+    /// 与落盘缓存；其余分区与整页加载态一概不动。
     /// 失败口径：槽内回退上次好数据；任一已登录槽失败且无上次
     /// 好数据时整份不发布，保持现状、绝不清空。尚无内容、没有
     /// 「收藏歌曲」分区（只有本地兜底）或账号键已变时转全量
     /// load(force: true)——账号变化本就该整页换新。
     /// 触发点：HomeView 的 scenePhase 回到 .active、以及切回首页
-    /// 标签（isActiveTab 变 true），两路都过同一 60 秒闸。
+    /// 标签（isActiveTab 变 true）。v43 两路都过 60 秒新鲜度闸，
+    /// 实测把「取消后立刻切回」的那一次挡在门外（用户 18:08
+    /// 澄清：新数目是他手动下拉拉的，自动重验没落地）；v44 改
+    /// 每次触发都重验，仅 5 秒合并窗防两路同刻重复请求。
+    /// v44 传播兜底：本次发布后收藏键集与取数前完全一致（无法
+    /// 区分「真没变」与「平台增删还没传播到列表接口」——QQ 旧案
+    /// 有数秒至数十秒传播延迟）时，15 秒后再自动重验一发
+    /// （allowFollowUp=false，不连环）；键集已变则不发。
     func revalidateFavoritesIfStale(
         api: MusicSourceAPI, qqSession: MusicSession?,
-        neteaseSession: MusicSession?, qishuiSession: MusicSession?
+        neteaseSession: MusicSession?, qishuiSession: MusicSession?,
+        allowFollowUp: Bool = true
     ) async {
         let key = Self.accountKey(
-            qq: qqSession, netease: neteaseSession, qishui: qishuiSession
+            qq: qqSession, netease: neteaseSession, qishuiSession: qishuiSession
         )
         let state = await MainActor.run {
             (hasFavorites: sections.contains { $0.title == "收藏歌曲" },
              lastKey: lastAccountKey,
              lastSync: lastFavoritesSyncAt ?? lastRefreshAt,
-             inFlight: favoritesRevalidationInFlight)
+             inFlight: favoritesRevalidationInFlight,
+             preKeys: Set(
+                 (sections.first { $0.title == "收藏歌曲" }?.allSongs ?? [])
+                     .filter { $0.sourceLabel == nil }
+                     .map { "\($0.source.rawValue)|\($0.id)" }
+             ))
         }
         guard state.hasFavorites, state.lastKey == key else {
             await load(api: api, qqSession: qqSession,
@@ -453,19 +474,23 @@ final class RecommendationsService: ObservableObject {
             qqSession: qqSession, neteaseSession: neteaseSession,
             qishuiSession: qishuiSession, cloudSongs: cloudSnapshot
         )
-        await MainActor.run {
+        let shouldFollowUp = await MainActor.run { () -> Bool in
             favoritesRevalidationInFlight = false
             guard generation == self.loadGeneration,
                   !Task.isCancelled,
                   result.anySuccess,
                   let index = self.sections.firstIndex(
                       where: { $0.title == "收藏歌曲" }
-                  ) else { return }
+                  ) else { return false }
             self.sections[index] = result.section
             FavoritesState.shared.replace(result.section.allSongs ?? [])
-            self.lastDiagnostic = Self.mergingLikedDiagnostics(
-                previous: self.lastDiagnostic,
-                liked: result.likedDiagnostics
+            // v44：合并新喜欢段后盖「收藏同步 HH:mm:ss 自动」戳。
+            self.lastDiagnostic = Self.stampingFavoritesSync(
+                into: Self.mergingLikedDiagnostics(
+                    previous: self.lastDiagnostic,
+                    liked: result.likedDiagnostics
+                ),
+                at: Date(), source: "自动"
             )
             self.lastFavoritesSyncAt = Date()
             HomeFeedCacheStore.save(
@@ -473,7 +498,45 @@ final class RecommendationsService: ObservableObject {
                 diagnostic: self.lastDiagnostic ?? "",
                 accountKey: key
             )
+            // v44 传播兜底判据：发布后的真收藏键集与取数前一模
+            // 一样 → 分不清「真没变」与「平台还没传播」，值得
+            // 15 秒后再验一发；键集已变说明传播已落地，不必发。
+            let postKeys = Set(
+                (result.section.allSongs ?? [])
+                    .filter { $0.sourceLabel == nil }
+                    .map { "\($0.source.rawValue)|\($0.id)" }
+            )
+            return allowFollowUp && postKeys == state.preKeys
         }
+        if shouldFollowUp {
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                await self?.revalidateFavoritesIfStale(
+                    api: api, qqSession: qqSession,
+                    neteaseSession: neteaseSession,
+                    qishuiSession: qishuiSession, allowFollowUp: false
+                )
+            }
+        }
+    }
+
+    /// v44：给诊断串盖「收藏同步 HH:mm:ss 来源」戳——旧戳整段
+    /// 摘除后在末尾追加新戳，永不累积。来源只取「自动」（前台
+    /// 重验、初次/登录变化后的全量加载）与「手动」（下拉刷新，
+    /// 由 HomeViewModel 按 force 来源传入），用户截图即可分辨
+    /// 这份列表是哪一秒、由哪条路径同步的。
+    private static func stampingFavoritesSync(
+        into diagnostic: String, at date: Date, source: String
+    ) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        let stamp = "收藏同步 \(formatter.string(from: date)) \(source)"
+        var segments = diagnostic
+            .split(separator: "；", omittingEmptySubsequences: true)
+            .map(String.init)
+            .filter { !$0.hasPrefix("收藏同步 ") }
+        segments.append(stamp)
+        return segments.joined(separator: "；")
     }
 
     /// v43（ITEM W2）：把新拉到的三喜欢槽诊断段换进旧诊断串——
