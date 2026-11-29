@@ -23,6 +23,9 @@ struct LyricsView: View {
                     if playback.lyrics.lines.isEmpty {
                         Text(playback.isLoading ? "歌词加载中…" : "暂无歌词")
                             .foregroundStyle(onDarkBackground ? .white.opacity(0.55) : .secondary)
+                            // v34：与歌词行同规矩——弹性宽 + 换行，不许撑宽。
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity)
                             .padding(.top, 60)
                     } else {
                         ForEach(playback.lyrics.lines) { line in
@@ -50,6 +53,9 @@ struct LyricsView: View {
                         }
                     }
                 }
+                // v34：内栈宽度显式封顶为滚动区提议宽度（与 PlayerView
+                // 内容列同规矩：宽度由容器给定，不由最长歌词行决定）。
+                .frame(maxWidth: .infinity)
                 .padding(.vertical, 24)
                 .padding(.horizontal, 16)
             }
