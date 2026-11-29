@@ -1324,6 +1324,9 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     }
 
     /// 汽水我喜欢（/me/collection/mixed/ 签名分页，见 QishuiClient）。
+    /// v39（ITEM S1）：诊断行并入客户端的原始回话探针（命中键 /
+    /// 原始条目数 vs 解析数 / 首条键名，只记键名与计数），失败时
+    /// 也带上已记录的请求事实部分。
     private func qishuiLikedSongs(
         session: MusicSession
     ) async -> (songs: [Song], diagnostic: String) {
@@ -1331,9 +1334,13 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             let songs = try await QishuiClient.shared.likedSongs(
                 record: QishuiRecord(session: session)
             )
-            return (songs, "我喜欢成功：\(songs.count) 首")
+            let probe = QishuiClient.shared.lastCollectionProbe
+            return (songs, "我喜欢成功：\(songs.count) 首"
+                + (probe.isEmpty ? "" : "（\(probe)）"))
         } catch {
-            return ([], Self.qishuiFailureDiagnostic(error, area: "我喜欢"))
+            let probe = QishuiClient.shared.lastCollectionProbe
+            return ([], Self.qishuiFailureDiagnostic(error, area: "我喜欢")
+                + (probe.isEmpty ? "" : "（\(probe)）"))
         }
     }
 
@@ -1837,12 +1844,16 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         // songmid 在「我喜欢」里真实出现两次的条目会被吃掉（验收
         // 数：原 App 1126 首，旧代码拉 1124 = 原始 1126 条被吃 2；
         // 服务端 total_song_num 自报 1125 只是个计数器、与列表实际
-        // 条数可差 1，不作准）。只去掉「分页接缝重叠」的真重复：
-        // 拉取期间列表漂移会让上一页末条在下一页页首原样重现，
-        // 仅此一种按全同键（id+收藏时间+标题）丢弃；整页 id 序列
-        // 与上一页完全相同时判服务端重复吐页，整页丢弃并停。
-        var previousPageIDs: [String] = []
-        var previousLastKey: String?
+        // 条数可差 1，不作准）。
+        // v39（ITEM S2）：v38 的单条接缝规则仍误吃 1——同一首歌在
+        // 原列表里相邻出现两次、分页边界正好落在两条之间时，下一
+        // 页首条与上一页末条全同键，被判「接缝重现」丢弃（设备
+        // 实数差恰为 1，与此吻合）。改为成段重叠裁剪：新页的全同
+        // 键序列与已拉尾部按最长连续对齐求重叠 k，只在 k ≥ 2 时
+        // 裁掉前 k 条（单条巧合 k=1 不裁——那正是相邻两条同歌被
+        // 边界劈开的形状）；整页都落在已拉尾部内（k == 本页条数）
+        // 判服务端重复吐页，整页丢弃并停，防死循环灌数。
+        var collectedKeys: [String] = []
         func fullKey(_ song: Song) -> String {
             "\(song.id)|\(song.favoriteTime ?? -1)|\(song.title)"
         }
@@ -1878,20 +1889,29 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             // hasmore，不拿解析后条数比页长。
             let rawCount = (data["songlist"] as? [[String: Any]])?.count ?? 0
             let page = Self.qqSongs(fromDissData: data)
-            let pageIDs = page.map { $0.id }
-            if !pageIDs.isEmpty, pageIDs == previousPageIDs {
-                // 服务端把同一页重复吐出：整页丢弃并停，防死循环灌数。
+            // v39（ITEM S2）：成段重叠裁剪——最长连续对齐的重叠 k。
+            let pageKeys = page.map { fullKey($0) }
+            var overlap = 0
+            let maxOverlap = min(pageKeys.count, collectedKeys.count)
+            if maxOverlap > 0 {
+                for k in stride(from: maxOverlap, through: 1, by: -1) {
+                    if Array(pageKeys.prefix(k)) == Array(collectedKeys.suffix(k)) {
+                        overlap = k
+                        break
+                    }
+                }
+            }
+            if pageKeys.count >= 2, overlap == pageKeys.count {
+                // 整页都已在已拉尾部里：服务端重复吐页，停。
+                // （只认 ≥2 条：1 条的尾页恰与尾部同键是相邻同歌被
+                // 边界劈开的合法形状，不能当重复页丢。）
                 break
             }
-            var accepted = page
-            if let seamKey = previousLastKey, let first = accepted.first,
-               fullKey(first) == seamKey {
-                accepted.removeFirst()
-            }
+            let accepted = overlap >= 2
+                ? Array(page.dropFirst(overlap)) : page
             collected.append(contentsOf: accepted)
+            collectedKeys.append(contentsOf: accepted.map { fullKey($0) })
             rawCollected += rawCount
-            previousPageIDs = pageIDs
-            previousLastKey = page.last.map { fullKey($0) }
             begin += pageSize
             let hasMoreFlag = (data["hasmore"] as? Bool)
                 ?? (data["hasmore"] as? Int).map { $0 == 1 }
@@ -1902,11 +1922,15 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
             if rawCount == 0 { break }
         }
+        // v39（ITEM S2）：诊断以「已拉 N（原始 R 条）」领起，用户
+        // 截图即可对账（N 应等于原 App 实数；R 为服务端原始条目数，
+        // 两者差 = 成段重叠裁剪数 + 解析丢弃数）；服务端 total 只作旁证。
         if let total {
-            return (collected, "我喜欢成功：\(collected.count) 首"
-                + "（服务端共 \(total) 首，原始 \(rawCollected) 条）")
+            return (collected, "我喜欢成功：已拉 \(collected.count)"
+                + "（原始 \(rawCollected) 条，服务端共 \(total) 首）")
         }
-        return (collected, "我喜欢成功：\(collected.count) 首")
+        return (collected, "我喜欢成功：已拉 \(collected.count)"
+            + "（原始 \(rawCollected) 条）")
     }
 
     /// 拉一个普通歌单（DissInfo CgiGetDiss，disstid 为歌单号）。
