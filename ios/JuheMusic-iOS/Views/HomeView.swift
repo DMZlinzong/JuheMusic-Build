@@ -197,6 +197,12 @@ struct HomeView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+            // v24：点开推荐歌单拉空时的提示（原先静默返回、点击像装死）。
+            if let notice = viewModel.playlistNotice {
+                Text(notice)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
         }
     }
 
