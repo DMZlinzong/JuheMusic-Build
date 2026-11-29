@@ -632,6 +632,12 @@ final class QishuiClient: ObservableObject {
         var request = URLRequest(url: url)
         // v34：统一 20 秒超时（与网易 EAPI 同规矩，不许无限挂住）。
         request.timeoutInterval = 20
+        // v46：三喜欢槽取数期间（DefaultMusicSourceAPI 的
+        // TaskLocal 绑定期）不走缓存，与 QQ/网易同口径——三槽
+        // 一视同仁，不留例外（见 bypassResponseCache 注释）。
+        if DefaultMusicSourceAPI.bypassResponseCache {
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        }
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         if let jsonBody {
