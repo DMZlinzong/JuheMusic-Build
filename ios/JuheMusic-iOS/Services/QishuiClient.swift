@@ -1091,16 +1091,28 @@ extension QishuiClient {
         return songs
     }
 
-    /// 我喜欢（/me/collection/mixed/，签名）：分页拉全（总量安全帽 500）。
+    /// 我喜欢（/me/collection/mixed/，签名）：分页拉全。
+    /// v38（ITEM R3）：按安卓 collectedTracks 逐项对齐重写——此前
+    /// 拉回恒 0（诊断还报「成功：0 首」）：① 首游标安卓是 ""、
+    /// iOS 发 "0"（v30 在歌单路修过同款、喜欢路漏改）；② 条目
+    /// 数组安卓在 data 层按 mixed_collections → items → media →
+    /// media_list 四键兜底，iOS 只试前两个；③ 主凶是解包键错位：
+    /// 安卓 songFromEntry 走 media.track_entity 链，iOS 却下钻
+    /// media.media_list 当候选——真实条目无 media_list 时候选退化
+    /// 为 media 本体、base_info 为空，逐条被判 nil 静默丢弃。
     func likedSongs(record: QishuiRecord) async throws -> [Song] {
         var songs: [Song] = []
-        var cursor = "0"
-        while songs.count < 500 {
+        var cursor = ""
+        var seenCursors: Set<String> = []
+        for _ in 0..<500 {
+            guard seenCursors.insert(cursor).inserted else { break }
             let data = try await platform(path: "/me/collection/mixed/", body: [
                 "count": 100, "cursor": cursor, "item_types": ["track"],
             ], signed: true, record: record)
             var entries = QishuiJSON.arr(data, "mixed_collections")
             if entries.isEmpty { entries = QishuiJSON.arr(data, "items") }
+            if entries.isEmpty { entries = QishuiJSON.arr(data, "media") }
+            if entries.isEmpty { entries = QishuiJSON.arr(data, "media_list") }
             if entries.isEmpty { break }
             for entry in entries {
                 appendTracks(fromCollectionEntry: entry, into: &songs)
@@ -1116,21 +1128,50 @@ extension QishuiClient {
     private func appendTracks(
         fromCollectionEntry entry: [String: Any], into songs: inout [Song]
     ) {
-        let media = QishuiJSON.obj(entry, "media")
-        let holder = media.isEmpty ? entry : media
-        let list = QishuiJSON.arr(holder, "media_list")
-        let candidates = list.isEmpty ? [holder] : list
-        for candidate in candidates {
-            var type = QishuiJSON.str(candidate, "type")
-            if type.isEmpty { type = QishuiJSON.str(candidate, "item_type") }
-            if !type.isEmpty, !["track", "song", "1"].contains(type.lowercased()) {
-                continue
-            }
-            // 收藏时间从条目包裹链提取（entry → media holder → candidate）。
-            if let song = Self.song(from: candidate, wrappers: [entry, holder]) {
-                songs.append(song)
-            }
+        // 条目级类型过滤（安卓 collectedTracks 同款）：type /
+        // item_type 非空且不在 {track, song, 1} 时整条跳过。
+        var type = QishuiJSON.str(entry, "type")
+        if type.isEmpty { type = QishuiJSON.str(entry, "item_type") }
+        if !type.isEmpty,
+           !["track", "song", "1"].contains(type.lowercased()) {
+            return
         }
+        if let song = Self.songFromCollectionEntry(entry) {
+            songs.append(song)
+        }
+    }
+
+    /// 安卓 songFromEntry 的同构：先拿条目本体当 track 试解析；
+    /// 不成再走 track_entity 链——entry.track_entity →
+    /// entry.entity.media.track_entity → entry.media.track_entity；
+    /// track_entity 的 base_info.id 为空时，把 media.media_id
+    /// 注入副本作 id 兜底（安卓原样）。收藏时间包裹链 [entry, media]。
+    private static func songFromCollectionEntry(
+        _ entry: [String: Any]
+    ) -> Song? {
+        if let song = song(from: entry) { return song }
+        let media = QishuiJSON.obj(entry, "media")
+        var entity = QishuiJSON.obj(entry, "track_entity")
+        if entity.isEmpty {
+            entity = QishuiJSON.obj(
+                QishuiJSON.obj(QishuiJSON.obj(entry, "entity"), "media"),
+                "track_entity"
+            )
+        }
+        if entity.isEmpty {
+            entity = QishuiJSON.obj(media, "track_entity")
+        }
+        guard !entity.isEmpty else { return nil }
+        var base = QishuiJSON.obj(entity, "base_info")
+        if QishuiJSON.str(base, "id").isEmpty {
+            let mediaID = QishuiJSON.str(media, "media_id")
+            guard !mediaID.isEmpty else { return nil }
+            base["id"] = mediaID
+            var injected = entity
+            injected["base_info"] = base
+            return song(from: injected, wrappers: [entry, media])
+        }
+        return song(from: entity, wrappers: [entry, media])
     }
 
     struct QishuiPlaylist {
