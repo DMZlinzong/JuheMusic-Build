@@ -143,9 +143,26 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     // MARK: - 搜索
 
     func search(keyword: String, source: MusicSource) async throws -> [Song] {
-        // 搜索端点未在安卓 smali 中核实：见 README §音源请求核对清单。
-        // 这里按两家上游的常规搜索路径构造，首次联调时以安卓侧实际请求为准，
-        // 只改 SourceEndpoints.searchPath 一处即可。
+        // v25（审计 C）：网易搜索改直连官方 EAPI /api/cloudsearch/pc
+        // （安卓网关同款端点，游客可读），不再经中继 ncm/cloudsearch
+        // ——中继数据库故障、全部 ncm/* 一律 HTTP 500，真机文案
+        // 「下载服务器返回 500」即此。响应 {result:{songs:[...]}}
+        // 与既有解码器兼容（转回 Data 复用同一解析路）。
+        if source == .netease {
+            guard let json = await neteaseEAPIJSON(
+                apiPath: "/api/cloudsearch/pc",
+                payload: [
+                    "s": keyword, "type": 1, "limit": 20, "offset": 0,
+                    "total": true,
+                ],
+                session: nil
+            ), (json["code"] as? Int) == 200,
+               let data = try? JSONSerialization.data(withJSONObject: json)
+            else {
+                throw SourceError.invalidResponse
+            }
+            return try SearchResponseDecoder.songs(from: data, source: source)
+        }
         let request = try SourceEndpoints.searchRequest(
             keyword: keyword, source: source, config: config
         )
@@ -179,11 +196,14 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         // v23（工作流 B）：网易无会话时改走官方 EAPI 直连匿名取址
         // （/api/song/enhance/player/url/v1，安卓 gateway 同款），不再走
         // 中继——中继对未登录的 ncm/song/url 返回 401，v22 真机误报
-        // 「登录已过期」。有会话时保留原中继路径。
-        if song.source == .netease,
-           (session?.credential ?? "").isEmpty {
+        // 「登录已过期」。
+        // v25（审计 F.2）：有会话也走同一 EAPI 直连，会话 Cookie 并入
+        // header（与安卓网关同构）——中继数据库故障后 ncm/song/url
+        // 同样不可用；中继自此只剩登录的 ncmbind 通道（LoginService）。
+        if song.source == .netease {
             return try await neteaseAnonymousResolve(
-                song: song, quality: quality, allowDolby: allowDolby
+                song: song, quality: quality, allowDolby: allowDolby,
+                session: session
             )
         }
         let request: URLRequest
@@ -442,12 +462,15 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 安卓 MusicRepository.source → NeteaseGateway.request("ncm/song/url")
     /// 的直连形状：EAPI POST /api/song/enhance/player/url/v1，
     /// payload {ids: "[<id>]", level, encodeType: "flac"}（level=sky 时加
-    /// immerseType: "c51"），header 为桌面指纹 + 本机 deviceId、无登录 Cookie。
+    /// immerseType: "c51"），header 为桌面指纹 + 本机 deviceId。
     /// 官方接口对免费歌曲匿名即返回地址；VIP/无版权歌曲返回 data[0].url
     /// 为空——诊断行把这两种情况与网络/服务端错误分开写明，不再误报
     /// 「登录已过期」。
+    /// v25（审计 F.2）：带会话时同一路直连，会话 Cookie 并入 header
+    /// （函数名保留历史叫法，实际已是网易取址的唯一路径）。
     private func neteaseAnonymousResolve(
-        song: Song, quality: AudioQuality, allowDolby: Bool
+        song: Song, quality: AudioQuality, allowDolby: Bool,
+        session: MusicSession?
     ) async throws -> AudioSource {
         let level: String
         switch quality {
@@ -462,10 +485,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         ]
         if level == "sky" { payload["immerseType"] = "c51" }
         let apiPath = "/api/song/enhance/player/url/v1"
+        let hasSession = !(session?.credential ?? "").isEmpty
         guard let params = NeteaseEAPI.params(
             path: apiPath, payload: payload, headerBusiness: [:],
             deviceId: NeteaseDeviceID.current(),
-            requestId: "\(Int(Date().timeIntervalSince1970 * 1000))_\(Int.random(in: 1000...9999))"
+            requestId: "\(Int(Date().timeIntervalSince1970 * 1000))_\(Int.random(in: 1000...9999))",
+            cookies: Self.neteaseCookies(from: session?.credential)
         ) else {
             PlaybackDiagnosticCenter.shared.record("网易云音乐 取址失败：请求构造失败")
             throw SourceError.invalidResponse
@@ -478,11 +503,14 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         request.setValue(NeteaseEAPI.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+        if hasSession, let credential = session?.credential {
+            request.setValue(credential, forHTTPHeaderField: "Cookie")
+        }
         request.httpBody = "params=\(params)".data(using: .utf8)
         let data: Data
         let http: HTTPURLResponse
         do {
-            let (rawData, response) = try await session.data(for: request)
+            let (rawData, response) = try await self.session.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse else {
                 PlaybackDiagnosticCenter.shared.record("网易云音乐 取址失败：无 HTTP 响应")
                 throw SourceError.invalidResponse
@@ -517,7 +545,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
             if let url = URL(string: urlString) {
                 PlaybackDiagnosticCenter.shared.record(
-                    "网易云音乐 取址 code=\(code)，已取到地址（\(url.host ?? "?")，匿名直连）"
+                    "网易云音乐 取址 code=\(code)，已取到地址（\(url.host ?? "?")，"
+                    + (hasSession ? "EAPI 直连·带会话）" : "匿名直连）")
                 )
                 return AudioSource(
                     url: url,
@@ -531,15 +560,95 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         // 服务端应答了但没给地址：多为 VIP/无版权/需登录——与传输错误分开。
         let itemCode = (first?["code"] as? Int) ?? code
         PlaybackDiagnosticCenter.shared.record(
-            "网易云音乐 取址 code=\(code)：此歌未登录取不到地址（条目 code=\(itemCode)，"
-            + "多为 VIP 或无版权歌曲，登录网易云后可播）"
+            hasSession
+                ? "网易云音乐 取址 code=\(code)：已登录仍取不到地址（条目 code=\(itemCode)，"
+                    + "多为无版权歌曲）"
+                : "网易云音乐 取址 code=\(code)：此歌未登录取不到地址（条目 code=\(itemCode)，"
+                    + "多为 VIP 或无版权歌曲，登录网易云后可播）"
         )
         throw SourceError.noURLReturned
+    }
+
+    // MARK: - 网易 EAPI 直连通用口（v25，审计 C/E/F.2）
+
+    /// 安卓 NeteaseGateway 同构的 EAPI 直连：POST interfacepc +
+    /// "eapi" + apiPath 去掉 "/api" 前缀，body 只发 params=<EAPI
+    /// 密文>，桌面指纹头与匿名取址同款。session 有凭证时把会话
+    /// Cookie 并入 EAPI header（v23-F 已对齐的构造）并同时带
+    /// Cookie 头；游客读路传 nil。失败 / 非 2xx / 非 JSON 一律
+    /// 返回 nil，调用方写诊断，不抛错。
+    /// v25 起网易全部读路走这里，不再经中继——中继数据库故障，
+    /// 全部 ncm/* 路由一律 HTTP 500（审计 C/F.2 实测）。
+    private func neteaseEAPIJSON(
+        apiPath: String, payload: [String: Any], session: MusicSession?
+    ) async -> [String: Any]? {
+        guard apiPath.hasPrefix("/api/") else { return nil }
+        let urlPath = String(apiPath.dropFirst("/api".count))
+        guard let url = URL(
+            string: "https://interfacepc.music.163.com/eapi" + urlPath
+        ) else { return nil }
+        let cookies = Self.neteaseCookies(from: session?.credential)
+        guard let params = NeteaseEAPI.params(
+            path: apiPath, payload: payload, headerBusiness: [:],
+            deviceId: NeteaseDeviceID.current(),
+            requestId: "\(Int(Date().timeIntervalSince1970 * 1000))_\(Int.random(in: 1000...9999))",
+            cookies: cookies
+        ) else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        request.setValue(NeteaseEAPI.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+        if let credential = session?.credential, !credential.isEmpty {
+            request.setValue(credential, forHTTPHeaderField: "Cookie")
+        }
+        request.httpBody = "params=\(params)".data(using: .utf8)
+        // 注意：参数 session 是 MusicSession?，发请求必须走 self.session
+        // （URLSession 属性），写错会编不过。
+        guard let (data, response) = try? await self.session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    /// 会话 Cookie 串 → 字典（并入 EAPI header 用；值里含 "=" 时保留
+    /// 其余部分，与 LoginService 803 收 cookie 的拆法一致）。
+    private static func neteaseCookies(from credential: String?) -> [String: String] {
+        guard let credential, !credential.isEmpty else { return [:] }
+        var cookies: [String: String] = [:]
+        for pair in credential.components(separatedBy: ";") {
+            let kv = pair.components(separatedBy: "=")
+            if kv.count >= 2 {
+                cookies[kv[0].trimmingCharacters(in: .whitespaces)] =
+                    kv[1...].joined(separator: "=")
+                        .trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return cookies
     }
 
     // MARK: - 歌词
 
     func fetchLyrics(song: Song) async throws -> String {
+        // v25（审计 F.2）：网易歌词改直连官方 EAPI /api/song/lyric
+        // （安卓网关同款，游客可读），不再经中继 ncm/lyric（中继
+        // 数据库故障）。响应 {lrc:{lyric:"..."}} 正是
+        // SourceResponseDecoder.lyricText 既有的解包形状，转回
+        // Data 复用同一解析路。
+        if song.source == .netease {
+            guard let json = await neteaseEAPIJSON(
+                apiPath: "/api/song/lyric",
+                payload: ["id": song.id, "lv": -1, "kv": -1, "tv": -1],
+                session: nil
+            ), let data = try? JSONSerialization.data(withJSONObject: json),
+               let text = SourceResponseDecoder.lyricText(from: data, source: song.source),
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else {
+                throw SourceError.invalidResponse
+            }
+            return text
+        }
         let request = try SourceEndpoints.lyricsRequest(song: song, config: config)
         let data = try await perform(request)
         // QQ 歌词接口返回 JSON（含 base64 的 lyric 字段）；网易走中继的 lyric 文本。
@@ -560,6 +669,22 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         // notConfigured 走本地兜底（RecommendationsService 会给出诊断文案）。
         if source == .qq, let session {
             return await qqUserSections(session: session).sections
+        }
+        // v25（审计 F.2）：网易新歌速递改直连官方 EAPI
+        // /api/personalized/newsong（安卓网关同款），不再经中继
+        // ncm/personalized/newsong（中继数据库故障）。响应
+        // {result:[{song:{...}}]} 与既有解码器兼容。
+        if source == .netease {
+            guard let json = await neteaseEAPIJSON(
+                apiPath: "/api/personalized/newsong",
+                payload: [:], session: session
+            ), let data = try? JSONSerialization.data(withJSONObject: json)
+            else {
+                throw SourceError.invalidResponse
+            }
+            return try SearchResponseDecoder.recommendationSections(
+                from: data, source: source
+            )
         }
         let request = try SourceEndpoints.recommendationsRequest(source: source, config: config)
         let data = try await perform(request)
@@ -710,63 +835,57 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                     param: param, session: qqSession
                 )
                 guard let data = result.data else { break }
+                // v25（审计 D 同款）：续页看 hasmore + 原始条数，不拿
+                // 解析后条数比页长（同 qqLikedSongs 的误杀缺陷）。
+                let rawCount = (data["songlist"] as? [[String: Any]])?.count ?? 0
                 let page = Self.qqSongs(fromDissData: data)
                 collected += page
                 begin += 100
-                if page.count < 100 { break }
+                let hasMore = (data["hasmore"] as? Bool)
+                    ?? ((data["hasmore"] as? Int) == 1)
+                if !hasMore || rawCount == 0 { break }
             }
             return collected
         case .netease:
             // v24（工作流 C，审计 C.2/C.4-1）：详情改走官方 EAPI 游客
             // 直连（与工作流 B 匿名取址同通道，歌单详情是公开端点）。
             // v23 走中继 ncm/playlist/detail，该路由要登录态——本机未
-            // 登录时必 401 返回空，正是推荐歌单点不开的根因。EAPI 拉空
-            // 且有会话时才回落中继（中继仅作有会话备选）。
+            // 登录时必 401 返回空，正是推荐歌单点不开的根因。
+            // v25（审计 E/F.2）：回落也不再走中继（数据库故障、全线
+            // 500）——游客路拉空且有会话时，改走带会话 Cookie 的
+            // EAPI 直连同端点（私有歌单靠会话才读得到）。
             if let songs = await neteaseEAPIPlaylistSongs(id: ref.id),
                !songs.isEmpty {
                 return songs
             }
             guard let neteaseSession else { return [] }
-            guard let json = await neteaseRelayJSON(
-                path: "ncm/playlist/detail",
-                query: ["id": ref.id], session: neteaseSession
-            ), let playlist = json["playlist"] as? [String: Any],
-               let tracks = playlist["tracks"] as? [[String: Any]] else {
-                return []
-            }
-            return tracks.compactMap { Song(from: $0, source: .netease) }
+            return await neteaseEAPIPlaylistSongs(
+                id: ref.id, session: neteaseSession
+            ) ?? []
         }
     }
 
     /// v24：网易歌单详情官方 EAPI 直连（游客 deviceId、无登录 Cookie）：
-    /// POST /api/v6/playlist/detail，payload {id, n: 100000, s: 8}，
-    /// 构造与 neteaseAnonymousResolve 同款（interfacepc + EAPI 密文 +
-    /// 桌面指纹头）。响应 {code: 200, playlist: {tracks: [...]}} 与中继
-    /// 同形状，Song 解析不变。任何一步失败返回 nil，调用方决定回落。
+    /// POST /api/v6/playlist/detail，payload {id, n: 100000, s: 8}。
+    /// 响应 {code: 200, playlist: {tracks: [...]}}，Song 解析不变。
+    /// 任何一步失败返回 nil，调用方决定回落。
+    /// v25：收敛到 neteaseEAPIJSON 通用口，并加带会话版（会话 Cookie
+    /// 并入 header，读私有歌单用）；游客版构造与 v24 逐项一致
+    /// （审计 E 已实测此构造对公开歌单免会话可用）。
     private func neteaseEAPIPlaylistSongs(id: String) async -> [Song]? {
-        let apiPath = "/api/v6/playlist/detail"
-        let payload: [String: Any] = ["id": id, "n": 100000, "s": 8]
-        guard let params = NeteaseEAPI.params(
-            path: apiPath, payload: payload, headerBusiness: [:],
-            deviceId: NeteaseDeviceID.current(),
-            requestId: "\(Int(Date().timeIntervalSince1970 * 1000))_\(Int.random(in: 1000...9999))"
-        ) else { return nil }
-        var request = URLRequest(
-            url: URL(string: "https://interfacepc.music.163.com/eapi/v6/playlist/detail")!
-        )
-        request.httpMethod = "POST"
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
-        request.setValue(NeteaseEAPI.desktopUserAgent, forHTTPHeaderField: "User-Agent")
-        request.httpBody = "params=\(params)".data(using: .utf8)
-        guard let (data, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              (json["code"] as? Int) == 200,
-              let playlist = json["playlist"] as? [String: Any],
-              let tracks = playlist["tracks"] as? [[String: Any]] else {
+        await neteaseEAPIPlaylistSongs(id: id, session: nil)
+    }
+
+    private func neteaseEAPIPlaylistSongs(
+        id: String, session: MusicSession?
+    ) async -> [Song]? {
+        guard let json = await neteaseEAPIJSON(
+            apiPath: "/api/v6/playlist/detail",
+            payload: ["id": id, "n": 100000, "s": 8],
+            session: session
+        ), (json["code"] as? Int) == 200,
+           let playlist = json["playlist"] as? [String: Any],
+           let tracks = playlist["tracks"] as? [[String: Any]] else {
             return nil
         }
         return tracks.compactMap { Song(from: $0, source: .netease) }
@@ -792,8 +911,13 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             if let arr = data[key] as? [[String: Any]] { rawList = arr; break }
         }
         let items = rawList.compactMap { entry -> RecommendationItem? in
-            let dict = (entry["Playlist"] as? [String: Any])
-                ?? (entry["basic"] as? [String: Any]) ?? entry
+            // v25（审计 F.1）：解包改安卓 normalizeFeedPlaylist 同款
+            // 两级下钻——先取 Playlist 壳，再在壳里取 basic，真值
+            // （tid/title）都在 Playlist.basic 里。v24 写成
+            // Playlist ?? basic ?? entry，有壳时停在壳层读不到值，
+            // 守卫（id 与标题非空）把每一条都丢弃 → 恒报 0 个。
+            var dict = (entry["Playlist"] as? [String: Any]) ?? entry
+            dict = (dict["basic"] as? [String: Any]) ?? dict
             var id: String?
             for key in ["tid", "id", "dissid"] {
                 if let value = dict[key] as? String, !value.isEmpty { id = value; break }
@@ -816,51 +940,46 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return (items, "推荐歌单成功：\(items.count) 个")
     }
 
-    /// 网易中继 GET（JSON 对象）；失败返回 nil（调用方写诊断，不抛错）。
-    private func neteaseRelayJSON(
-        path: String, query: [String: String], session: MusicSession?
-    ) async -> [String: Any]? {
-        var components = URLComponents(
-            url: config.neteaseRelayBaseURL, resolvingAgainstBaseURL: false
-        )
-        let basePath = components?.path ?? ""
-        var joined = (basePath as NSString).appendingPathComponent(path)
-        if !joined.hasPrefix("/") { joined = "/" + joined }
-        components?.path = joined
-        components?.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
-        guard let url = components?.url else { return nil }
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        if let credential = session?.credential, !credential.isEmpty {
-            request.setValue(credential, forHTTPHeaderField: "Cookie")
-        }
-        guard let data = try? await perform(request) else { return nil }
-        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    }
+    // v25（审计 F.2）：原 neteaseRelayJSON（中继 GET 通用口）已删除——
+    // 网易全部读路改 EAPI 直连后无任何调用方；中继只剩 LoginService
+    // 的 ncmbind 登录通道还在用（那是它不可替代的一项）。
 
-    /// 网易每日推荐（需登录）：中继 ncm/recommend/songs 带会话 Cookie。
+    /// 网易每日推荐（需登录）。
+    /// v25（审计 F.2）：改直连官方 EAPI /api/v3/discovery/recommend/songs
+    /// （安卓网关同款），会话 Cookie 并入 EAPI header，不再经中继
+    /// ncm/recommend/songs（中继数据库故障 500）。响应
+    /// {data:{dailySongs:[...]}} 与中继透传形状一致，解析不变。
     private func neteaseDailySongs(
         session: MusicSession
     ) async -> (songs: [Song], diagnostic: String) {
-        guard let json = await neteaseRelayJSON(
-            path: "ncm/recommend/songs", query: [:], session: session
-        ), let data = json["data"] as? [String: Any],
+        guard let json = await neteaseEAPIJSON(
+            apiPath: "/api/v3/discovery/recommend/songs",
+            payload: [:], session: session
+        ), (json["code"] as? Int) == 200,
+           let data = json["data"] as? [String: Any],
            let daily = data["dailySongs"] as? [[String: Any]] else {
-            return ([], "每日推荐失败：中继未返回数据（会话可能已失效）")
+            return ([], "每日推荐失败：直连未返回数据（会话可能已失效）")
         }
         let songs = daily.compactMap { Song(from: $0, source: .netease) }
         return (songs, "每日推荐成功：\(songs.count) 首")
     }
 
-    /// 网易推荐歌单（免登录）：中继 ncm/personalized（与 personalized/newsong
-    /// 同族的公开推荐流）。
+    /// 网易推荐歌单（免登录）。
+    /// v25（审计 E）：列表改直连官方 EAPI
+    /// /api/v1/discovery/recommend/resource（安卓网关同款），不再经
+    /// 中继 ncm/personalized——中继 500 后首页根本渲染不出网易歌单
+    /// 条目，「点不动」的真死点在这里（点击链路与详情直连本身没
+    /// 问题，审计 E 已实测）。响应条目在 data（兼容 result）数组里，
+    /// 字段 id/name/copywriter/playcount 与旧 personalized 同名族。
     private func neteaseRecommendedPlaylists(
     ) async -> (items: [RecommendationItem], diagnostic: String) {
-        guard let json = await neteaseRelayJSON(
-            path: "ncm/personalized", query: ["limit": "12"], session: nil
-        ), let result = json["result"] as? [[String: Any]] else {
-            return ([], "推荐歌单失败：中继未返回数据")
+        guard let json = await neteaseEAPIJSON(
+            apiPath: "/api/v1/discovery/recommend/resource",
+            payload: [:], session: nil
+        ), (json["code"] as? Int) == 200,
+           let result = (json["data"] as? [[String: Any]])
+            ?? (json["result"] as? [[String: Any]]) else {
+            return ([], "推荐歌单失败：直连未返回数据")
         }
         let items = result.compactMap { entry -> RecommendationItem? in
             var id: String?
@@ -869,6 +988,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             let title = (entry["name"] as? String) ?? ""
             guard let id, !title.isEmpty else { return nil }
             let subtitle = (entry["copywriter"] as? String)
+                ?? (entry["playcount"] as? Int).map { "\($0) 次播放" }
                 ?? (entry["playCount"] as? Int).map { "\($0) 次播放" }
             return RecommendationItem(
                 title: title, subtitle: subtitle, song: nil, keyword: nil,
@@ -878,8 +998,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return (items, "推荐歌单成功：\(items.count) 个")
     }
 
-    /// 网易我喜欢（需登录）：中继 ncm/user/playlist 取用户歌单第一张
-    /// （惯例即「我喜欢的音乐」），再 ncm/playlist/detail 拉歌。
+    /// 网易我喜欢（需登录）。
+    /// v25（审计 F.2）：改直连官方 EAPI——/api/user/playlist 取用户
+    /// 歌单第一张（惯例即「我喜欢的音乐」），再 /api/v6/playlist/detail
+    /// （带会话版）拉歌；不再经中继 ncm/user/playlist +
+    /// ncm/playlist/detail（中继数据库故障 500）。会话 Cookie 由
+    /// neteaseEAPIJSON 并入 header，与安卓网关同构。
     private func neteaseLikedSongs(
         session: MusicSession
     ) async -> (songs: [Song], diagnostic: String) {
@@ -887,21 +1011,22 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         guard !uid.isEmpty, uid != "netease" else {
             return ([], "我喜欢失败：会话缺少用户 id，请重新登录网易云")
         }
-        guard let listJSON = await neteaseRelayJSON(
-            path: "ncm/user/playlist", query: ["uid": uid], session: session
-        ), let playlists = listJSON["playlist"] as? [[String: Any]],
+        guard let listJSON = await neteaseEAPIJSON(
+            apiPath: "/api/user/playlist",
+            payload: ["uid": uid, "limit": 1000, "offset": 0],
+            session: session
+        ), (listJSON["code"] as? Int) == 200,
+           let playlists = listJSON["playlist"] as? [[String: Any]],
            let first = playlists.first,
            let playlistID = (first["id"] as? Int).map(String.init)
             ?? (first["id"] as? String) else {
             return ([], "我喜欢失败：未取到用户歌单（会话可能已失效）")
         }
-        guard let json = await neteaseRelayJSON(
-            path: "ncm/playlist/detail", query: ["id": playlistID], session: session
-        ), let playlist = json["playlist"] as? [String: Any],
-           let tracks = playlist["tracks"] as? [[String: Any]] else {
+        guard let songs = await neteaseEAPIPlaylistSongs(
+            id: playlistID, session: session
+        ) else {
             return ([], "我喜欢失败：歌单详情未返回数据")
         }
-        let songs = tracks.compactMap { Song(from: $0, source: .netease) }
         return (songs, "我喜欢成功：\(songs.count) 首")
     }
 
@@ -951,6 +1076,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         var collected: [Song] = []
         var seenIDs = Set<String>()
         var total: Int?
+        var rawCollected = 0
         var begin = 0
         for _ in 0..<100 {
             let result = await qqCGICall(
@@ -972,16 +1098,28 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
             if total == nil {
                 total = (data["total_song_num"] as? Int)
+                    ?? (data["songlist_size"] as? Int)
                     ?? (data["total"] as? Int)
                     ?? (data["songnum"] as? Int)
             }
+            // v25（审计 D）：续页条件改安卓 DissInfo 分页同款——看服务端
+            // hasmore 标志 + 本页原始 songlist 条数 + 累计原始条数对
+            // total，不再拿解析后条数比页长：v23 的 page.count <
+            // pageSize 在第一页就触发（服务端给 99 条、解析后也是 99，
+            // 而 total=1125），分页形同虚设。song_begin 继续按页号
+            // ×100 递增（区间偏移语义，与安卓一致，不按实收递增）。
+            let rawCount = (data["songlist"] as? [[String: Any]])?.count ?? 0
+            rawCollected += rawCount
             let page = Self.qqSongs(fromDissData: data)
             for song in page where seenIDs.insert(song.id).inserted {
                 collected.append(song)
             }
             begin += pageSize
-            if page.count < pageSize { break }
-            if let total, collected.count >= total { break }
+            let hasMore = (data["hasmore"] as? Bool)
+                ?? ((data["hasmore"] as? Int) == 1)
+            if !hasMore { break }
+            if rawCount == 0 { break }
+            if let total, rawCollected >= total { break }
         }
         if let total {
             return (collected, "我喜欢成功：\(collected.count) 首（服务端共 \(total) 首）")
@@ -1756,12 +1894,37 @@ enum SourceResponseDecoder {
 private extension Song {
     /// 从搜索响应的字典构造 Song。字段名按两家上游常见写法容错匹配。
     init?(from dict: [String: Any], source: MusicSource) {
-        let id: String?
-        if let value = dict["songmid"] as? String { id = value }
-        else if let value = dict["id"] as? Int { id = String(value) }
-        else if let value = dict["id"] as? String { id = value }
-        else if let value = dict["songid"] as? String { id = value }
-        else { id = nil }
+        // v25（审计 A.1）：id 取数链按安卓 QqMusicParsing.song() 补齐——
+        // 真 songmid 的键序是 qq_mid → mid → songmid → song_mid →
+        // track_mid，先查嵌套 track/song/songInfo 对象、再查顶层。
+        // 搜索条目是新格式（id 为数字、真 songmid 在 mid 字段里），
+        // v24 及之前全程没读 mid，数字 id 被当成 songmid 拼进取址
+        // filename 与 param.songmid → 服务端对不上文件、逐首 101404。
+        // 数字 id 只作取不到任何 mid 键时的兜底（网易条目本就只有
+        // 数字 id，不受影响）。
+        let midKeys = ["qq_mid", "mid", "songmid", "song_mid", "track_mid"]
+        let containers: [[String: Any]] = [
+            dict["track"] as? [String: Any],
+            dict["song"] as? [String: Any],
+            dict["songInfo"] as? [String: Any],
+            dict,
+        ].compactMap { $0 }
+        var resolvedID: String?
+        midSearch: for key in midKeys {
+            for container in containers {
+                if let value = container[key] as? String, !value.isEmpty {
+                    resolvedID = value
+                    break midSearch
+                }
+            }
+        }
+        if resolvedID == nil {
+            if let value = dict["id"] as? Int { resolvedID = String(value) }
+            else if let value = dict["id"] as? String { resolvedID = value }
+            else if let value = dict["songid"] as? String { resolvedID = value }
+            else if let value = dict["songid"] as? Int { resolvedID = String(value) }
+        }
+        let id = resolvedID
         guard let id, !id.isEmpty else { return nil }
 
         let title = (dict["songname"] as? String)
