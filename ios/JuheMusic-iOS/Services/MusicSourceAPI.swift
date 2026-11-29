@@ -152,8 +152,28 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 吞成 nil + 泛化 invalidResponse，且请求没设超时，连接被挂住
     /// 时网易组永远停在「搜索中…」（真机实证）。仅诊断用，竞态无妨。
     private(set) var lastNeteaseEAPIProblem: String?
+    /// v36（ITEM P2）：homeFeed 各槽上次好数据（按账号键隔离，
+    /// 账号键一变整份作废）。槽失败时组装阶段回退这里的数据，
+    /// 一次网络抖动/任务取消不再把已加载好的计数清零。
+    private var homeLastGood = HomeFeedLastGood()
 
-    init(session: URLSession = .shared, config: SourceConfiguration = .default) {
+    /// v36（ITEM P2/P3）：API 专用会话——此前用 URLSession.shared，
+    /// 其 timeoutIntervalForResource 是默认 7 天，单个请求只有
+    /// URLRequest.timeoutInterval（请求间空闲超时）一道闸，对端
+    /// 涓流/半开连接能把一发请求拖到远超 20 秒（首页串行链与搜索
+    /// 赛跑都被它拖死过）。专用配置给每发请求再加 30 秒**总时长**
+    /// 硬顶（resource），与 20 秒请求超时叠加，任何一发请求都必
+    /// 在有限时间内落地。播放流走 AVPlayer、下载走 DownloadService
+    /// 自己的会话，都不经这里。
+    static let apiSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 20
+        configuration.timeoutIntervalForResource = 30
+        configuration.waitsForConnectivity = false
+        return URLSession(configuration: configuration)
+    }()
+
+    init(session: URLSession = DefaultMusicSourceAPI.apiSession, config: SourceConfiguration = .default) {
         self.session = session
         self.config = config
     }
@@ -864,6 +884,63 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
 
     // MARK: - 三平台聚合首页（v23 工作流 D；v28 扩汽水）
 
+    /// v36（ITEM P2）：homeFeed 并发槽位与结果。
+    private enum HomeSlotID: Hashable {
+        case qqDaily, neDaily, qqPlaylists, nePlaylists
+        case neLibrary, cloud, qqLiked, qsLiked
+    }
+
+    private enum HomeSlotValue {
+        case songs([Song])
+        case items([RecommendationItem])
+        case library(liked: [Song], collected: [RecommendationItem])
+        case cloud(songs: [Song], failure: String?)
+    }
+
+    private struct HomeSlotResult {
+        var id: HomeSlotID
+        var value: HomeSlotValue
+        /// 已带来源前缀（「QQ 」「网易 」「汽水 」）的整行诊断。
+        var diagnostic: String
+        var failed: Bool
+    }
+
+    /// v36（ITEM P2）：各槽上次好数据快照（账号键不匹配整份不用）。
+    private struct HomeFeedLastGood {
+        var accountKey: String?
+        var qqDaily: [Song]?
+        var neDaily: [Song]?
+        var qqPlaylists: [RecommendationItem]?
+        var nePlaylists: [RecommendationItem]?
+        var neLiked: [Song]?
+        var cloud: [Song]?
+        var qqLiked: [Song]?
+        var qsLiked: [Song]?
+    }
+
+    /// v36（ITEM P2）：槽内取数 + 失败自动重试一次。只重试网络类
+    /// 失败：诊断含登录/会话/过期/encryptUin 字样的（凭据类，重试
+    /// 必再败）、以及任务已取消的（调用方不会发布本次结果），都
+    /// 不重试。第二次仍失败时保留第二次的诊断（更新鲜）。
+    private static func homeAttempt<Value>(
+        _ fetch: () async -> (Value, String),
+        isFailed: (Value, String) -> Bool
+    ) async -> (value: Value, diagnostic: String, failed: Bool) {
+        let first = await fetch()
+        guard isFailed(first.0, first.1), !Task.isCancelled else {
+            return (first.0, first.1, isFailed(first.0, first.1))
+        }
+        let diagnostic = first.1
+        let nonRetryable = ["登录", "会话", "过期", "encryptUin", "已取消"]
+            .contains { diagnostic.contains($0) }
+        guard !nonRetryable else { return (first.0, first.1, true) }
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        guard !Task.isCancelled else { return (first.0, first.1, true) }
+        let second = await fetch()
+        return (second.0, second.1, isFailed(second.0, second.1))
+    }
+
+
     /// 首页三区：每日推荐 / 推荐歌单（两区正文不渲染、收进英雄区
     /// 「推荐」浮窗）/ 收藏歌曲（三平台喜欢按收藏时间交错合并）。
     /// v28（用户 11-29 11:33）：「收藏歌单」分区整个取消——v26 的
@@ -874,23 +951,261 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         qqSession: MusicSession?, neteaseSession: MusicSession?,
         qishuiSession: MusicSession?
     ) async -> (sections: [RecommendationSection], diagnostic: String) {
+        // v36（ITEM P2）：编排重做。旧版 8 个请求全串行（总时长 =
+        // 各项之和）且整链挂在同一个任务里：触发方（.task /
+        // .refreshable / sessions 变更通知）一取消，链上每一发后续
+        // 请求立刻以 URLError.cancelled 收场——QQ 侧文案「已取消」、
+        // 网易侧被 EAPI 助手映射成「网络错误 / 未返回数据」，一整
+        // 面失败墙 + 各源计数清零被照单发布（2026-11-29 录屏实证）。
+        // 现改为：① 八个槽位并发（task group），单槽失败互不连坐；
+        // ② 网络类失败在槽内自动重试一次（登录/会话/过期类不重试，
+        //    重试前查 Task.isCancelled）；③ 槽失败时组装阶段回退该
+        //    槽上次好数据（按账号键隔离），计数不再被一次抖动清零，
+        //    诊断行加注「已保留上次数据」；④ 云盘商店只在拉取成功
+        //    时整份替换，失败不动商店歌曲（仅商店为空时记原因），
+        //    徽标计数与合并列表里的云盘歌永远同源同数。
+        let accountKey = RecommendationsService.accountKey(
+            qq: qqSession, netease: neteaseSession, qishui: qishuiSession
+        )
+        if homeLastGood.accountKey != accountKey {
+            homeLastGood = HomeFeedLastGood()
+            homeLastGood.accountKey = accountKey
+        }
+
+        // ---- 并发拉取（子任务只取数 + 判定成败，不碰组装状态） ----
+        var results: [HomeSlotID: HomeSlotResult] = [:]
+        await withTaskGroup(of: HomeSlotResult.self) { group in
+            if let qqSession {
+                group.addTask {
+                    let r = await Self.homeAttempt(
+                        { let x = await self.qqDailySongs(session: qqSession)
+                          return (x.songs, x.diagnostic) },
+                        isFailed: { songs, diag in
+                            songs.isEmpty && !diag.contains("成功") }
+                    )
+                    return HomeSlotResult(
+                        id: .qqDaily, value: .songs(r.value),
+                        diagnostic: "QQ " + r.diagnostic, failed: r.failed)
+                }
+                group.addTask {
+                    let r = await Self.homeAttempt(
+                        { let x = await self.qqRecommendedPlaylists(session: qqSession)
+                          return (x.items, x.diagnostic) },
+                        isFailed: { items, diag in
+                            items.isEmpty && !diag.contains("成功") }
+                    )
+                    return HomeSlotResult(
+                        id: .qqPlaylists, value: .items(r.value),
+                        diagnostic: "QQ " + r.diagnostic, failed: r.failed)
+                }
+                group.addTask {
+                    let r = await Self.homeAttempt(
+                        { let x = await self.qqLikedSongs(session: qqSession)
+                          return (x.songs, x.diagnostic) },
+                        isFailed: { songs, diag in
+                            songs.isEmpty && !diag.contains("成功") }
+                    )
+                    return HomeSlotResult(
+                        id: .qqLiked, value: .songs(r.value),
+                        diagnostic: "QQ " + r.diagnostic, failed: r.failed)
+                }
+            }
+            if let neteaseSession {
+                group.addTask {
+                    let r = await Self.homeAttempt(
+                        { let x = await self.neteaseDailySongs(session: neteaseSession)
+                          return (x.songs, x.diagnostic) },
+                        isFailed: { songs, diag in
+                            songs.isEmpty && !diag.contains("成功") }
+                    )
+                    return HomeSlotResult(
+                        id: .neDaily, value: .songs(r.value),
+                        diagnostic: "网易 " + r.diagnostic, failed: r.failed)
+                }
+                group.addTask {
+                    let r = await Self.homeAttempt(
+                        { let x = await self.neteaseRecommendedPlaylists(session: neteaseSession)
+                          return (x.items, x.diagnostic) },
+                        isFailed: { items, diag in
+                            items.isEmpty && !diag.contains("成功") }
+                    )
+                    return HomeSlotResult(
+                        id: .nePlaylists, value: .items(r.value),
+                        diagnostic: "网易 " + r.diagnostic, failed: r.failed)
+                }
+                group.addTask {
+                    let r = await Self.homeAttempt(
+                        { let x = await self.neteaseLibrary(session: neteaseSession)
+                          return ((x.likedSongs, x.likedDiagnostic,
+                                   x.collectedItems, x.collectedDiagnostic),
+                                  x.likedDiagnostic) },
+                        isFailed: { _, diag in diag.contains("失败") }
+                    )
+                    return HomeSlotResult(
+                        id: .neLibrary,
+                        value: .library(liked: r.value.0,
+                                        collected: r.value.2),
+                        diagnostic: "网易 " + r.diagnostic, failed: r.failed)
+                }
+                group.addTask {
+                    let r = await Self.homeAttempt(
+                        { let x = await self.neteaseCloudSongs(session: neteaseSession)
+                          return ((x.songs, x.failure),
+                                  x.failure ?? "云盘成功：\(x.songs.count) 首") },
+                        isFailed: { value, _ in value.1 != nil }
+                    )
+                    return HomeSlotResult(
+                        id: .cloud,
+                        value: .cloud(songs: r.value.0, failure: r.value.1),
+                        diagnostic: "网易 " + r.diagnostic, failed: r.failed)
+                }
+            }
+            if let qishuiSession {
+                group.addTask {
+                    let r = await Self.homeAttempt(
+                        { let x = await self.qishuiLikedSongs(session: qishuiSession)
+                          return (x.songs, x.diagnostic) },
+                        isFailed: { songs, diag in
+                            songs.isEmpty && !diag.contains("成功") }
+                    )
+                    return HomeSlotResult(
+                        id: .qsLiked, value: .songs(r.value),
+                        diagnostic: "汽水 " + r.diagnostic, failed: r.failed)
+                }
+            }
+            for await result in group {
+                results[result.id] = result
+            }
+        }
+
+        // ---- 组装（单点顺序执行） ----
+        // 诊断行顺序与旧版一致（QQ 每日 → 网易 每日 → QQ 歌单 →
+        // 网易 歌单 → 云盘 → QQ 喜欢 → 网易 喜欢 → 汽水 喜欢），
+        // 与各槽完成顺序无关；未登录的源不产生诊断行（同旧版）。
         var diagnostics: [String] = []
+
+        var qqDailyList: [Song] = []
+        if qqSession != nil, let r = results[.qqDaily],
+           case .songs(let songs) = r.value {
+            if r.failed, let good = homeLastGood.qqDaily {
+                qqDailyList = good
+                diagnostics.append(r.diagnostic + "（已保留上次数据）")
+            } else {
+                qqDailyList = songs
+                if !r.failed { homeLastGood.qqDaily = songs }
+                diagnostics.append(r.diagnostic)
+            }
+        }
+        var neDailyList: [Song] = []
+        if neteaseSession != nil, let r = results[.neDaily],
+           case .songs(let songs) = r.value {
+            if r.failed, let good = homeLastGood.neDaily {
+                neDailyList = good
+                diagnostics.append(r.diagnostic + "（已保留上次数据）")
+            } else {
+                neDailyList = songs
+                if !r.failed { homeLastGood.neDaily = songs }
+                diagnostics.append(r.diagnostic)
+            }
+        }
+        var qqPlaylistList: [RecommendationItem] = []
+        if qqSession != nil, let r = results[.qqPlaylists],
+           case .items(let items) = r.value {
+            if r.failed, let good = homeLastGood.qqPlaylists {
+                qqPlaylistList = good
+                diagnostics.append(r.diagnostic + "（已保留上次数据）")
+            } else {
+                qqPlaylistList = items
+                if !r.failed { homeLastGood.qqPlaylists = items }
+                diagnostics.append(r.diagnostic)
+            }
+        }
+        var nePlaylistList: [RecommendationItem] = []
+        var nePlaylistsRawDiagnostic = ""
+        if neteaseSession != nil, let r = results[.nePlaylists],
+           case .items(let items) = r.value {
+            nePlaylistsRawDiagnostic = String(
+                r.diagnostic.dropFirst("网易 ".count))
+            if r.failed, let good = homeLastGood.nePlaylists {
+                nePlaylistList = good
+                diagnostics.append(r.diagnostic + "（已保留上次数据）")
+            } else {
+                nePlaylistList = items
+                if !r.failed { homeLastGood.nePlaylists = items }
+                diagnostics.append(r.diagnostic)
+            }
+        }
+        // 云盘：成功才整份替换商店；失败回退上次好数据且不动商店
+        // （商店里正是同一份歌，徽标计数与合并列表同源）；从未成功
+        // 过才把失败原因记进商店（歌曲仍为空，云盘页能看到原因）。
+        var neCloudSongs: [Song] = []
+        if neteaseSession != nil, let r = results[.cloud],
+           case .cloud(let songs, let failure) = r.value {
+            if failure == nil {
+                neCloudSongs = songs
+                homeLastGood.cloud = songs
+                NeteaseCloudStore.shared.replace(
+                    songs: songs, failure: nil
+                )
+                diagnostics.append(r.diagnostic)
+            } else if let good = homeLastGood.cloud {
+                neCloudSongs = good
+                diagnostics.append(r.diagnostic + "（已保留上次数据）")
+            } else {
+                NeteaseCloudStore.shared.noteFailure(failure)
+                diagnostics.append(r.diagnostic)
+            }
+        }
+        var qqLikedList: [Song] = []
+        if qqSession != nil, let r = results[.qqLiked],
+           case .songs(let songs) = r.value {
+            if r.failed, let good = homeLastGood.qqLiked {
+                qqLikedList = good
+                diagnostics.append(r.diagnostic + "（已保留上次数据）")
+            } else {
+                qqLikedList = songs
+                if !r.failed { homeLastGood.qqLiked = songs }
+                diagnostics.append(r.diagnostic)
+            }
+        }
+        var neLikedList: [Song] = []
+        if neteaseSession != nil, let r = results[.neLibrary],
+           case .library(let liked, _) = r.value {
+            var likedList = liked
+            if r.failed, let good = homeLastGood.neLiked {
+                likedList = good
+                diagnostics.append(r.diagnostic + "（已保留上次数据）")
+            } else {
+                if !r.failed { homeLastGood.neLiked = liked }
+                diagnostics.append(r.diagnostic)
+            }
+            // v35（ITEM K）：云盘歌并入网易列一起参与合并排序。
+            neLikedList = likedList + neCloudSongs
+        }
+        var qsLikedList: [Song] = []
+        if qishuiSession != nil, let r = results[.qsLiked],
+           case .songs(let songs) = r.value {
+            if r.failed, let good = homeLastGood.qsLiked {
+                qsLikedList = good
+                diagnostics.append(r.diagnostic + "（已保留上次数据）")
+            } else {
+                qsLikedList = songs
+                if !r.failed { homeLastGood.qsLiked = songs }
+                diagnostics.append(r.diagnostic)
+            }
+        }
 
         // 每日推荐
         var dailyItems: [RecommendationItem] = []
-        if let qqSession {
-            let daily = await qqDailySongs(session: qqSession)
-            diagnostics.append("QQ " + daily.diagnostic)
-            dailyItems += daily.songs.map {
+        if qqSession != nil {
+            dailyItems += qqDailyList.map {
                 RecommendationItem(title: $0.title, subtitle: $0.artist, song: $0, keyword: nil)
             }
         } else {
             dailyItems.append(Self.loginPlaceholder(source: .qq, area: "每日推荐"))
         }
-        if let neteaseSession {
-            let daily = await neteaseDailySongs(session: neteaseSession)
-            diagnostics.append("网易 " + daily.diagnostic)
-            dailyItems += daily.songs.map {
+        if neteaseSession != nil {
+            dailyItems += neDailyList.map {
                 RecommendationItem(title: $0.title, subtitle: $0.artist, song: $0, keyword: nil)
             }
         } else {
@@ -899,23 +1214,19 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
 
         // 推荐歌单
         var playlistItems: [RecommendationItem] = []
-        if let qqSession {
-            let playlists = await qqRecommendedPlaylists(session: qqSession)
-            diagnostics.append("QQ " + playlists.diagnostic)
-            playlistItems += playlists.items
+        if qqSession != nil {
+            playlistItems += qqPlaylistList
         } else {
             playlistItems.append(Self.loginPlaceholder(source: .qq, area: "推荐歌单"))
         }
-        if let neteaseSession {
-            let nePlaylists = await neteaseRecommendedPlaylists(session: neteaseSession)
-            diagnostics.append("网易 " + nePlaylists.diagnostic)
-            playlistItems += nePlaylists.items
+        if neteaseSession != nil {
+            playlistItems += nePlaylistList
             // v35（ITEM E）：拉空时在该区留一行真实原因小字，
             // 不许只剩标题底下空白（浮窗按占位行渲染本项）。
-            if nePlaylists.items.isEmpty {
+            if nePlaylistList.isEmpty {
                 playlistItems.append(RecommendationItem(
                     title: "推荐歌单（网易云音乐）",
-                    subtitle: nePlaylists.diagnostic,
+                    subtitle: nePlaylistsRawDiagnostic,
                     song: nil, keyword: nil, playlist: nil,
                     isPlaceholder: true,
                     sourceTag: MusicSource.netease.displayName
@@ -933,61 +1244,19 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             ))
         }
 
-        // v26（审计 §4.2）：网易音乐库一次取回（/api/user/playlist
-        // + 喜欢歌单详情）。v28 起只供「收藏歌曲」：用户 11-29 11:33
-        // 拍板首页取消「收藏歌单」分区，collected 部分不再取用。
-        var neLibrary: (likedSongs: [Song], likedDiagnostic: String,
-                        collectedItems: [RecommendationItem],
-                        collectedDiagnostic: String)?
-        if let neteaseSession {
-            neLibrary = await neteaseLibrary(session: neteaseSession)
-        }
-
-        // v35（ITEM J/K）：网易云盘同一份拉取只发一次——结果既存
-        // 进 NeteaseCloudStore 供云盘页复用（打开云盘页不再重复
-        // 请求），又并入下面的合并收藏列表（来源标「网易云盘」，
-        // 排序遵循 ITEM H：无时间戳时网易在前）。未登录不拉。
-        var neCloudSongs: [Song] = []
-        if let neteaseSession {
-            let cloud = await neteaseCloudSongs(session: neteaseSession)
-            neCloudSongs = cloud.songs
-            diagnostics.append("网易 " + (cloud.failure
-                ?? "云盘成功：\(cloud.songs.count) 首"))
-            NeteaseCloudStore.shared.replace(
-                songs: cloud.songs, failure: cloud.failure
-            )
-        }
-
         // 收藏歌曲：三平台先各自成列，再按收藏时间交错合并
         // （v28，用户 11-29 11:33：对标安卓 FavoriteTime——按各条目
         // favoriteTime 降序、新收藏在前；拿不到时间的条目以该平台
         // 列表自身顺序兜底，见 mergeFavoritesByTime）。
         // 显示上限 60 项，完整列表放 allSongs 供「全部 >」。
-        var qqLikedList: [Song] = []
-        var neLikedList: [Song] = []
-        var qsLikedList: [Song] = []
         var likedItems: [RecommendationItem] = []
-        if let qqSession {
-            let liked = await qqLikedSongs(session: qqSession)
-            diagnostics.append("QQ " + liked.diagnostic)
-            qqLikedList = liked.songs
-        } else {
+        if qqSession == nil {
             likedItems.append(Self.loginPlaceholder(source: .qq, area: "收藏歌曲"))
         }
-        if let neLibrary {
-            diagnostics.append("网易 " + neLibrary.likedDiagnostic)
-            // v35（ITEM K）：云盘歌并入网易列一起参与合并排序。
-            neLikedList = neLibrary.likedSongs + neCloudSongs
-        } else {
+        if neteaseSession == nil {
             likedItems.append(Self.loginPlaceholder(source: .netease, area: "收藏歌曲"))
         }
-        // v28：汽水我喜欢并入合并收藏；登录失效时诊断明示
-        // 「登录已过期，请重新扫码」（审计风险 3，绝不静默）。
-        if let qishuiSession {
-            let liked = await qishuiLikedSongs(session: qishuiSession)
-            diagnostics.append("汽水 " + liked.diagnostic)
-            qsLikedList = liked.songs
-        } else {
+        if qishuiSession == nil {
             likedItems.append(Self.loginPlaceholder(source: .qishui, area: "收藏歌曲"))
         }
         let likedSongs = Self.mergeFavoritesByTime(
