@@ -107,9 +107,10 @@ struct QRLoginView: View {
                         .buttonStyle(.borderedProminent)
                     }
                 }
-                // v26（审计 B）：没登录服务器账号时明示并给入口——
-                // 中继 ncmbind 先验服务器账号会话，没令牌时不再像
-                // v25 那样静默回落到 PC/网页白等一轮 8821。
+                // v26（审计 B）：没登录服务器账号时明示并给入口。
+                // v29：直连主路已不需要服务器账号——这个入口只在
+                // 用户手动点「改用中继登录」且没令牌时才亮出来
+                // （neteaseUseRelayPath 置位），不再拦登录。
                 if loginService.source == .netease,
                    loginService.neteaseNeedsServerLogin {
                     Button("登录服务器账号") {
@@ -117,11 +118,17 @@ struct QRLoginView: View {
                     }
                     .buttonStyle(.borderedProminent)
                 }
-                // v26（审计 B）：中继路未登成后的手动次选——PC 端 /
-                // 网页端只在这里由用户手动点，不再自动串联回落。
+                // v26（审计 B）：未登成后的手动次选只在这里由用户
+                // 手动点，不再自动串联回落。v29：主路已是直连
+                // PC 端，次选改为中继 / PC 端 / 网页端三钮（PC 钮
+                // 供直连主路失败后原地再试一轮手动 PC）。
                 if loginService.source == .netease,
                    loginService.neteaseShowFallbackChoices {
                     HStack(spacing: 12) {
+                        Button("改用中继登录") {
+                            loginService.neteaseUseRelayPath()
+                        }
+                        .buttonStyle(.bordered)
                         Button("改用 PC 端登录") {
                             loginService.neteaseUsePCPath()
                         }
