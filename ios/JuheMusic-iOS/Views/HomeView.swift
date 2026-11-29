@@ -23,6 +23,9 @@ struct HomeView: View {
     /// （homeFeed 拉到的那一份，云盘页复用、不重复请求）。
     @State private var showCloudDrive = false
     @ObservedObject private var cloudStore = NeteaseCloudStore.shared
+    /// v38（ITEM R4）：共享收藏态——播放页爱心翻转（乐观/回滚）
+    /// 都经它落地，首页据此即时补丁收藏区（见 body 的 onChange）。
+    @ObservedObject private var favoritesState = FavoritesState.shared
     /// v28（用户 11-29 11:37 追加）：首页收藏列表「定位正在播放」的
     /// 高亮行下标与未找到时的小字提示。
     @State private var highlightedFavoriteIndex: Int?
@@ -42,6 +45,15 @@ struct HomeView: View {
                 // 每日推荐/我喜欢永远不刷新。
                 .onChange(of: sessionStore.sessions) { _, _ in
                     Task { await viewModel.loadRecommendations() }
+                }
+                // v38（ITEM R4）：收藏态一变（播放页爱心乐观翻转、
+                // 写失败回滚、或 load 后整份重建）就把「收藏歌曲」
+                // 区与状态集对齐——首页列表与英雄区计数即时增/删，
+                // 不再等下次全量刷新；load 后的重建与新区自洽、
+                // reconcile 恒为空操作。
+                .onChange(of: favoritesState.songs) { _, newLikes in
+                    viewModel.recommendationsService
+                        .reconcileFavorites(withLikes: newLikes)
                 }
                 .task {
                     await viewModel.loadRecommendations()
