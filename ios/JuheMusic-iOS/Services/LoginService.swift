@@ -399,23 +399,9 @@ final class LoginService: NSObject, ObservableObject {
     /// v28 诊断：汽水登录诊断（guard 自检结论 + 轮询状态 + 过期提示），
     /// 扫码页小字显示——guard 是手工 DER 移植，自检失败要在真机上看得见。
     @Published private(set) var qishuiDiagnostic: String = ""
-    /// v23（工作流 G）：网易当前登录路径名（"网页端" / "PC 端"），扫码页
-    /// 明示——用户一眼能分辨这张码走的是哪条构造；网页端失败自动回落 PC 端。
-    @Published private(set) var neteasePathName: String = ""
-    /// v26（审计 B2）：网易登录逐路「路径记录」——每跑完一路追加一条
-    /// （路径名 + 阶段 + HTTP 状态/终局 code + 服务端原文摘要），换路
-    /// 不覆盖，扫码页小字整行显示。治 v25 的「静默回落」：中继路试了、
-    /// 被 401 挡了、失败原因却被下一路的状态文案覆盖掉，无从定版。
-    @Published private(set) var neteasePathAttempts: String = ""
-    /// v26（审计 B）：没有服务器账号令牌时置位——扫码页据此明示
-    /// 「需先登录服务器账号」并给出登录入口，不再静默回落 PC/网页。
-    @Published private(set) var neteaseNeedsServerLogin = false
-    /// v26（审计 B）：中继路未登成时置位——扫码页据此给出「改用
-    /// PC 端 / 改用网页端」手动次选（PC/网页只作手动次选，
-    /// 不再自动串联回落）。
-    @Published private(set) var neteaseShowFallbackChoices = false
-    /// 路径记录的原始条目（只由登录流程任务顺序追加，不跨线程并发写）。
-    private var neteaseAttempts: [String] = []
+    // v34（ITEM 1）：网易路径名 / 路径记录 / 服务器账号前置门 /
+    // 回落按钮四个 @Published 与路径记录原始条目随扫码·中继死代码
+    // 一并删除（网易只剩官网登录页路线，无路可记、无路可回落）。
 
     private let sessionStore: SessionStore
     private var pollTask: Task<Void, Never>?
@@ -459,10 +445,9 @@ final class LoginService: NSObject, ObservableObject {
         }
     }
 
-    /// v10：换一个新的网易设备标识（设置页调用）。下次扫码登录即用新标识。
-    func regenerateNeteaseDeviceID() {
-        _ = NeteaseDeviceID.regenerate()
-    }
+    // v34（ITEM 1）：regenerateNeteaseDeviceID 已删——它只被设置页
+    // 「更换网易设备标识」按钮调用（测试期痕迹，按钮已删）；
+    // NeteaseDeviceID 本体保留（EAPI 构造仍在用）。
 
     // MARK: - 入口
 
@@ -484,9 +469,6 @@ final class LoginService: NSObject, ObservableObject {
             self.sameDeviceNote = nil
             self.statusDetail = "正在生成二维码…"
             self.qqShowingPtlogin = false
-            self.neteaseNeedsServerLogin = false
-            self.neteaseShowFallbackChoices = false
-            self.neteasePathAttempts = ""
         }
         switch source {
         case .qq:
@@ -496,10 +478,16 @@ final class LoginService: NSObject, ObservableObject {
                 await self.qqLoginFlow()
             }
         case .netease:
+            // v34（ITEM 1）：网易扫码/中继流程已删，只剩官网登录页
+            // 一条路线（neteaseAcceptWebLoginCookies）——打开登录页
+            // 即待命：不生成二维码、不跑流程，状态落 idle。
             pollTask = Task {
                 await previous?.value
                 if Task.isCancelled { return }
-                await self.neteaseLoginFlow()
+                await MainActor.run {
+                    self.state = .idle
+                    self.statusDetail = nil
+                }
             }
         case .qishui:
             pollTask = Task {
@@ -534,15 +522,13 @@ final class LoginService: NSObject, ObservableObject {
     /// QQ 同机登录交接与 SDK 入口见下方（saveQRAndOpenQQMusicApp / qqSDKLogin）。
 
     /// 同机登录交接：把当前二维码存相册，再打开目标 App（轮询继续跑，用户在目标 App 的
-    /// 扫一扫里从相册选这张二维码、点确认，key 走 802/803，轮询收到成功即存会话）。
+    /// 扫一扫里从相册选这张二维码、点确认，轮询收到成功即存会话）。
     /// 做法照安卓本家 LoginQrHandoffKt.saveQrAndOpenApp：存相册 → 打开 App → 提示“在扫一扫
-    /// 中选择相册”。网易（Soundiiz 文档亦同）与 QQ 音乐的扫一扫都支持从相册选图。
+    /// 中选择相册”。
     /// 注意：QQ App 自己的扫一扫会拦截相册识别登录二维码（v3 真机证实），所以 QQ 这边开的
-    /// 是 QQ 音乐 App（com.tencent.qqmusic），不是 QQ；cloudmusic://open?url= 只开站内网页，
-    /// 到不了登录确认页（v5/v6 真机证实），v7 不再用它。
-    func saveQRAndOpenNeteaseApp() {
-        saveCurrentQRAndOpenApp(appName: "网易云音乐", schemes: ["cloudmusic://", "orpheus://"])
-    }
+    /// 是 QQ 音乐 App（com.tencent.qqmusic），不是 QQ。
+    /// v34（ITEM 1）：saveQRAndOpenNeteaseApp 已删（网易扫码流程
+    /// 整体删除，只剩官网登录页；它只被旧扫码页的网易按钮调用）。
 
     /// QQ 同机登录交接：存二维码到相册，打开 QQ 音乐 App，在它的扫一扫里从相册选图确认。
     /// 安卓本家对 QQ 登录同样提供这条交接（QqAccountScreenKt，目标含 com.tencent.qqmusic）；
@@ -1103,634 +1089,15 @@ final class LoginService: NSObject, ObservableObject {
         return Int(hash & 0x7fffffff)
     }
 
-    // MARK: - 网易：官方直连扫码
+    // MARK: - 网易：官网登录页收割（v33 路线，v34 起唯一路线）
 
-    /// v8：改走安卓同款 EAPI（interfacepc + EAPI 密文 + 桌面指纹），替代 v4–v7 的明文接口。
-    /// 明文请求会被网易风控 -462/8821（v7 真机证实，关 VPN 也一样）；EAPI 本机实测已通
-    /// （unikey 返 200、轮询返 801）。deviceId 与 Cookie 罐全程共用同一份（R3）。
-    /// 流程：POST /eapi/login/qrcode/unikey 取 key → 本地生成二维码 → 轮询
-    /// POST /eapi/login/qrcode/client/login（code：800 过期 / 801 等扫码 / 802 已扫待确认 / 803 成功）。
-    /// v9：-462/8810/8821 不再 fail（安卓 NeteaseGateway.binding 原样返回 code，只在 803 时
-    /// acceptLogin；风控只是“要求完成验证”，不是终局错误）。轮询继续跑满 150 次，用户在网易云
-    /// 音乐里点确认并完成验证后会返 803；R4 诊断（首次出现时的轮询次数与是否到过 802）写进
-    /// statusDetail。外层自动刷新（最多 6 张码）与单张码 150 次轮询保留。
-    /// v11：主路用安卓同款 EAPI header（不含业务参数，见 V11-NOTES.md Step 2）；
-    /// 若取 key 失败，兜底用旧 EAPI（header 含业务参数）再跑一次。跑满 6 张码仍未登上
-    /// 时不再重复烧请求（网易限流到 2026-11-28 12:30 才能测，新路径记为未测试）。
-    /// v23（工作流 F）：与安卓 v33 逐项 diff 定版——unikey type=3（整数）、
-    /// 轮询 type="3"（字符串）、二维码内容、EAPI 加密、URL、UA/Referer、
-    /// deviceId（UUID 小写持久化）、-462 等未知码继续轮询同 key——全部一致；
-    /// 唯一字段级差异是安卓 transport 把会话 Cookie 并入 EAPI header JSON，
-    /// 本版已补齐（见 NeteaseEAPI.params 的 cookies 参数）。
-    /// v23（工作流 G）：新增网页端（WEAPI 直连 music.163.com）为新主路——
-    /// 扫码 App 里提示的不再是 PC 端登录；PC/EAPI 降为兜底：网页端取 key
-    /// 失败或轮询终局失败才回落。扫码页文案带路径名（neteasePathName 与
-    /// statusDetail 的【网页端】/【PC 端】前缀），每轮 poll code 追加进
-    /// statusDetail 的「码序」（F 的诊断要求），截图即可定版卡在哪一步。
-    /// v24（V24-AUDIT B.3）：顺序对调回 PC/EAPI 主路、网页端兜底；
-    /// 网页端按真实网页流补齐形状（unikey type=1 + noCheckToken、poll
-    /// type=1、二维码内容带 chainId），删掉 v23 的 type=3 混血形状；
-    /// 轮询改读全响应体：-462/8810 带 verifyUrl/redirectUrl 时把验证页
-    /// 地址写进状态文案供用户打开，8821 是通道级终局裁决——显示服务端
-    /// message 原文并停轮询，不再无限转圈误导用户去 App 里找验证页。
-    /// v25（审计 B）：主路换中继代办 ncmbind（安卓 BindingRepository
-    /// 同款，服务器以既有身份代办 unikey/校验）——iOS 自造的 PC 直连
-    /// 与网页流两套指纹都被 8821 通道级裁决，只留作兜底（顺序：
-    /// 中继 → PC/EAPI → 网页端）。全响应处理（8821 原文、-462 验证
-    /// 页地址、803 收 cookie/profile）四路共用，未改。
-    private func neteaseLoginFlow() async {
-        // v24（V24-AUDIT B.3-1）：顺序对调——PC/EAPI 提回第一路先单独
-        // 验证（v23 真机只跑到网页路就停了，EAPI 在 v23 构造下实际未被
-        // 验证到，「EAPI 也卡」是 v22 旧结论）；网页端降为兜底。
-        // v25（审计 B）：主路再换——走安卓日常能登的那条中继代办通道
-        // ncmbind（BindingRepository 同款：POST ncmbind/qr/key 取 key、
-        // GET ncmbind/qr/check 轮询；unikey 的铸造与校验由中继服务
-        // 器以它自己的既有身份完成，App 不自铸身份）。iOS 自造的两
-        // 套指纹（PC 直连 / 网页流）都被 8821 通道级裁决过，只保留
-        // 为兜底：中继 → PC/EAPI（主 header → 旧 header 变体）→
-        // 网页端。注意中继数据库故障期间 ncmbind 同样不可用（审计
-        // B.3），取 key 失败会自动落到 EAPI，不会卡死在主路上。
-        // v26（审计 §1/B）：v25 真机定版——中继路不是被网易拒，是被
-        // 中继自己的账号门挡住：ncmbind 先验 CurrentMusic 服务器账号
-        // 会话，iOS 裸调 qr/key 直接 401「未登录」，且失败原因被随后
-        // 的静默回落覆盖。本版改法：① 流程先查服务器账号令牌，没
-        // 令牌时在扫码页明示「需先登录服务器账号」并给登录入口，
-        // 不再静默回落；② 有令牌时只跑中继主路（请求带 Bearer），
-        // 未登成时停下亮出路径记录与手动次选，PC/网页只作扫码页上
-        // 的手动按钮，不再自动串联回落。
-        // v29（V29-AUDIT §1/§3.2）：**方向更正**——ncmbind 是安卓网关
-        // 的本地路由名，安卓登录本就设备直连官方 EAPI（unikey +
-        // client/login type=3），服务器只在登录之后收一份凭证同步
-        // 备份、从不下发会话；v25/v26 把顺序读反了。本版改法：
-        // ① 删除服务器令牌前置门（登录不再需要服务器账号）；
-        // ② 自动主路改回直连 PC/EAPI（pcMain，取 key 失败时同属
-        // PC 一路的 pcLegacyHeader 再试），且全程带着 v29 的持久
-        // 热罐（§3.1）；③ 中继与网页端降为扫码页手动次选（中继
-        // 仍需服务器令牌，只在用户手动点它且没令牌时才亮服务器
-        // 账号入口，见 neteaseUseRelayPath）。
-        neteaseAttempts = []
-        let first = await neteaseLoginRun(kind: .pcMain, maxCodes: 3)
-        let result: NeteaseRunResult
-        switch first {
-        case .loggedIn:
-            return
-        case .keyFetchFailed:
-            if Task.isCancelled { return }
-            result = await neteaseLoginRun(kind: .pcLegacyHeader, maxCodes: 3)
-            if result == .loggedIn || Task.isCancelled { return }
-        case .exhausted, .terminal:
-            result = first
-        }
-        await MainActor.run {
-            self.neteaseShowFallbackChoices = true
-            // 终局裁决（8821）时状态文案已是服务端原文，不覆盖。
-            if result != .terminal {
-                self.state = .failed("直连登录未完成")
-                self.statusDetail = "直连（PC 端）没能登上，原因见下方路径记录。可以点「重试」，或改用下面的中继 / 网页端手动再试。"
-            }
-        }
-    }
-
-    /// v29：扫码页手动次选——中继代办（ncmbind）。中继通道本身仍
-    /// 先验服务器账号令牌：没令牌时只明示并亮出「登录服务器账号」
-    /// 入口（neteaseNeedsServerLogin），不跑中继、不拦直连主路；
-    /// 有令牌才经 startNeteaseManualPath 真跑。
-    func neteaseUseRelayPath() {
-        guard let token = sessionStore.serverBearerToken, !token.isEmpty else {
-            Task { @MainActor in
-                self.neteaseNeedsServerLogin = true
-                self.statusDetail = "中继路需要先登录聚合音乐服务器账号。请点下方「登录服务器账号」，登完回来再点「改用中继登录」。直连主路不需要服务器账号，点「重试」即可。"
-            }
-            return
-        }
-        startNeteaseManualPath {
-            await self.neteaseLoginRun(kind: .relay, maxCodes: 3)
-        }
-    }
-
-    /// v26：扫码页手动次选——PC 端（主 header 一路；取 key 失败时
-    /// 同属 PC 一路的旧 header 变体再试一次，与 v25 前的 PC 兜底同义）。
-    func neteaseUsePCPath() {
-        startNeteaseManualPath {
-            let first = await self.neteaseLoginRun(kind: .pcMain, maxCodes: 3)
-            switch first {
-            case .loggedIn, .exhausted, .terminal:
-                return first
-            case .keyFetchFailed:
-                return await self.neteaseLoginRun(kind: .pcLegacyHeader, maxCodes: 3)
-            }
-        }
-    }
-
-    /// v26：扫码页手动次选——网页端。
-    func neteaseUseWebPath() {
-        startNeteaseManualPath {
-            await self.neteaseLoginRun(kind: .web, maxCodes: 3)
-        }
-    }
-
-    /// 手动次选的任务骨架（与 startLogin 同款：先等旧任务完全停下）。
-    /// 跑完未登成时重新亮出手动次选，状态文案指向路径记录。
-    private func startNeteaseManualPath(
-        _ run: @escaping () async -> NeteaseRunResult
-    ) {
-        let previous = pollTask
-        pollTask = nil
-        previous?.cancel()
-        Task { @MainActor in
-            self.neteaseShowFallbackChoices = false
-            self.neteaseNeedsServerLogin = false
-            self.state = .loadingKey
-            self.statusDetail = "正在生成二维码…"
-        }
-        pollTask = Task {
-            await previous?.value
-            if Task.isCancelled { return }
-            let result = await run()
-            if result == .loggedIn || Task.isCancelled { return }
-            await MainActor.run {
-                self.neteaseShowFallbackChoices = true
-                if result != .terminal {
-                    self.statusDetail = "这条路也没能登上，原因见下方路径记录。可以换另一条路，或点「重试」从直连再来。"
-                }
-            }
-        }
-    }
-
-    private enum NeteaseRunResult {
-        case loggedIn
-        case keyFetchFailed
-        case exhausted
-        /// v24：服务端终局裁决（如 8821），message 已原样显示，停轮询。
-        case terminal
-    }
-
-    /// 登录路径种类：中继代办（ncmbind，v25 主路）/ 网页端（WEAPI）/
-    /// PC 端安卓 header / PC 端旧 header 变体。
-    private enum NeteasePathKind {
-        case relay
-        case web
-        case pcMain
-        case pcLegacyHeader
-
-        var label: String {
-            switch self {
-            case .relay: return "中继"
-            case .web: return "网页端"
-            case .pcMain, .pcLegacyHeader: return "PC 端"
-            }
-        }
-    }
-
-    /// 按当前路径构造一条网易登录请求（unikey / client/login 共用）。
-    private func neteaseLoginRequest(
-        kind: NeteasePathKind, apiPath: String,
-        payload: [String: Any], legacyBusiness: [String: String],
-        deviceId: String
-    ) -> URLRequest? {
-        switch kind {
-        case .relay:
-            // 中继路不走 apiPath/payload 形状（取 key 是无参 POST、
-            // 轮询是带 key 的 GET），在 neteaseLoginRun 里单独构造，
-            // 不经本方法；这里返回 nil 只是防御。
-            return nil
-        case .web:
-            return neteaseWEAPIRequest(apiPath: apiPath, payload: payload)
-        case .pcMain:
-            return neteaseEAPIRequest(
-                apiPath: apiPath, payload: payload,
-                headerBusiness: [:], deviceId: deviceId
-            )
-        case .pcLegacyHeader:
-            return neteaseEAPIRequest(
-                apiPath: apiPath, payload: payload,
-                headerBusiness: legacyBusiness, deviceId: deviceId
-            )
-        }
-    }
-
-    /// 状态文案统一格式：【路径名】正文（码序：最近 10 个 poll code）。
-    private func neteaseStatusText(
-        kind: NeteasePathKind, _ base: String, codes: [Int]
-    ) -> String {
-        var text = "【\(kind.label)】\(base)"
-        if !codes.isEmpty {
-            text += "（码序：" + codes.suffix(10).map(String.init).joined(separator: " ") + "）"
-        }
-        return text
-    }
-
-    /// v26（审计 B2）：往「路径记录」追加一条并刷新上屏文案。
-    /// 只由登录流程任务顺序调用（条目数组不跨线程并发写）；换路不
-    /// 覆盖，下次截图一眼看全每条路的死因。
-    private func recordNeteaseAttempt(_ entry: String) async {
-        neteaseAttempts.append(entry)
-        let text = "路径记录：" + neteaseAttempts.joined(separator: " → ")
-        await MainActor.run { self.neteasePathAttempts = text }
-    }
-
-    /// 服务端错误原文摘要：error/message/msg 任一（顶层或 data 内），
-    /// 截断 60 字；不是 JSON 时取正文前 60 字。只供路径记录上屏，
-    /// 不落盘、不进日志文件。
-    static func serverMessageSummary(data: Data) -> String {
-        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            for container in [json, (json["data"] as? [String: Any]) ?? [:]] {
-                for key in ["error", "message", "msg"] {
-                    if let value = container[key] as? String, !value.isEmpty {
-                        return String(value.prefix(60))
-                    }
-                }
-            }
-            return ""
-        }
-        let text = String(data: data, encoding: .utf8) ?? ""
-        return String(text.prefix(60))
-    }
-
-    /// v25（审计 B）：中继 ncmbind 通道地址——与 MusicSourceAPI 的
-    /// SourceConfiguration.neteaseRelayBaseURL 同一台中继
-    /// （cm.bileizhen.top/cm），路径在其下拼 ncmbind/...。
-    private func neteaseRelayURL(
-        _ path: String, query: [String: String] = [:]
-    ) -> URL? {
-        var components = URLComponents(
-            string: "https://cm.bileizhen.top/cm/" + path
-        )
-        if !query.isEmpty {
-            components?.queryItems = query.map {
-                URLQueryItem(name: $0.key, value: $0.value)
-            }
-        }
-        return components?.url
-    }
-
-    private func neteaseLoginRun(
-        kind: NeteasePathKind, maxCodes: Int
-    ) async -> NeteaseRunResult {
-        let deviceId = NeteaseDeviceID.current()
-        await MainActor.run { self.neteasePathName = kind.label }
-        var runResult: NeteaseRunResult = .exhausted
-        codeLoop: for _ in 0..<maxCodes {
-            if Task.isCancelled { return .exhausted }
-            // 1. 取 key。
-            // v24：unikey 形状按路径分开——PC/EAPI 是 type=3（安卓同款）；
-            // 网页端按真实网页流是 type=1 且带 noCheckToken（v23 网页路
-            // 塞 PC 的 type=3 是混血形状，审计 B.2-1/B.3-2 已定版删除）。
-            let unikeyPayload: [String: Any] = kind == .web
-                ? ["type": 1, "noCheckToken": true]
-                : ["type": 3]
-            let key: String
-            do {
-                if kind == .relay {
-                    // v25（审计 B）：中继代办取 key——安卓
-                    // BindingRepository.qrKey 同款：POST
-                    // ncmbind/qr/key（无参），响应顶层 key 字段即
-                    // unikey；二维码内容仍是官方 login?codekey=
-                    // （qrUrl 同款，在下方共用构造）。
-                    // v26（审计 §1）：请求带服务器账号 Bearer 令牌
-                    // （安卓 AuthInterceptor 同款）——v29 起中继只是
-                    // 手动次选，没令牌时 neteaseUseRelayPath 已明示
-                    // 拦下、进不到这里；这里仍按「有才带」防御。
-                    // 失败时 HTTP 状态与
-                    // 服务端原文摘要记进路径记录（审计 B2），不再
-                    // 只留一句泛化文案被下一路覆盖。
-                    guard let keyURL = neteaseRelayURL("ncmbind/qr/key") else {
-                        await recordNeteaseAttempt("中继 取key 地址构造失败")
-                        fail("网易云服务不可用，请重试")
-                        return .keyFetchFailed
-                    }
-                    var keyRequest = URLRequest(url: keyURL)
-                    keyRequest.httpMethod = "POST"
-                    keyRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-                    if let token = sessionStore.serverBearerToken, !token.isEmpty {
-                        keyRequest.setValue(
-                            "Bearer \(token)", forHTTPHeaderField: "Authorization"
-                        )
-                    }
-                    let (data, response) = try await urlSession.data(for: keyRequest)
-                    let http = response as? HTTPURLResponse
-                    let status = http?.statusCode ?? 0
-                    let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-                    guard (200..<300).contains(status), let json else {
-                        let summary = Self.serverMessageSummary(data: data)
-                        await recordNeteaseAttempt(
-                            "中继 取key HTTP \(status)"
-                            + (summary.isEmpty ? "" : " \(summary)")
-                        )
-                        fail("网易云服务不可用，请重试")
-                        return .keyFetchFailed
-                    }
-                    let value = (json["key"] as? String)
-                        ?? (json["unikey"] as? String)
-                        ?? ((json["data"] as? [String: Any])?["key"] as? String)
-                        ?? ((json["data"] as? [String: Any])?["unikey"] as? String)
-                    guard let value, !value.isEmpty else {
-                        await recordNeteaseAttempt("中继 取key HTTP \(status) 响应无 key 字段")
-                        fail("网易云服务不可用，请重试")
-                        return .keyFetchFailed
-                    }
-                    if let http { captureCookies(from: http) }
-                    key = value
-                } else {
-                    guard let keyRequest = neteaseLoginRequest(
-                        kind: kind,
-                        apiPath: "/api/login/qrcode/unikey",
-                        payload: unikeyPayload,
-                        legacyBusiness: ["type": "3"],
-                        deviceId: deviceId
-                    ) else {
-                        await recordNeteaseAttempt("\(kind.label) 取key 请求构造失败")
-                        fail("网易云服务不可用，请重试")
-                        return .keyFetchFailed
-                    }
-                    let (data, response) = try await urlSession.data(for: keyRequest)
-                    let http = response as? HTTPURLResponse
-                    let status = http?.statusCode ?? 0
-                    let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-                    guard (200..<300).contains(status), let json,
-                          (json["code"] as? Int) == 200 else {
-                        // v26（审计 B2）：HTTP 状态 + 业务 code +
-                        // 服务端原文摘要记进路径记录。
-                        let summary = Self.serverMessageSummary(data: data)
-                        let codeNote = (json?["code"] as? Int).map { " code=\($0)" } ?? ""
-                        await recordNeteaseAttempt(
-                            "\(kind.label) 取key HTTP \(status)\(codeNote)"
-                            + (summary.isEmpty ? "" : " \(summary)")
-                        )
-                        fail("网易云服务不可用，请重试")
-                        return .keyFetchFailed
-                    }
-                    // 安卓 gateway 同款：unikey 先取顶层，没有再看嵌套 data 对象
-                    // （网页端 WEAPI 的 unikey 响应正是 {code:200, data:{unikey}}）。
-                    let value = (json["unikey"] as? String)
-                        ?? ((json["data"] as? [String: Any])?["unikey"] as? String)
-                    guard let value, !value.isEmpty else {
-                        await recordNeteaseAttempt("\(kind.label) 取key HTTP \(status) 响应无 unikey")
-                        fail("网易云服务不可用，请重试")
-                        return .keyFetchFailed
-                    }
-                    if let http { captureCookies(from: http) }
-                    key = value
-                    // v29（审计 §3.4）：取码时罐温取证——只记 cookie
-                    // 名、绝不记值。失败截图据此一眼判定开扫码页时
-                    // 罐子是热是冷（停损规则的判定依据）。
-                    let jarNames = NeteaseCookieJar.names()
-                    await recordNeteaseAttempt(
-                        "取码时罐内 cookie：\(jarNames.count) 枚"
-                        + (jarNames.isEmpty
-                            ? "（冷罐）"
-                            : "（\(jarNames.joined(separator: ", "))）")
-                    )
-                }
-            } catch {
-                await recordNeteaseAttempt("\(kind.label) 取key 网络异常")
-                fail("网络异常，请重试")
-                return .keyFetchFailed
-            }
-            // 2. 本地生成二维码。PC 路内容与安卓侧一致；v24：网页路按
-            // 真实网页流在内容后带客户端生成的 chainId（审计 B.2-3 的
-            // 形状缺项），每张码现生成一个。
-            let qrContent = kind == .web
-                ? "https://music.163.com/login?codekey=\(key)&chainId=\(UUID().uuidString)"
-                : "https://music.163.com/login?codekey=\(key)"
-            guard let qrImage = Self.makeQRCode(from: qrContent) else {
-                await recordNeteaseAttempt("\(kind.label) 二维码生成失败")
-                fail("二维码生成失败，请重试")
-                return .exhausted
-            }
-            await MainActor.run {
-                self.state = .waitingForScan(image: qrImage, key: key)
-                self.statusDetail = self.neteaseStatusText(
-                    kind: kind, "等待扫码（轮询中）…", codes: []
-                )
-            }
-
-            // 3. 轮询 client/login（单张码最多 150 次 ≈ 5 分钟，给相册交接留足时间）。
-            // v23（F 诊断）：每轮 code 追加进 pollCodes 并写进状态文案的
-            // 「码序」，用户截图即可看到卡在哪个码、序列如何变化。
-            var sawScanned = false
-            var riskControlNote: String? = nil
-            var pollCodes: [Int] = []
-            pollLoop: for pollIndex in 0..<150 {
-                if Task.isCancelled { return .exhausted }
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                if Task.isCancelled { return .exhausted }
-                do {
-                    // v24：poll 的 type 同样按路径分开——PC/EAPI 是
-                    // 字符串 "3"（安卓同款），网页流是整数 1。
-                    // v25：中继路轮询是 GET ncmbind/qr/check?key=
-                    // （安卓 qrStatus 同款），响应同为 {code: 80x...}
-                    // 形状，下方共用同一套读全响应处理（803 收
-                    // cookie/profile、8821 原文、-462 验证页地址）。
-                    let pollRequest: URLRequest?
-                    if kind == .relay {
-                        if let checkURL = neteaseRelayURL(
-                            "ncmbind/qr/check", query: ["key": key]
-                        ) {
-                            var relayRequest = URLRequest(url: checkURL)
-                            relayRequest.httpMethod = "GET"
-                            relayRequest.setValue(
-                                "identity", forHTTPHeaderField: "Accept-Encoding"
-                            )
-                            // v26（审计 §1.2）：轮询同样带 Bearer
-                            // （安卓 AuthInterceptor 对 ncmbind 全部
-                            // 请求统一加头，不只取 key 那一发）。
-                            if let token = sessionStore.serverBearerToken,
-                               !token.isEmpty {
-                                relayRequest.setValue(
-                                    "Bearer \(token)",
-                                    forHTTPHeaderField: "Authorization"
-                                )
-                            }
-                            pollRequest = relayRequest
-                        } else {
-                            pollRequest = nil
-                        }
-                    } else {
-                        let pollPayload: [String: Any] = kind == .web
-                            ? ["key": key, "type": 1]
-                            : ["key": key, "type": "3"]
-                        pollRequest = neteaseLoginRequest(
-                            kind: kind,
-                            apiPath: "/api/login/qrcode/client/login",
-                            payload: pollPayload,
-                            legacyBusiness: ["key": key, "type": "3"],
-                            deviceId: deviceId
-                        )
-                    }
-                    guard let pollRequest else {
-                        continue
-                    }
-                    let (data, response) = try await urlSession.data(for: pollRequest)
-                    guard let http = response as? HTTPURLResponse,
-                          (200..<300).contains(http.statusCode) else {
-                        continue
-                    }
-                    // 成功时响应可能带 Set-Cookie（会话凭证），先收下来。
-                    // v29（审计 §3.4）：直连路把本轮新入罐的 cookie 名
-                    // 记进路径记录（只记名不记值），与取码时的罐温一行
-                    // 合起来，截图即可判定罐子全程的冷热变化。
-                    let jarNamesBefore = kind == .relay
-                        ? [String]() : NeteaseCookieJar.names()
-                    captureCookies(from: http)
-                    if kind != .relay {
-                        let newNames = NeteaseCookieJar.names()
-                            .filter { !jarNamesBefore.contains($0) }
-                        if !newNames.isEmpty {
-                            await recordNeteaseAttempt(
-                                "轮询#\(pollIndex + 1) 新增 cookie："
-                                + newNames.joined(separator: ", ")
-                            )
-                        }
-                    }
-                    guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          let code = json["code"] as? Int else {
-                        continue
-                    }
-                    pollCodes.append(code)
-                    switch code {
-                    case 803:
-                        // 803 的响应体里也可能直接带 cookie 串（MUSIC_U=…），
-                        // 一并收进网易持久罐（v29：不再写 QQ 罐）。
-                        if let cookieString = json["cookie"] as? String {
-                            var harvested: [String: String] = [:]
-                            for pair in cookieString.components(separatedBy: ";") {
-                                let kv = pair.components(separatedBy: "=")
-                                if kv.count >= 2 {
-                                    harvested[kv[0].trimmingCharacters(in: .whitespaces)] =
-                                        kv[1...].joined(separator: "=").trimmingCharacters(in: .whitespaces)
-                                }
-                            }
-                            NeteaseCookieJar.merge(harvested)
-                        }
-                        let profile = json["profile"] as? [String: Any]
-                        var uid = (profile?["userId"] as? Int).map(String.init)
-                            ?? (profile?["uid"] as? Int).map(String.init)
-                            ?? (profile?["userId"] as? String)
-                            ?? (profile?["uid"] as? String)
-                        var nickname = profile?["nickname"] as? String
-                        // v29（审计 §1.3/G2）：803 只给 cookie 不给
-                        // profile 时，安卓 acceptLogin 以 WEB 编码带刚
-                        // 收的 cookie 补调 /api/w/nuser/account/get 再
-                        // 落盘——此前 iOS 直接 uid=nil 落盘（能登但
-                        // accountID 退化成 "netease"、昵称缺失）。
-                        if uid == nil {
-                            if let fetched = await neteaseFetchAccountProfile() {
-                                uid = fetched.uid
-                                if nickname == nil { nickname = fetched.nickname }
-                            }
-                        }
-                        await MainActor.run {
-                            self.statusDetail = self.neteaseStatusText(
-                                kind: kind, "已确认，正在保存会话…", codes: pollCodes
-                            )
-                        }
-                        await neteaseFinishLogin(uid: uid, nickname: nickname)
-                        let succeeded = await MainActor.run { self.state == .success }
-                        if succeeded {
-                            await recordNeteaseAttempt("\(kind.label) 登录成功")
-                            return .loggedIn
-                        }
-                        return .exhausted
-                    case 802:
-                        sawScanned = true
-                        await MainActor.run {
-                            self.state = .scanned
-                            self.statusDetail = self.neteaseStatusText(
-                                kind: kind, "已扫码，等待在手机上点确认…", codes: pollCodes
-                            )
-                        }
-                        continue
-                    case 801:
-                        await MainActor.run {
-                            self.statusDetail = self.neteaseStatusText(
-                                kind: kind, "等待扫码（轮询中）…", codes: pollCodes
-                            )
-                        }
-                        continue
-                    case 800:
-                        // 二维码过期：跳出内层，外层自动取新码继续。
-                        break pollLoop
-                    case -462, 8810:
-                        // v24（审计 B.0/B.3-3）：轮询改读全响应体。-462 的
-                        // 「验证」是一个网页（响应体 verifyUrl 指向
-                        // st.music.163.com 验证页），网易 App 里根本没有
-                        // 这一步——v9–v23 只读 code 就把整段响应丢了，
-                        // 然后无限提示用户去完成一个不存在的步骤。现把
-                        // 验证页地址写进状态文案供用户打开（message 有则
-                        // 一并带上）；完成验证后轮询仍可能返 803，继续轮询。
-                        if riskControlNote == nil {
-                            riskControlNote = "（第 \(pollIndex + 1) 次轮询，\(sawScanned ? "已扫码待确认" : "未扫码")）"
-                        }
-                        let serverMessage = (json["message"] as? String) ?? ""
-                        let verifyURL = (json["verifyUrl"] as? String)
-                            ?? (json["redirectUrl"] as? String)
-                            ?? ((json["data"] as? [String: Any])?["verifyUrl"] as? String)
-                            ?? ""
-                        var verifyBase = "网易要求完成验证"
-                        if !serverMessage.isEmpty {
-                            verifyBase += "：\(serverMessage)"
-                        }
-                        if !verifyURL.isEmpty {
-                            verifyBase += "。请打开验证页完成验证，完成后回到这里等登录成功：\(verifyURL)"
-                        } else {
-                            verifyBase += "，请在网易云音乐里点确认并完成验证"
-                        }
-                        verifyBase += riskControlNote ?? ""
-                        await MainActor.run {
-                            if sawScanned { self.state = .scanned }
-                            self.statusDetail = self.neteaseStatusText(
-                                kind: kind, verifyBase, codes: pollCodes
-                            )
-                        }
-                        continue
-                    case 8821:
-                        // v24（审计 B.0/B.3-3）：8821 是服务端对这条登录
-                        // 通道/客户端身份的终局裁决（实测原文「请切换其他
-                        // 登录方式或升级新版本再试」），不存在 App 内验证
-                        // 步骤。把 message 原文显示出来并停轮询（置
-                        // .terminal，外层据此换路径或收尾），不再无限转圈。
-                        let serverMessage = (json["message"] as? String)
-                            ?? "服务端拒绝了此登录方式（8821），请换一条路径再试"
-                        await MainActor.run {
-                            self.statusDetail = self.neteaseStatusText(
-                                kind: kind, serverMessage, codes: pollCodes
-                            )
-                            self.state = .failed(serverMessage)
-                        }
-                        // v26（审计 B2）：终局裁决也进路径记录
-                        // （原文截断 60 字），换路后仍看得见。
-                        await recordNeteaseAttempt(
-                            "\(kind.label) 轮询 8821 \(String(serverMessage.prefix(60)))"
-                        )
-                        runResult = .terminal
-                        break codeLoop
-                    default:
-                        // 安卓同款：未知码不终局，保持同 key 继续轮询。
-                        await MainActor.run {
-                            self.statusDetail = self.neteaseStatusText(
-                                kind: kind, "等待确认（服务端返回 \(code)，继续轮询）…",
-                                codes: pollCodes
-                            )
-                        }
-                        continue
-                    }
-                } catch {
-                    continue
-                }
-            }
-            if Task.isCancelled { return .exhausted }
-            // 轮询结束（过期或 150 次走完）：外层自动取新码继续。
-        }
-        // v24：终局裁决（8821）已把服务端原文写进状态文案并置 .failed，
-        // 这里不再覆盖成「二维码已过期」。
-        if runResult != .terminal {
-            // v26（审计 B2）：轮询耗尽（多张码都没扫成）也记一条。
-            await recordNeteaseAttempt("\(kind.label) 轮询结束未登录")
-            await MainActor.run { self.state = .expired }
-        }
-        return runResult
-    }
+    // v34（ITEM 1）：原「官方直连扫码」整段（neteaseLoginFlow /
+    // neteaseLoginRun / 中继·PC·网页三路构造与轮询 / 路径记录 /
+    // 手动次选入口）已删除——真机定版扫码构造各路终局 8821、
+    // 中继依赖的服务器数据库故障，唯一实证成功的是官网登录页
+    // 收割（neteaseAcceptWebLoginCookies，下方）。保留：持久罐
+    // NeteaseCookieJar、neteaseFetchAccountProfile、EAPI/WEAPI
+    // 构造与 neteaseFinishLogin 落盘状态机（官网路线在用）。
 
     /// v29（审计 §1.3/G2）：803 缺 profile 时的补调——以 WEB 编码
     /// （WEAPI，csrf 取持久罐 __csrf、Cookie 头带全罐）调
@@ -1852,17 +1219,19 @@ final class LoginService: NSObject, ObservableObject {
     /// 登录成功后，WKWebView 的 cookie 存储里会出现 MUSIC_U——把整批
     /// 163.com cookie 并入 v29 持久罐，再走既有 account/get 校验
     /// （neteaseFetchAccountProfile，WEAPI /api/w/nuser/account/get），
-    /// 拿到 profile 就复用 neteaseFinishLogin 落盘，与 QR-803 成功
-    /// 完全同一套状态（首页收藏/歌单/播放随之解锁）。App 只收 cookie
-    /// 结果，网页里输入的账号密码验证码一概不经手。成败都记一条
-    /// 路径记录（只记 MUSIC_U 有/无与校验结果，绝不记值）。
+    /// 拿到 profile 就复用 neteaseFinishLogin 落盘（首页收藏/歌单/
+    /// 播放随之解锁）。App 只收 cookie 结果，网页里输入的账号密码
+    /// 验证码一概不经手。
+    /// v34（ITEM 1）：网易自此只有这一条登录路线——原先记进「路径
+    /// 记录」的调用与校验失败后亮回落按钮的分支随扫码/中继死代码
+    /// 一并删除，失败文案直接写清原因与下一步。
     func neteaseAcceptWebLoginCookies(_ harvested: [String: String]) {
         NeteaseCookieJar.merge(harvested)
         guard let musicU = harvested["MUSIC_U"], !musicU.isEmpty else {
-            Task { await self.recordNeteaseAttempt("官网页登录 凭证已收割 MUSIC_U 无 → 未完成登录") }
+            // 还没登完（轮询会继续等下一次收割），不记失败、不改状态。
             return
         }
-        // 已提交到这条路：停掉扫码轮询，免得它随后把状态覆盖掉。
+        // 已提交到这条路：停掉可能在跑的旧任务，免得它随后把状态覆盖掉。
         let previous = pollTask
         pollTask = nil
         previous?.cancel()
@@ -1871,14 +1240,11 @@ final class LoginService: NSObject, ObservableObject {
             if Task.isCancelled { return }
             let fetched = await self.neteaseFetchAccountProfile()
             if let fetched, let uid = fetched.uid, !uid.isEmpty {
-                await self.recordNeteaseAttempt("官网页登录 凭证已收割 MUSIC_U 有 → account/get 成功")
                 await self.neteaseFinishLogin(uid: uid, nickname: fetched.nickname)
             } else {
-                await self.recordNeteaseAttempt("官网页登录 凭证已收割 MUSIC_U 有 → account/get 失败")
                 await MainActor.run {
                     self.state = .failed("官网登录凭证校验未通过")
-                    self.statusDetail = "网页里已经登录，但账号校验没过（account/get 没返回账号资料），原因见下方路径记录。可以点「重试」，或换下面的其他路再试。"
-                    self.neteaseShowFallbackChoices = true
+                    self.statusDetail = "网页里已经登录，但账号校验没过（account/get 没返回账号资料）。关掉本页、重新打开官网登录页再试一次。"
                 }
             }
         }
@@ -1991,234 +1357,12 @@ final class LoginService: NSObject, ObservableObject {
 }
 
 
-// MARK: - 聚合音乐服务器账号（v26，审计 §1）
-
-/// 服务器账号登录结果（与安卓 AuthRepository.loginOutcome 同构）：
-/// 直接拿到令牌 / 需要二次验证 / 失败（带可读原因）。
-enum ServerLoginOutcome {
-    case signedIn
-    case challenge
-    case failure(String)
-}
-
-/// CurrentMusic 服务器账号登录服务。基址与中继同台
-/// （https://cm.bileizhen.top/cm/），端点按安卓 AuthRepository
-/// smali 逐项核实：POST auth/login {username, password, device,
-/// platform:"app"}、POST auth/login/email/code {email} 发码、
-/// POST auth/login/email {email, code, device, platform:"app"}、
-/// 挑战完成 POST auth/2fa/login {challengeToken, code} 或
-/// auth/security-question/login {challengeToken, answer}。响应
-/// loginOutcome 同款分流：requires2FA / requiresSecurityQuestion
-/// 恰一 + challengeToken → 挑战；否则 LoginDto {token, user}。
-/// 密码/验证码只在请求那一刻用，不落盘、不进任何日志与诊断；
-/// 令牌成功后经 SessionStore 存 Keychain（诊断只许报长度，本
-/// 服务连长度都不报）。
-@MainActor
-final class ServerAccountService: ObservableObject {
-    @Published private(set) var isBusy = false
-    @Published private(set) var statusMessage: String?
-    /// 待完成的二次验证（登录响应下发 challengeToken 时置位）。
-    @Published private(set) var pendingChallenge: PendingChallenge?
-
-    struct PendingChallenge: Equatable {
-        var isTwoFactor: Bool
-        var token: String
-        var question: String?
-    }
-
-    static let baseURLString = "https://cm.bileizhen.top/cm/"
-
-    private let sessionStore: SessionStore
-    private let urlSession: URLSession
-    /// 本轮登录用的登录名（挑战完成后落盘 accountID 用）。
-    private var pendingAccountID = ""
-
-    init(sessionStore: SessionStore = .shared, urlSession: URLSession = .shared) {
-        self.sessionStore = sessionStore
-        self.urlSession = urlSession
-    }
-
-    private static var deviceName: String { UIDevice.current.model }
-
-    /// 发送邮箱登录验证码（POST auth/login/email/code）。
-    func sendEmailCode(email: String) async {
-        let trimmed = email.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else {
-            statusMessage = "请先填写邮箱"
-            return
-        }
-        isBusy = true
-        defer { isBusy = false }
-        switch await post(path: "auth/login/email/code", body: ["email": trimmed]) {
-        case .http(let status, _) where (200..<300).contains(status):
-            statusMessage = "验证码已发送，请查收邮箱，填入验证码后点登录"
-        case .http(let status, let json):
-            statusMessage = "发送失败（HTTP \(status)）："
-                + (Self.errorText(from: json) ?? "请稍后重试")
-        case .network(let message):
-            statusMessage = "发送失败：\(message)"
-        }
-    }
-
-    /// 账号+密码登录（POST auth/login）。
-    func login(username: String, password: String) async -> ServerLoginOutcome {
-        let name = username.trimmingCharacters(in: .whitespaces)
-        guard !name.isEmpty, !password.isEmpty else {
-            return .failure("请填写用户名和密码")
-        }
-        isBusy = true
-        defer { isBusy = false }
-        pendingChallenge = nil
-        let result = await post(path: "auth/login", body: [
-            "username": name, "password": password,
-            "device": Self.deviceName, "platform": "app",
-        ])
-        switch result {
-        case .http(let status, let json):
-            return applyLoginResponse(json: json, httpStatus: status, accountID: name)
-        case .network(let message):
-            return .failure("网络异常：\(message)")
-        }
-    }
-
-    /// 邮箱+验证码登录（POST auth/login/email）。
-    func loginWithEmail(email: String, code: String) async -> ServerLoginOutcome {
-        let mail = email.trimmingCharacters(in: .whitespaces)
-        let trimmedCode = code.trimmingCharacters(in: .whitespaces)
-        guard !mail.isEmpty, !trimmedCode.isEmpty else {
-            return .failure("请填写邮箱和验证码")
-        }
-        isBusy = true
-        defer { isBusy = false }
-        pendingChallenge = nil
-        let result = await post(path: "auth/login/email", body: [
-            "email": mail, "code": trimmedCode,
-            "device": Self.deviceName, "platform": "app",
-        ])
-        switch result {
-        case .http(let status, let json):
-            return applyLoginResponse(json: json, httpStatus: status, accountID: mail)
-        case .network(let message):
-            return .failure("网络异常：\(message)")
-        }
-    }
-
-    /// 完成二次验证：2FA 走 auth/2fa/login {challengeToken, code}，
-    /// 安全问题走 auth/security-question/login {challengeToken,
-    /// answer}；响应同走 loginOutcome 分流。
-    func verifyChallenge(input: String) async -> ServerLoginOutcome {
-        guard let challenge = pendingChallenge else {
-            return .failure("没有待完成的验证，请重新登录")
-        }
-        let value = input.trimmingCharacters(in: .whitespaces)
-        guard !value.isEmpty else {
-            return .failure(challenge.isTwoFactor ? "请填写两步验证码" : "请填写安全问题答案")
-        }
-        isBusy = true
-        defer { isBusy = false }
-        var body: [String: Any] = ["challengeToken": challenge.token]
-        if challenge.isTwoFactor { body["code"] = value } else { body["answer"] = value }
-        let result = await post(
-            path: challenge.isTwoFactor ? "auth/2fa/login" : "auth/security-question/login",
-            body: body
-        )
-        switch result {
-        case .http(let status, let json):
-            return applyLoginResponse(
-                json: json, httpStatus: status, accountID: pendingAccountID
-            )
-        case .network(let message):
-            return .failure("网络异常：\(message)")
-        }
-    }
-
-    // MARK: - 内部
-
-    private enum PostResult {
-        case http(status: Int, json: [String: Any]?)
-        case network(String)
-    }
-
-    private func post(path: String, body: [String: Any]) async -> PostResult {
-        guard let url = URL(string: Self.baseURLString + path),
-              let httpBody = try? JSONSerialization.data(withJSONObject: body) else {
-            return .network("请求构造失败")
-        }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.httpBody = httpBody
-        do {
-            let (data, response) = try await urlSession.data(for: request)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            return .http(status: status, json: json)
-        } catch {
-            return .network(error.localizedDescription)
-        }
-    }
-
-    /// 安卓 loginOutcome 同款分流 + acceptLogin 落盘：挑战标志
-    /// 任一为真时记下 challengeToken 进二次验证；否则解
-    /// LoginDto {token, user} 并把令牌存进 Keychain。
-    private func applyLoginResponse(
-        json: [String: Any]?, httpStatus: Int, accountID: String
-    ) -> ServerLoginOutcome {
-        let body = (json?["data"] as? [String: Any]) ?? json
-        guard let body else {
-            return .failure("服务器无响应（HTTP \(httpStatus)）")
-        }
-        guard (200..<300).contains(httpStatus) else {
-            return .failure(
-                "登录失败（HTTP \(httpStatus)）："
-                + (Self.errorText(from: json) ?? "请检查账号信息后重试")
-            )
-        }
-        let requires2FA = (body["requires2FA"] as? Bool) ?? false
-        let requiresQuestion = (body["requiresSecurityQuestion"] as? Bool) ?? false
-        if requires2FA || requiresQuestion {
-            let challengeToken = (body["challengeToken"] as? String) ?? ""
-            guard !challengeToken.isEmpty else {
-                return .failure("服务器要求二次验证，但未下发 challengeToken，请稍后重试")
-            }
-            pendingChallenge = PendingChallenge(
-                isTwoFactor: requires2FA, token: challengeToken,
-                question: body["securityQuestion"] as? String
-            )
-            pendingAccountID = accountID
-            return .challenge
-        }
-        guard let token = body["token"] as? String, !token.isEmpty else {
-            return .failure(
-                "登录响应缺少令牌："
-                + (Self.errorText(from: json) ?? "未知原因")
-            )
-        }
-        let user = body["user"] as? [String: Any]
-        let displayName = (user?["nickname"] as? String)
-            ?? (user?["username"] as? String)
-        sessionStore.saveServerAccount(ServerAccountSession(
-            accountID: accountID, token: token,
-            displayName: displayName, server: Self.baseURLString
-        ))
-        pendingChallenge = nil
-        return .signedIn
-    }
-
-    /// 服务端错误原文（error/message/msg 任一，顶层或 data 内）。
-    static func errorText(from json: [String: Any]?) -> String? {
-        guard let json else { return nil }
-        for container in [json, (json["data"] as? [String: Any]) ?? [:]] {
-            for key in ["error", "message", "msg"] {
-                if let value = container[key] as? String, !value.isEmpty {
-                    return value
-                }
-            }
-        }
-        return nil
-    }
-}
+// v34（ITEM 1）：ServerAccountService 与 ServerLoginOutcome 已删
+// ——服务器账号登录页（设置页整区 + 扫码页入口）随中继路线一并
+// 退役，无任何引用。SessionStore 里的 serverAccount 存储字段
+// 保留不动（数据层、界面不可见，删它要动 Codable 兼容）。
+// 注意：其后的 URLSessionDelegate 扩展是 LoginService 本体的一部
+// 分（captureCookies 被 QQ/网易流程共用），不在删除范围。
 
 
 // MARK: - URLSessionDelegate：收沿途所有 Set-Cookie
