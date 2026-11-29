@@ -1123,16 +1123,17 @@ extension QishuiClient {
         return songs
     }
 
-    /// 我喜欢（v42 定版，安卓 likedSongs 同构）：**不走**
-    /// /me/collection/mixed/——安卓 likedSongs
-    /// （QishuiRepository$likedSongs$2，kt 275-278）走歌单路：
-    /// accountPlaylists 里找 base_info.type == 1 的喜欢歌单，
-    /// 再 playlistSongs(onlyTracks=true, kind="auto") 拉曲目。
-    /// collectedTracks 是同步对账路，本账号服务器回 total_num=0
-    /// （v41 探针实测）——问错了集合，与解析无关。嫌疑结案：
-    /// uid 安卓/iOS 同源（/me/info/ 的 my_info.id）同类型
-    /// （字符串进 common_params.user_id）；item_types 安卓实发
-    /// ["track"] 与 iOS 旧发逐字一致，且新路根本不发它。
+    /// 我喜欢（v48：双集合合并）：歌单路（v42 定版，安卓
+    /// likedSongs 同构——accountPlaylists 找 base_info.type == 1
+    /// 的喜欢歌单，再 playlistSongs(onlyTracks=true, kind="auto")
+    /// 拉曲目）+ 收藏集路（/me/collection/mixed/，v40 读法恢复，
+    /// 见 collectedSongs），两边按 track id 去重合并。
+    /// v42 当时定版只走歌单路，是因该账号收藏集 total_num=0；
+    /// v47 设备实证（2026-11-30）：官方 App 新加的歌落进收藏集、
+    /// 喜欢歌单 8 小时停在 4 首——官方「我喜欢」是两集合的并集，
+    /// 只读一边必然漏。uid 安卓/iOS 同源（/me/info/ 的 my_info.id）
+    /// 同类型（字符串进 common_params.user_id）；item_types 安卓
+    /// 实发 ["track"] 与收藏集路所发逐字一致。
     func likedSongs(record: QishuiRecord) async throws -> [Song] {
         // 探针（v42 精简）：只记计数与命中事实，不记任何值。
         collectionProbePrefix = "uid\(record.uid.isEmpty ? "空" : "有")型串"
@@ -1144,17 +1145,150 @@ extension QishuiClient {
             throw QishuiError.server("未找到汽水音乐喜欢歌单")
         }
         // 安卓 playlistSongs(kind="auto")：先签名，失败换公开路。
+        let playlistSongs: [Song]
         do {
-            return try await likedPlaylistSongs(
+            playlistSongs = try await likedPlaylistSongs(
                 playlistID: liked.id, ownerID: liked.ownerID,
                 record: record, signed: true
             )
         } catch {
-            return try await likedPlaylistSongs(
+            playlistSongs = try await likedPlaylistSongs(
                 playlistID: liked.id, ownerID: liked.ownerID,
                 record: record, signed: false
             )
         }
+        // v48：双集合合并——官方 App 的「我喜欢」= 喜欢歌单 +
+        // 收藏集（/me/collection/mixed/）：设备实证新加的歌落进
+        // 收藏集、歌单 8 小时不更新（见 V48-NOTES）。收藏集拉取
+        // 失败不拖垮整槽（歌单结果照常发布，探针标注失败），
+        // 探针分开记「歌单 N / 收藏集 M / 合并 K」。
+        var collected: [Song] = []
+        var collectedNote = ""
+        do {
+            collected = try await collectedSongs(record: record)
+        } catch {
+            collectedNote = "（收藏集拉取失败）"
+        }
+        // 合并：歌单序在前、收藏集独有曲目按其自身序追加；去重
+        // 按 track id，并把条目级 media_id（qishuiMediaID）当同
+        // 一首歌的别名键防两集合命名空间不同造成重复行。
+        var merged: [Song] = []
+        var seenKeys: Set<String> = []
+        for song in playlistSongs + collected {
+            var keys = [song.id]
+            if let mediaID = song.qishuiMediaID { keys.append(mediaID) }
+            if keys.contains(where: { seenKeys.contains($0) }) { continue }
+            seenKeys.formUnion(keys)
+            merged.append(song)
+        }
+        lastCollectionProbe = "探针：\(collectionProbePrefix)"
+            + " 歌单 \(playlistSongs.count) / 收藏集 \(collected.count)"
+            + " / 合并 \(merged.count)\(collectedNote)"
+        return merged
+    }
+
+    /// v48：收藏集曲目（/me/collection/mixed/，签名）分页拉全——
+    /// v40 已打通的读法原样恢复（v42 改歌单路时随 likedSongs
+    /// 一并删除，自 v40 暂存找回）：body {count 100, cursor,
+    /// item_types ["track"]}、首游标 ""、条目走 collectionEntries
+    /// 多层下钻、分页字段 data 层优先 mixed 内层次之、逐条
+    /// appendTracks（条目级类型过滤 + songFromCollectionEntry）。
+    private func collectedSongs(record: QishuiRecord) async throws -> [Song] {
+        var songs: [Song] = []
+        var cursor = ""
+        var seenCursors: Set<String> = []
+        for _ in 0..<500 {
+            guard seenCursors.insert(cursor).inserted else { break }
+            let data = try await platform(path: "/me/collection/mixed/", body: [
+                "count": 100, "cursor": cursor, "item_types": ["track"],
+            ], signed: true, record: record)
+            let (_, entries) = collectionEntries(from: data)
+            if entries.isEmpty { break }
+            for entry in entries {
+                _ = appendTracks(fromCollectionEntry: entry, into: &songs)
+            }
+            let mixed = QishuiJSON.obj(data, "mixed_collections")
+            var hasMore = QishuiJSON.bool(data, "has_more")
+            var next = QishuiJSON.str(data, "next_cursor")
+            if data["has_more"] == nil, !mixed.isEmpty {
+                hasMore = QishuiJSON.bool(mixed, "has_more")
+            }
+            if next.isEmpty, !mixed.isEmpty {
+                next = QishuiJSON.str(mixed, "next_cursor")
+            }
+            guard hasMore, !next.isEmpty, next != cursor else { break }
+            cursor = next
+        }
+        var seen: Set<String> = []
+        return songs.filter { seen.insert($0.id).inserted }
+    }
+
+    /// v40（ITEM Q1）：收藏条目数组的多层取数，返回 (命中路径, 条目)。
+    /// ① data 层四键直取数组（安卓 collectedTracks 同顺序）；
+    /// ② mixed_collections 为对象时下钻：内层候选键直取 → 内层
+    /// 值扫兜底 → 再下钻一层（内层对象值里的数组键）；
+    /// ③ data 值扫兜底（v39 原路，条目藏在第五种键名下时）。
+    private func collectionEntries(
+        from data: [String: Any]
+    ) -> (hitKey: String, entries: [[String: Any]]) {
+        for key in ["mixed_collections", "items", "media", "media_list"] {
+            let candidate = QishuiJSON.arr(data, key)
+            if !candidate.isEmpty { return (key, candidate) }
+        }
+        let mixed = QishuiJSON.obj(data, "mixed_collections")
+        if !mixed.isEmpty {
+            for key in ["items", "media", "media_list", "list",
+                        "collections", "tracks", "songs",
+                        "mixed_collections"] {
+                let candidate = QishuiJSON.arr(mixed, key)
+                if !candidate.isEmpty {
+                    return ("mixed_collections." + key, candidate)
+                }
+            }
+            for (key, value) in mixed {
+                if let array = value as? [[String: Any]], !array.isEmpty {
+                    return ("mixed_collections.兜底:" + key, array)
+                }
+            }
+            for (outerKey, value) in mixed {
+                guard let inner = value as? [String: Any] else { continue }
+                for (key, innerValue) in inner {
+                    if let array = innerValue as? [[String: Any]],
+                       !array.isEmpty {
+                        return ("mixed_collections.\(outerKey).\(key)", array)
+                    }
+                }
+            }
+        }
+        for (key, value) in data {
+            if let array = value as? [[String: Any]], !array.isEmpty {
+                return ("兜底:" + key, array)
+            }
+        }
+        return ("", [])
+    }
+
+    /// appendTracks 的三态结果（v39 探针计数用，v48 随收藏集读法恢复）。
+    private enum AppendOutcome {
+        case added, typeFiltered, unpackFailed
+    }
+
+    private func appendTracks(
+        fromCollectionEntry entry: [String: Any], into songs: inout [Song]
+    ) -> AppendOutcome {
+        // 条目级类型过滤（安卓 collectedTracks 同款）：type /
+        // item_type 非空且不在 {track, song, 1} 时整条跳过。
+        var type = QishuiJSON.str(entry, "type")
+        if type.isEmpty { type = QishuiJSON.str(entry, "item_type") }
+        if !type.isEmpty,
+           !["track", "song", "1"].contains(type.lowercased()) {
+            return .typeFiltered
+        }
+        if let song = Self.songFromCollectionEntry(entry) {
+            songs.append(song)
+            return .added
+        }
+        return .unpackFailed
     }
 
     /// 喜欢歌单曲目（安卓 playlistSongs 的 onlyTracks=true 分支）：
