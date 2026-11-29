@@ -220,8 +220,9 @@ final class HomeViewModel: ObservableObject {
         )
     }
 
-    /// v43（ITEM W2）立、v44 订正：前台重验转发——回前台 / 切回
-    /// 首页标签时每次都调，是否合并由服务层的 5 秒合并窗决定。
+    /// v43（ITEM W2）立、v44 订正、v45 缩窗：前台重验转发——回
+    /// 前台 / 切回首页标签时每次都调，是否合并由服务层的 1 秒
+    /// 合并窗决定；全量 load 在途时服务层直接让路（v45）。
     func revalidateFavorites() async {
         await recommendationsService.revalidateFavoritesIfStale(
             api: api,
