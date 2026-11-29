@@ -57,7 +57,6 @@ final class RecommendationsService: ObservableObject {
     /// 任何真实内容时才退本地快捷搜索兜底（并在诊断里写明）。
     func load(api: MusicSourceAPI, qqSession: MusicSession?, neteaseSession: MusicSession?) async {
         await MainActor.run { isLoading = true }
-        defer { Task { await MainActor.run { isLoading = false } } }
         let result = await api.homeFeed(qqSession: qqSession, neteaseSession: neteaseSession)
         let hasRealContent = result.sections.contains { section in
             section.items.contains { $0.song != nil || $0.playlist != nil }
@@ -71,6 +70,10 @@ final class RecommendationsService: ObservableObject {
                 self.lastDiagnostic = result.diagnostic
                     + "；两平台暂无可展示内容，已显示本地快捷搜索"
             }
+            // v26（审计 §2.1 次要瑕疵）：关灯与 sections 赋值收回同一
+            // MainActor 块。此前 defer 把 isLoading=false 扔进游离
+            // Task，与 sections 赋值无顺序保证。
+            self.isLoading = false
         }
     }
 
