@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// 首页 ViewModel：搜索（400ms 防抖）+ 推荐加载 + 音源切换。
@@ -18,10 +19,21 @@ final class HomeViewModel: ObservableObject {
     /// v21：推荐加载要带当前音源的会话（QQ 每日推荐/我喜欢是登录用户数据）。
     private let sessionStore: SessionStore
     private var searchTask: Task<Void, Never>?
+    private var cancellables = Set<AnyCancellable>()
 
     init(api: MusicSourceAPI = DefaultMusicSourceAPI(), sessionStore: SessionStore = .shared) {
         self.api = api
         self.sessionStore = sessionStore
+        // v26（审计 §2/L）：转发 RecommendationsService 的变更通知。
+        // 此前它只是被 HomeViewModel 以普通 let 持有，不是 @Published、
+        // 视图也不直接观察它——它自己 @Published（sections/isLoading）
+        // 变化发出的 objectWillChange 没人订阅，load 完成后首页不重绘，
+        // 推荐/歌单区冻在首帧的加载态，非得点一下搜索（改了 keyword
+        // 等本 ViewModel 的 @Published）才连带刷新出来。转发后数据
+        // 一落地视图就重绘，不再需要点搜索解冻。
+        recommendationsService.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
     }
 
     /// 关键词变化时调用：400ms 防抖后搜索。
