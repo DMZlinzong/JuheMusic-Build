@@ -20,7 +20,7 @@ struct QRLoginView: View {
                 // 的登录设备类型也随路径不同，用户据此分辨当前是哪条路。
                 if loginService.source == .netease,
                    !loginService.neteasePathName.isEmpty {
-                    Text("当前路径：\(loginService.neteasePathName)（PC 端失败会自动切网页端）")
+                    Text("当前路径：\(loginService.neteasePathName)（中继失败会自动切 PC 端）")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
