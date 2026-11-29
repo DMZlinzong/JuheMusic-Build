@@ -37,6 +37,18 @@ struct MusicSession: Codable, Equatable {
     /// 播放诊断会明示「authst缺失」，需退出 QQ 重新扫码登录一次补齐。
     var qqUin: String? = nil
     var qqMusicKey: String? = nil
+    /// v28：汽水 bd-ticket-guard 一套凭证（安卓 vault record 的同名字段，
+    /// 只在登录成功那一刻写，见 QishuiClient.finishLogin）。credential 存
+    /// ticket 本体；uid 另存一份供 platform 的 common_params.user_id 与
+    /// guard 签名取数。qishuiTsSign = 服务端签发的 ts_sign（guard 的
+    /// client-data 要回带）；qishuiDevice = params() 的 device_id/did/iid
+    /// （须与登录时一致）。旧会话解码兼容为 nil。
+    var qishuiUid: String? = nil
+    var qishuiTicket: String? = nil
+    var qishuiGuardKey: String? = nil
+    var qishuiCert: String? = nil
+    var qishuiTsSign: String? = nil
+    var qishuiDevice: String? = nil
 
     var isExpired: Bool {
         guard let expiresAt else { return false }
@@ -50,6 +62,8 @@ struct MusicSession: Codable, Equatable {
             let material = "\(accountID)\n\(server ?? "")\n\(provider ?? "")\n\(revision)"
             return SHA256.hex(of: material)
         case .netease:
+            return ""
+        case .qishui:
             return ""
         }
     }
