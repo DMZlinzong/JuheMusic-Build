@@ -152,6 +152,10 @@ final class DownloadService: ObservableObject {
                 }
                 let size = FileSizeHelper.sizeOfFile(atPath: destination.path)
                 files.append(DownloadedFile(element: .audio, fileName: fileName, url: destination, sizeBytes: size))
+                // v38（ITEM R1）：把歌曲元数据按文件名基名登记，
+                // 下载页据此显示标题/歌手并可点播（只靠文件名
+                // 「歌手 - 歌名」反解是兜底，登记表是正路）。
+                Self.registerDownloadedSong(song)
                 // 播放过的歌下次不用再走网络：同步一份进播放缓存。
                 resolver.storeDownloadedFile(destination, for: song, quality: quality)
             } catch {
@@ -200,12 +204,45 @@ final class DownloadService: ObservableObject {
         return DownloadResult(files: files, failedElements: failures)
     }
 
+    // MARK: - 下载登记表（v38 ITEM R1）
+
+    /// 登记表文件：下载目录内的 downloads-index.json（safeFileBaseName
+    /// → Song 的 JSON 字典）。它本身不是下载内容，枚举时必须跳过。
+    static let registryFileName = "downloads-index.json"
+
+    private static var registryURL: URL {
+        downloadsDirectory.appendingPathComponent(registryFileName)
+    }
+
+    private static func loadRegistry() -> [String: Song] {
+        guard let data = try? Data(contentsOf: registryURL),
+              let registry = try? JSONDecoder().decode(
+                [String: Song].self, from: data
+              ) else { return [:] }
+        return registry
+    }
+
+    /// 下载成功时登记（键 = 文件名基名，与同名封面/歌词共享一首歌）。
+    static func registerDownloadedSong(_ song: Song) {
+        var registry = loadRegistry()
+        registry[song.safeFileBaseName] = song
+        guard let data = try? JSONEncoder().encode(registry) else { return }
+        try? data.write(to: registryURL, options: .atomic)
+    }
+
+    /// 按文件基名查登记的歌曲（下载页显示与点播用）。
+    static func registeredSong(forFileBaseName baseName: String) -> Song? {
+        loadRegistry()[baseName]
+    }
+
     /// 已下载的文件列表（下载页展示用）。
     func downloadedFiles() -> [DownloadedFile] {
         let urls = (try? FileManager.default.contentsOfDirectory(
-            at: Self.downloadsDirectory, includingPropertiesForKeys: [.fileSizeKey]
+            at: Self.downloadsDirectory, includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
         )) ?? []
-        return urls.compactMap { url in
+        return urls.filter { $0.lastPathComponent != Self.registryFileName }
+            .compactMap { url in
             let element: DownloadElement
             switch url.pathExtension.lowercased() {
             case "lrc": element = .lyrics
