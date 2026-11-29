@@ -9,18 +9,21 @@ import SwiftUI
 struct QRLoginView: View {
     @ObservedObject var loginService: LoginService
     @Environment(\.dismiss) private var dismiss
+    /// v26：服务器账号登录页（网易中继路前置拦截时从这里打开）。
+    @State private var showServerLogin = false
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 20) {
                 Text("用\(loginService.source.displayName) App 扫码登录")
                     .font(.headline)
-                // v23（工作流 G）：网易登录路径明示；v24：顺序对调回
-                // PC 端（EAPI）为主路、网页端为兜底。扫码时网易云里提示
+                // v23（工作流 G）：网易登录路径明示。扫码时网易云里提示
                 // 的登录设备类型也随路径不同，用户据此分辨当前是哪条路。
+                // v26：不再写「失败自动切」——中继是唯一自动跑的路，
+                // PC/网页只作手动次选（见下方按钮）。
                 if loginService.source == .netease,
                    !loginService.neteasePathName.isEmpty {
-                    Text("当前路径：\(loginService.neteasePathName)（中继失败会自动切 PC 端）")
+                    Text("当前路径：\(loginService.neteasePathName)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -89,9 +92,44 @@ struct QRLoginView: View {
                         .buttonStyle(.borderedProminent)
                     }
                 }
+                // v26（审计 B）：没登录服务器账号时明示并给入口——
+                // 中继 ncmbind 先验服务器账号会话，没令牌时不再像
+                // v25 那样静默回落到 PC/网页白等一轮 8821。
+                if loginService.source == .netease,
+                   loginService.neteaseNeedsServerLogin {
+                    Button("登录服务器账号") {
+                        showServerLogin = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                // v26（审计 B）：中继路未登成后的手动次选——PC 端 /
+                // 网页端只在这里由用户手动点，不再自动串联回落。
+                if loginService.source == .netease,
+                   loginService.neteaseShowFallbackChoices {
+                    HStack(spacing: 12) {
+                        Button("改用 PC 端登录") {
+                            loginService.neteaseUsePCPath()
+                        }
+                        .buttonStyle(.bordered)
+                        Button("改用网页端登录") {
+                            loginService.neteaseUseWebPath()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
                 if let detail = loginService.statusDetail {
                     Text(detail)
                         .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                // v26（审计 B2）：网易登录路径记录——逐路的死因
+                // （HTTP 状态 + 服务端原文摘要）整行小字显示，
+                // 换路不覆盖，截图即可定版卡在哪一路。
+                if loginService.source == .netease,
+                   !loginService.neteasePathAttempts.isEmpty {
+                    Text(loginService.neteasePathAttempts)
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
@@ -162,6 +200,11 @@ struct QRLoginView: View {
                         dismiss()
                     }
                 }
+            }
+            // v26：服务器账号登录页（定义在 SettingsView.swift，
+            // 设置页的「服务器账号」区用的是同一个页面）。
+            .sheet(isPresented: $showServerLogin) {
+                ServerAccountLoginView()
             }
         }
     }
