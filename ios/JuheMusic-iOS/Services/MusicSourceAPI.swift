@@ -2060,43 +2060,56 @@ enum SourceResponseDecoder {
         )
     }
 
-    /// 歌词文本提取：QQ 返回 JSON（lyric 字段为 base64），网易返回纯 LRC 文本或 JSON。
+    /// 歌词文本提取：QQ 返回 JSON（lyric 字段为 base64），网易 EAPI 返回
+    /// JSON（{lrc:{lyric:"…"}}），旧中继可直回纯 LRC 文本。
+    /// v32（BUG 2 重写）：**先按 JSON 结构解码**，解不出才考虑纯文本。
+    /// 旧实现先嗅探原文含 "[00:"/"[01:" 就把整包原文当 LRC 返回 — 网易
+    /// EAPI 的 JSON 里 lrc.lyric 自带时间标签，嗅探必然命中，整包 JSON
+    /// 被送进 LRC 解析器：解析器在「一行」JSON 里匹配到全部时间标签、
+    /// 每条都取最后一个标签之后的文本（JSON 尾巴，带字面 \n 与 "}}），
+    /// 于是每首网易歌的歌词都是同一句残片重复十几行（2026-11-29 录像
+    /// 实证）。现在：是 JSON 就只按结构取字段，取不到返回 nil，绝不
+    /// 回退原文；非 JSON 才走纯 LRC 文本嗅探。
     static func lyricText(from data: Data, source: MusicSource) -> String? {
+        if let json = try? JSONSerialization.jsonObject(with: data),
+           let dict = json as? [String: Any] {
+            // 网易中继的结构化歌词：{"lines": [{"t": 毫秒, "txt": "..."}]} → 转成 LRC。
+            if let lines = dict["lines"] as? [[String: Any]], !lines.isEmpty {
+                let lrcLines = lines.compactMap { line -> String? in
+                    guard let ms = line["t"] as? TimeInterval,
+                          let txt = line["txt"] as? String else { return nil }
+                    let totalSeconds = ms / 1000
+                    let minutes = Int(totalSeconds / 60)
+                    let seconds = totalSeconds - Double(minutes * 60)
+                    return String(format: "[%02d:%05.2f]%@", minutes, seconds, txt)
+                }
+                guard !lrcLines.isEmpty else { return nil }
+                return lrcLines.joined(separator: "\n")
+            }
+            for key in ["lyric", "lrc", "data"] {
+                if let value = dict[key] as? String {
+                    if let decoded = Data(base64Encoded: value),
+                       let text = String(data: decoded, encoding: .utf8) {
+                        return text
+                    }
+                    return value
+                }
+                if let inner = dict[key] as? [String: Any],
+                   let value = inner["lyric"] as? String {
+                    if let decoded = Data(base64Encoded: value),
+                       let text = String(data: decoded, encoding: .utf8) {
+                        return text
+                    }
+                    return value
+                }
+            }
+            // 是 JSON 但没解出歌词字段：无歌词，不许把原文当 LRC。
+            return nil
+        }
+        // 非 JSON：才可能是直回的纯 LRC 文本。
         if let text = String(data: data, encoding: .utf8),
            text.contains("[00:") || text.contains("[01:") {
             return text
-        }
-        guard let json = try? JSONSerialization.jsonObject(with: data),
-              let dict = json as? [String: Any] else { return nil }
-        // 网易中继的结构化歌词：{"lines": [{"t": 毫秒, "txt": "..."}]} → 转成 LRC。
-        if let lines = dict["lines"] as? [[String: Any]], !lines.isEmpty {
-            let lrcLines = lines.compactMap { line -> String? in
-                guard let ms = line["t"] as? TimeInterval,
-                      let txt = line["txt"] as? String else { return nil }
-                let totalSeconds = ms / 1000
-                let minutes = Int(totalSeconds / 60)
-                let seconds = totalSeconds - Double(minutes * 60)
-                return String(format: "[%02d:%05.2f]%@", minutes, seconds, txt)
-            }
-            guard !lrcLines.isEmpty else { return nil }
-            return lrcLines.joined(separator: "\n")
-        }
-        for key in ["lyric", "lrc", "data"] {
-            if let value = dict[key] as? String {
-                if let decoded = Data(base64Encoded: value),
-                   let text = String(data: decoded, encoding: .utf8) {
-                    return text
-                }
-                return value
-            }
-            if let inner = dict[key] as? [String: Any],
-               let value = inner["lyric"] as? String {
-                if let decoded = Data(base64Encoded: value),
-                   let text = String(data: decoded, encoding: .utf8) {
-                    return text
-                }
-                return value
-            }
         }
         return nil
     }
