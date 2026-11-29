@@ -8,10 +8,16 @@ import UIKit
 /// - 宽屏（regular，iPad / 分屏大宽度）：推荐用自适应列数的网格，
 ///   内容居中、最大宽度限制在 720pt，保证横竖屏都好看。
 struct HomeView: View {
+    /// v43（ITEM W2）：当前是否停在首页标签（ContentView 传入；
+    /// 三页常驻 ZStack 靠 opacity 切换、onAppear 不重触发——
+    /// v38 下载页的教训——切回首页靠这个值的 onChange 兜底）。
+    var isActiveTab: Bool = true
     @EnvironmentObject private var playback: PlaybackService
     @EnvironmentObject private var sessionStore: SessionStore
     @StateObject private var viewModel = HomeViewModel()
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    /// v43（ITEM W2）：前台重验触发——App 回到前台时观察它。
+    @Environment(\.scenePhase) private var scenePhase
     @State private var selectedRecommendationSong: Song?
     /// v22：歌单页路由（每日推荐 / 我喜欢整区打开 PlaylistDetailView）。
     @State private var playlistRoute: PlaylistRoute?
@@ -54,6 +60,21 @@ struct HomeView: View {
                 .onChange(of: favoritesState.songs) { _, newLikes in
                     viewModel.recommendationsService
                         .reconcileFavorites(withLikes: newLikes)
+                }
+                // v43（ITEM W2）：前台重验两路触发（同一 60 秒闸，
+                // 见 RecommendationsService.revalidateFavoritesIfStale）：
+                // ① App 从原平台切回前台；② 在聚合内从别的标签切回
+                // 首页。用户在原平台取消收藏后切回来，列表在短阈值
+                // 外自动对齐，不用重启、不用下拉。
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active {
+                        Task { await viewModel.revalidateFavorites() }
+                    }
+                }
+                .onChange(of: isActiveTab) { _, active in
+                    if active {
+                        Task { await viewModel.revalidateFavorites() }
+                    }
                 }
                 .task {
                     await viewModel.loadRecommendations()
