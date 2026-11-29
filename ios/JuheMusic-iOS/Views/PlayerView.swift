@@ -58,8 +58,9 @@ struct MiniPlayerBar: View {
 /// 播不了时截图这一行即可定位）。
 /// 与参考图的差异（数据/功能不存在，不造假、不放假按钮）：
 /// - 演职员（作词/作曲/编曲…）：Song 模型没有这些数据，整块省略；
-/// - 爱心/评论/分享：iOS 侧没有收藏写接口与评论功能，省略；
+/// - 评论/分享：无此功能，省略；
 /// - 播放模式（循环/随机）：PlaybackService 没有模式状态，省略。
+/// v35（ITEM I）：爱心已接三平台真收藏写接口（见 header 的爱心钮）。
 /// 宽屏（iPad）内容居中限宽 720pt，背景铺满。
 struct PlayerView: View {
     @EnvironmentObject private var playback: PlaybackService
@@ -67,31 +68,39 @@ struct PlayerView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showQueue = false
     @State private var showDownloadOptions = false
+    /// v35（ITEM I）：共享收藏态（首页灌入、爱心乐观翻转、失败回滚）。
+    @ObservedObject private var favorites = FavoritesState.shared
+    /// v35（ITEM I）：收藏写失败的就地提示（标题下橙字，与播放错误同款）。
+    @State private var favoriteNotice: String?
+    /// v35（ITEM C）：自绘进度条的拖动中位置（nil = 未拖动）。
+    @State private var scrubPosition: TimeInterval?
+    private let favoriteAPI = DefaultMusicSourceAPI()
 
     var body: some View {
-        ZStack {
-            backgroundView
-            // v34（ITEM 5，系统性修）：内容列宽度改由 GeometryReader
-            // 给定硬宽度（视口宽，宽屏封顶 720），不再由子视图理想
-            // 宽度决定。v31 的歌词行、v32 的标题下错误行先后复发同一
-            // 机制：某个长 Text 的单行理想宽度（数百 pt）经 HStack/VStack
-            // 理想宽度求和把整列撑过屏幕、居中后左右对称溢出（错误文案
-            // 左端被切、控制行两端按钮各悬出半个）。给定硬宽度后，
-            // 任何子视图只能在列宽内换行/截断，不许再参与撑宽。
-            GeometryReader { geo in
-                let columnWidth = min(
-                    geo.size.width,
-                    horizontalSizeClass == .regular ? 720 : .infinity
-                )
+        // v35（ITEM C，第三轮定因）：GeometryReader 提到最外层——它
+        // 量到的是 fullScreenCover 给的真实视口，而不是任何子视图
+        // 的尺寸。v34 把 GeometryReader 放在 ZStack 里、背景封面图
+        // （resizable+scaledToFill 且无定框）以图片自身像素尺寸
+        // （实测约 786pt = 2×视口 393）把 ZStack 撑大，GeometryReader
+        // 忠实量到 786、硬列宽跟着错：控制行实测宽 742pt 居中溢出
+        // （上一曲中心距屏左仅 12pt、下载/队列钮飞出屏外、滑块轨道
+        // 同宽）。现背景在本层按 geo 尺寸显式定框 + clipped，图片
+        // 再大也撑不动任何东西；列宽 = min(视口, 宽屏 720)。
+        GeometryReader { geo in
+            let columnWidth = min(
+                geo.size.width,
+                horizontalSizeClass == .regular ? 720 : geo.size.width
+            )
+            ZStack {
+                backgroundView
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
                 VStack(spacing: 0) {
                     header
                     // v32（BUG 1）：取址/加载失败的显著提示 — 标题正下方
-                    // 橙字 + 图标整行展示，不再只有底部诊断小字（录像里
-                    // 失败原因埋在最底部，用户根本看不见）。成功播放时
-                    // playbackError 为 nil，本行不存在，版式与 v31 一致。
-                    // v34：错误 Text 给 frame(maxWidth:.infinity) 成为
-                    // HStack 内的弹性项——按剩余宽度换行，不按理想宽度
-                    // 撑宽（只加 fixedSize 不够，见文件头定因）。
+                    // 橙字 + 图标整行展示。v35：去掉 v34 的显式硬宽
+                    // frame（列宽已由根层量准），Text 保持弹性宽在
+                    // 列内换行。
                     if let playbackError = playback.playbackError {
                         HStack(alignment: .top, spacing: 6) {
                             Image(systemName: "exclamationmark.triangle.fill")
@@ -102,8 +111,18 @@ struct PlayerView: View {
                         }
                         .font(.footnote)
                         .foregroundStyle(.orange)
-                        .frame(width: columnWidth - 44, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, 10)
+                    }
+                    // v35（ITEM I）：收藏写失败提示（乐观翻转已回滚）。
+                    if let favoriteNotice {
+                        Text(favoriteNotice)
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 8)
                     }
                     LyricsView(onDarkBackground: true)
                         .frame(maxHeight: .infinity)
@@ -116,8 +135,6 @@ struct PlayerView: View {
                             .font(.caption2)
                             .foregroundStyle(.white.opacity(0.55))
                             .multilineTextAlignment(.center)
-                            // v31：诊断含长地址/长串，强制在列宽内换行，
-                            // 不许按理想宽度把内容列撑出屏幕（见 LyricsView 定因）。
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity)
                             .padding(.top, 12)
@@ -129,6 +146,7 @@ struct PlayerView: View {
                 .frame(width: columnWidth)
                 .frame(maxWidth: .infinity, alignment: .center)
             }
+            .frame(width: geo.size.width, height: geo.size.height)
         }
         .sheet(isPresented: $showQueue) {
             QueueView()
@@ -142,6 +160,7 @@ struct PlayerView: View {
 
     /// 封面虚化染色背景：封面图放大虚化 + 暖暗打底 + 黑色渐变压暗，
     /// 无封面时退到暖灰棕纯色（与参考图的整体色调一致）。
+    /// v35：尺寸由调用方按视口定框并 clipped，本视图不再自报尺寸。
     private var backgroundView: some View {
         ZStack {
             Color(red: 0.23, green: 0.19, blue: 0.17)
@@ -162,7 +181,6 @@ struct PlayerView: View {
                 startPoint: .top, endPoint: .bottom
             )
         }
-        .ignoresSafeArea()
     }
 
     /// 居中歌名/歌手 + 左上角下拉关闭（参考图同款布局）。
@@ -191,23 +209,88 @@ struct PlayerView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭")
                 Spacer()
+                // v35（ITEM I）：爱心——点击立刻翻转（乐观），后台
+                // 真调该平台收藏写接口，失败回滚并在标题下提示。
+                if let song = playback.currentSong {
+                    let isFavorite = favorites.contains(song)
+                    Button { toggleFavorite(song) } label: {
+                        Image(systemName: isFavorite ? "heart.fill" : "heart")
+                            .font(.title3)
+                            .foregroundStyle(isFavorite ? Color.red : .white)
+                            .frame(width: 38, height: 38)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isFavorite ? "取消收藏" : "收藏")
+                }
+            }
+        }
+    }
+
+    /// v35（ITEM I）：收藏切换——乐观翻转共享收藏态（爱心立刻
+    /// 变色、首页红心标记同步），真写接口在后台跑；失败把状态
+    /// 翻回去并显示服务端原因，绝不只改本地装成功。
+    private func toggleFavorite(_ song: Song) {
+        let target = !favorites.contains(song)
+        favorites.set(song, collected: target)
+        favoriteNotice = nil
+        Task {
+            do {
+                try await favoriteAPI.setFavorite(song: song, collected: target)
+            } catch {
+                favorites.set(song, collected: !target)
+                favoriteNotice = (error as? SourceError)?.displayMessage
+                    ?? error.localizedDescription
             }
         }
     }
 
     /// 进度条：已播时间 / 居中音质标签（命中才显示）/ 总时长。
+    /// v35（ITEM C）：系统 Slider 换自绘——轨道 4pt + 滑块 14pt
+    /// 白圆点（带阴影），尺寸由代码定死，不再受系统 Slider 在
+    /// 异常列宽下把填充段+滑块渲染成大椭圆的影响；拖动中显示
+    /// 拖动位置，松手才 seek（与旧 Slider 的连续 seek 不同，
+    /// 避免拖动中反复打断取流）。
     private var progressSection: some View {
-        VStack(spacing: 5) {
-            Slider(
-                value: Binding(
-                    get: { playback.position },
-                    set: { playback.seek(to: $0) }
-                ),
-                in: 0...(playback.duration > 0 ? playback.duration : 1)
-            )
-            .tint(.white)
+        let effectiveDuration = playback.duration > 0 ? playback.duration : 1
+        let displayedPosition = scrubPosition ?? playback.position
+        return VStack(spacing: 5) {
+            GeometryReader { barGeo in
+                let width = max(barGeo.size.width, 1)
+                let fraction = min(
+                    max(displayedPosition / effectiveDuration, 0), 1
+                )
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.25))
+                        .frame(height: 4)
+                    Capsule()
+                        .fill(Color.white)
+                        .frame(width: width * fraction, height: 4)
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 14, height: 14)
+                        .shadow(radius: 2)
+                        .offset(x: width * fraction - 7)
+                }
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            let f = min(max(value.location.x / width, 0), 1)
+                            scrubPosition = f * effectiveDuration
+                        }
+                        .onEnded { value in
+                            let f = min(max(value.location.x / width, 0), 1)
+                            playback.seek(to: f * effectiveDuration)
+                            scrubPosition = nil
+                        }
+                )
+            }
+            .frame(height: 24)
             HStack {
-                Text(formatTime(playback.position))
+                Text(formatTime(displayedPosition))
                 Spacer()
                 if let quality = playback.currentQualityText {
                     Text(quality)
