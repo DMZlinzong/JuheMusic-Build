@@ -193,7 +193,9 @@ struct HomeView: View {
                 // 「推荐歌单」分区正下方——用户点卡片时视线就在这里。
                 // v24 把它放在整页最底部（所有分区与诊断行之下），
                 // 实际等于不可见。
-                if section.title == "推荐歌单",
+                // v26（审计 §4.3）：「收藏歌单」新区同样是歌单项、
+                // 同走 fetchPlaylistSongs，拉空提示一并覆盖。
+                if section.title == "推荐歌单" || section.title == "收藏歌单",
                    let notice = viewModel.playlistNotice {
                     Text(notice)
                         .font(.footnote)
