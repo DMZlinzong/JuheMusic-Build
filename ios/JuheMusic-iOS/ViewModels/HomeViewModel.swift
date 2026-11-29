@@ -95,9 +95,20 @@ final class HomeViewModel: ObservableObject {
             neteaseSession: sessionStore.session(for: .netease),
             qishuiSession: sessionStore.session(for: .qishui)
         )
-        playlistNotice = songs.isEmpty
-            ? "歌单「\(ref.title)」暂时拉不到歌曲（网络异常，或该歌单需要登录后才能打开），请稍后重试"
-            : nil
+        if songs.isEmpty {
+            // v30（B 审计④）：汽水拉空时把客户端记下的失败原文
+            // （HTTP 状态 + 服务端 message 摘要）拼进提示，不再
+            // 只剩一句泛化的「拉不到」。
+            if ref.source == .qishui,
+               let detail = QishuiClient.shared.lastPlaylistError,
+               !detail.isEmpty {
+                playlistNotice = "汽水歌单「\(ref.title)」拉取失败：\(detail)"
+            } else {
+                playlistNotice = "歌单「\(ref.title)」暂时拉不到歌曲（网络异常，或该歌单需要登录后才能打开），请稍后重试"
+            }
+        } else {
+            playlistNotice = nil
+        }
         return songs
     }
 
