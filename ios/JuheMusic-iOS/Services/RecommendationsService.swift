@@ -183,6 +183,17 @@ final class RecommendationsService: ObservableObject {
     /// 新一代会把在途的手动下拉 load 的发布资格作废（v44 实测：
     /// 手动刷新跑完却不留痕、诊断戳停在自动同步，见 V45-NOTES）。
     private var loadInFlight = false
+    /// v46：短促连验的轮次令牌——前台触发（burstStep=0）领新令
+    /// 牌、全量 load 领代次时一并作废旧令牌；连验步携带令牌、
+    /// 入口核对不符即静默终止。保证同一时刻只有一轮连验活着，
+    /// 且新前台触发 / 全量 load 任一发生旧轮整轮作废。
+    private var favoritesBurstSeries = 0
+    /// v46：连验步间延迟（秒）：首验后 +3s、+5s（累计 ≈+8s）、
+    /// +7s（≈+15s）、+15s（≈+30s）、+30s（≈+60s）各一发，累计
+    /// 最多 5 发。19:55 追加证据：汽水又取消一首、聚合仍显示
+    /// 5 首（实际 4 首）——v45 的 +15 秒单发兜底也没接住，平台
+    /// 列表陈旧期有时超过 15 秒，故阶梯尾巴拉到 60 秒。
+    private static let favoritesBurstDelays: [TimeInterval] = [3, 5, 7, 15, 30]
 
     init() {
         // 启动即渲染缓存：用当前会话算账号键，键对得上就把落盘的
@@ -352,6 +363,9 @@ final class RecommendationsService: ObservableObject {
             // v45：标记全量 load 在途，前台重验见此标记让路，
             // 不再领新一代作废本次（尤其手动下拉）的发布资格。
             loadInFlight = true
+            // v46：全量 load 一发即作废在跑的短促连验整轮——
+            // 它本就含收藏同步，是连验的超集。
+            favoritesBurstSeries += 1
             return loadGeneration
         }
         let result = await api.homeFeed(qqSession: qqSession, neteaseSession: neteaseSession, qishuiSession: qishuiSession)
@@ -437,30 +451,53 @@ final class RecommendationsService: ObservableObject {
     /// v45 让路：全量 load 在途时直接返回——全量 load 含收藏同步、
     /// 是重验的超集，且重验领新一代会作废在途 load 的发布资格
     /// （v44 实测手动下拉被 15 秒兜底重验顶掉、戳来源不属实）。
-    /// v44 传播兜底：本次发布后收藏键集与取数前完全一致（无法
-    /// 区分「真没变」与「平台增删还没传播到列表接口」——QQ 旧案
-    /// 有数秒至数十秒传播延迟）时，15 秒后再自动重验一发
-    /// （allowFollowUp=false，不连环）；键集已变则不发。
+    /// v46 传播兜底改短促连验（取代 v44 的 15 秒单发兜底——
+    /// v45 实测首验撞上汽水传播延迟、键集未变，要等满 15 秒
+    /// 才更新，用户判「无法即时同步」）：本次发布后收藏键集
+    /// 与取数前完全一致（无法区分「真没变」与「平台增删还没
+    /// 传播到列表接口」）时，按 +3s/+8s/+15s/+30s/+60s 再
+    /// 各验一发（burstStep 0→1→…→5，步间延迟 3/5/7/15/30
+    /// 秒，累计最多 5 发），任一发键集变化即停。连验步携带轮次令牌
+    /// burstSeries：期间发生全量 load 或新的前台触发，令牌
+    /// 作废、旧连验整轮终止；连验步醒来见 load 在途同样在
+    /// 让路处终止本轮（不续排）。
     func revalidateFavoritesIfStale(
         api: MusicSourceAPI, qqSession: MusicSession?,
         neteaseSession: MusicSession?, qishuiSession: MusicSession?,
-        allowFollowUp: Bool = true
+        burstStep: Int = 0, burstSeries: Int = 0
     ) async {
         let key = Self.accountKey(
             qq: qqSession, netease: neteaseSession, qishui: qishuiSession
         )
         let state = await MainActor.run {
-            (hasFavorites: sections.contains { $0.title == "收藏歌曲" },
+            // v46：前台触发（burstStep=0）领新连验令牌，正在跑的
+            // 旧轮连验随之作废；连验步核对所携令牌是否仍现行。
+            let series: Int
+            let alive: Bool
+            if burstStep == 0 {
+                favoritesBurstSeries += 1
+                series = favoritesBurstSeries
+                alive = true
+            } else {
+                series = burstSeries
+                alive = burstSeries == favoritesBurstSeries
+            }
+            return (hasFavorites: sections.contains { $0.title == "收藏歌曲" },
              lastKey: lastAccountKey,
              lastSync: lastFavoritesSyncAt ?? lastRefreshAt,
              inFlight: favoritesRevalidationInFlight,
              loadInFlight: loadInFlight,
+             burstSeries: series,
+             burstAlive: alive,
              preKeys: Set(
                  (sections.first { $0.title == "收藏歌曲" }?.allSongs ?? [])
                      .filter { $0.sourceLabel == nil }
                      .map { "\($0.source.rawValue)|\($0.id)" }
              ))
         }
+        // v46：连验步令牌已作废（期间有全量 load 或新的前台
+        // 触发）→ 整轮终止；尤其不得走下面 fallback 的全量 load。
+        if !state.burstAlive { return }
         // v45：全量 load 在途 → 让路。它发布时即完成一次收藏同步
         // 并按其来源（手动下拉/自动）盖戳；此处若领新一代，只会
         // 把它的发布资格作废、再由本重验盖「自动」戳——正是 v44
@@ -505,7 +542,7 @@ final class RecommendationsService: ObservableObject {
             qqSession: qqSession, neteaseSession: neteaseSession,
             qishuiSession: qishuiSession, cloudSongs: cloudSnapshot
         )
-        let shouldFollowUp = await MainActor.run { () -> Bool in
+        let keysUnchanged = await MainActor.run { () -> Bool in
             favoritesRevalidationInFlight = false
             guard generation == self.loadGeneration,
                   !Task.isCancelled,
@@ -529,23 +566,32 @@ final class RecommendationsService: ObservableObject {
                 diagnostic: self.lastDiagnostic ?? "",
                 accountKey: key
             )
-            // v44 传播兜底判据：发布后的真收藏键集与取数前一模
+            // v46 连验判据：发布后的真收藏键集与取数前一模
             // 一样 → 分不清「真没变」与「平台还没传播」，值得
-            // 15 秒后再验一发；键集已变说明传播已落地，不必发。
+            // 按阶梯再验下一发；键集已变说明传播已落地，停。
             let postKeys = Set(
                 (result.section.allSongs ?? [])
                     .filter { $0.sourceLabel == nil }
                     .map { "\($0.source.rawValue)|\($0.id)" }
             )
-            return allowFollowUp && postKeys == state.preKeys
+            return postKeys == state.preKeys
         }
-        if shouldFollowUp {
+        // v46 短促连验续排：键集未变且阶梯未走完（burstStep
+        // 0…4 对应延迟表 3/5/7/15/30 秒，累计 ≈+3/+8/+15/
+        // +30/+60 秒、最多 5 发）→ 排下一发，携本轮令牌；下一
+        // 发入口会核对令牌与 load 在途，作废/让路即整轮终止。
+        if keysUnchanged, burstStep < Self.favoritesBurstDelays.count {
+            let delay = Self.favoritesBurstDelays[burstStep]
+            let series = state.burstSeries
             Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                try? await Task.sleep(
+                    nanoseconds: UInt64(delay * 1_000_000_000)
+                )
                 await self?.revalidateFavoritesIfStale(
                     api: api, qqSession: qqSession,
                     neteaseSession: neteaseSession,
-                    qishuiSession: qishuiSession, allowFollowUp: false
+                    qishuiSession: qishuiSession,
+                    burstStep: burstStep + 1, burstSeries: series
                 )
             }
         }
