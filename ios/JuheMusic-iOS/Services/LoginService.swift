@@ -279,6 +279,20 @@ final class LoginService: NSObject, ObservableObject {
     /// v23（工作流 G）：网易当前登录路径名（"网页端" / "PC 端"），扫码页
     /// 明示——用户一眼能分辨这张码走的是哪条构造；网页端失败自动回落 PC 端。
     @Published private(set) var neteasePathName: String = ""
+    /// v26（审计 B2）：网易登录逐路「路径记录」——每跑完一路追加一条
+    /// （路径名 + 阶段 + HTTP 状态/终局 code + 服务端原文摘要），换路
+    /// 不覆盖，扫码页小字整行显示。治 v25 的「静默回落」：中继路试了、
+    /// 被 401 挡了、失败原因却被下一路的状态文案覆盖掉，无从定版。
+    @Published private(set) var neteasePathAttempts: String = ""
+    /// v26（审计 B）：没有服务器账号令牌时置位——扫码页据此明示
+    /// 「需先登录服务器账号」并给出登录入口，不再静默回落 PC/网页。
+    @Published private(set) var neteaseNeedsServerLogin = false
+    /// v26（审计 B）：中继路未登成时置位——扫码页据此给出「改用
+    /// PC 端 / 改用网页端」手动次选（PC/网页只作手动次选，
+    /// 不再自动串联回落）。
+    @Published private(set) var neteaseShowFallbackChoices = false
+    /// 路径记录的原始条目（只由登录流程任务顺序追加，不跨线程并发写）。
+    private var neteaseAttempts: [String] = []
 
     private let sessionStore: SessionStore
     private var pollTask: Task<Void, Never>?
@@ -338,6 +352,9 @@ final class LoginService: NSObject, ObservableObject {
             self.sameDeviceNote = nil
             self.statusDetail = "正在生成二维码…"
             self.qqShowingPtlogin = false
+            self.neteaseNeedsServerLogin = false
+            self.neteaseShowFallbackChoices = false
+            self.neteasePathAttempts = ""
         }
         switch source {
         case .qq:
@@ -987,26 +1004,84 @@ final class LoginService: NSObject, ObservableObject {
         // 为兜底：中继 → PC/EAPI（主 header → 旧 header 变体）→
         // 网页端。注意中继数据库故障期间 ncmbind 同样不可用（审计
         // B.3），取 key 失败会自动落到 EAPI，不会卡死在主路上。
-        switch await neteaseLoginRun(kind: .relay, maxCodes: 3) {
-        case .loggedIn:
-            return
-        case .keyFetchFailed, .exhausted, .terminal:
-            break
-        }
-        if Task.isCancelled { return }
-        switch await neteaseLoginRun(kind: .pcMain, maxCodes: 3) {
-        case .loggedIn:
-            return
-        case .keyFetchFailed:
-            // 取 key 失败再用旧 header 变体试一次，仍不行才回落网页端。
-            if await neteaseLoginRun(kind: .pcLegacyHeader, maxCodes: 3) == .loggedIn {
-                return
+        // v26（审计 §1/B）：v25 真机定版——中继路不是被网易拒，是被
+        // 中继自己的账号门挡住：ncmbind 先验 CurrentMusic 服务器账号
+        // 会话，iOS 裸调 qr/key 直接 401「未登录」，且失败原因被随后
+        // 的静默回落覆盖。本版改法：① 流程先查服务器账号令牌，没
+        // 令牌时在扫码页明示「需先登录服务器账号」并给登录入口，
+        // 不再静默回落；② 有令牌时只跑中继主路（请求带 Bearer），
+        // 未登成时停下亮出路径记录与手动次选，PC/网页只作扫码页上
+        // 的手动按钮，不再自动串联回落。
+        neteaseAttempts = []
+        guard let token = sessionStore.serverBearerToken, !token.isEmpty else {
+            await MainActor.run {
+                self.neteaseNeedsServerLogin = true
+                self.neteasePathName = "中继"
+                self.neteasePathAttempts = ""
+                self.state = .failed("需先登录服务器账号")
+                self.statusDetail = "网易扫码登录由聚合音乐服务器代办（中继 ncmbind），中继要求先登录服务器账号。请点下方「登录服务器账号」，登完回来点「重试」。"
             }
-        case .exhausted, .terminal:
-            break
+            return
         }
-        if Task.isCancelled { return }
-        _ = await neteaseLoginRun(kind: .web, maxCodes: 3)
+        let result = await neteaseLoginRun(kind: .relay, maxCodes: 3)
+        if result == .loggedIn || Task.isCancelled { return }
+        await MainActor.run {
+            self.neteaseShowFallbackChoices = true
+            // 终局裁决（8821）时状态文案已是服务端原文，不覆盖。
+            if result != .terminal {
+                self.state = .failed("中继登录未完成")
+                self.statusDetail = "中继路没能登上，原因见下方路径记录。可以点「重试」，或改用下面的 PC 端 / 网页端手动再试。"
+            }
+        }
+    }
+
+    /// v26：扫码页手动次选——PC 端（主 header 一路；取 key 失败时
+    /// 同属 PC 一路的旧 header 变体再试一次，与 v25 前的 PC 兜底同义）。
+    func neteaseUsePCPath() {
+        startNeteaseManualPath {
+            let first = await self.neteaseLoginRun(kind: .pcMain, maxCodes: 3)
+            switch first {
+            case .loggedIn, .exhausted, .terminal:
+                return first
+            case .keyFetchFailed:
+                return await self.neteaseLoginRun(kind: .pcLegacyHeader, maxCodes: 3)
+            }
+        }
+    }
+
+    /// v26：扫码页手动次选——网页端。
+    func neteaseUseWebPath() {
+        startNeteaseManualPath {
+            await self.neteaseLoginRun(kind: .web, maxCodes: 3)
+        }
+    }
+
+    /// 手动次选的任务骨架（与 startLogin 同款：先等旧任务完全停下）。
+    /// 跑完未登成时重新亮出手动次选，状态文案指向路径记录。
+    private func startNeteaseManualPath(
+        _ run: @escaping () async -> NeteaseRunResult
+    ) {
+        let previous = pollTask
+        pollTask = nil
+        previous?.cancel()
+        Task { @MainActor in
+            self.neteaseShowFallbackChoices = false
+            self.neteaseNeedsServerLogin = false
+            self.state = .loadingKey
+            self.statusDetail = "正在生成二维码…"
+        }
+        pollTask = Task {
+            await previous?.value
+            if Task.isCancelled { return }
+            let result = await run()
+            if result == .loggedIn || Task.isCancelled { return }
+            await MainActor.run {
+                self.neteaseShowFallbackChoices = true
+                if result != .terminal {
+                    self.statusDetail = "这条路也没能登上，原因见下方路径记录。可以换另一条路，或点「重试」从中继再来。"
+                }
+            }
+        }
     }
 
     private enum NeteaseRunResult {
@@ -1072,6 +1147,33 @@ final class LoginService: NSObject, ObservableObject {
         return text
     }
 
+    /// v26（审计 B2）：往「路径记录」追加一条并刷新上屏文案。
+    /// 只由登录流程任务顺序调用（条目数组不跨线程并发写）；换路不
+    /// 覆盖，下次截图一眼看全每条路的死因。
+    private func recordNeteaseAttempt(_ entry: String) async {
+        neteaseAttempts.append(entry)
+        let text = "路径记录：" + neteaseAttempts.joined(separator: " → ")
+        await MainActor.run { self.neteasePathAttempts = text }
+    }
+
+    /// 服务端错误原文摘要：error/message/msg 任一（顶层或 data 内），
+    /// 截断 60 字；不是 JSON 时取正文前 60 字。只供路径记录上屏，
+    /// 不落盘、不进日志文件。
+    static func serverMessageSummary(data: Data) -> String {
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for container in [json, (json["data"] as? [String: Any]) ?? [:]] {
+                for key in ["error", "message", "msg"] {
+                    if let value = container[key] as? String, !value.isEmpty {
+                        return String(value.prefix(60))
+                    }
+                }
+            }
+            return ""
+        }
+        let text = String(data: data, encoding: .utf8) ?? ""
+        return String(text.prefix(60))
+    }
+
     /// v25（审计 B）：中继 ncmbind 通道地址——与 MusicSourceAPI 的
     /// SourceConfiguration.neteaseRelayBaseURL 同一台中继
     /// （cm.bileizhen.top/cm），路径在其下拼 ncmbind/...。
@@ -1111,21 +1213,36 @@ final class LoginService: NSObject, ObservableObject {
                     // BindingRepository.qrKey 同款：POST
                     // ncmbind/qr/key（无参），响应顶层 key 字段即
                     // unikey；二维码内容仍是官方 login?codekey=
-                    // （qrUrl 同款，在下方共用构造）。中继故障时
-                    // 非 2xx 或无 key → .keyFetchFailed，外层自动
-                    // 回落 EAPI，不卡死在主路上。
+                    // （qrUrl 同款，在下方共用构造）。
+                    // v26（审计 §1）：请求带服务器账号 Bearer 令牌
+                    // （安卓 AuthInterceptor 同款）——没令牌时流程
+                    // 在 neteaseLoginFlow 已前置拦截明示，进不到这里；
+                    // 这里仍按「有才带」防御。失败时 HTTP 状态与
+                    // 服务端原文摘要记进路径记录（审计 B2），不再
+                    // 只留一句泛化文案被下一路覆盖。
                     guard let keyURL = neteaseRelayURL("ncmbind/qr/key") else {
+                        await recordNeteaseAttempt("中继 取key 地址构造失败")
                         fail("网易云服务不可用，请重试")
                         return .keyFetchFailed
                     }
                     var keyRequest = URLRequest(url: keyURL)
                     keyRequest.httpMethod = "POST"
                     keyRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+                    if let token = sessionStore.serverBearerToken, !token.isEmpty {
+                        keyRequest.setValue(
+                            "Bearer \(token)", forHTTPHeaderField: "Authorization"
+                        )
+                    }
                     let (data, response) = try await urlSession.data(for: keyRequest)
-                    guard let http = response as? HTTPURLResponse,
-                          (200..<300).contains(http.statusCode),
-                          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-                    else {
+                    let http = response as? HTTPURLResponse
+                    let status = http?.statusCode ?? 0
+                    let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                    guard (200..<300).contains(status), let json else {
+                        let summary = Self.serverMessageSummary(data: data)
+                        await recordNeteaseAttempt(
+                            "中继 取key HTTP \(status)"
+                            + (summary.isEmpty ? "" : " \(summary)")
+                        )
                         fail("网易云服务不可用，请重试")
                         return .keyFetchFailed
                     }
@@ -1134,10 +1251,11 @@ final class LoginService: NSObject, ObservableObject {
                         ?? ((json["data"] as? [String: Any])?["key"] as? String)
                         ?? ((json["data"] as? [String: Any])?["unikey"] as? String)
                     guard let value, !value.isEmpty else {
+                        await recordNeteaseAttempt("中继 取key HTTP \(status) 响应无 key 字段")
                         fail("网易云服务不可用，请重试")
                         return .keyFetchFailed
                     }
-                    captureCookies(from: http)
+                    if let http { captureCookies(from: http) }
                     key = value
                 } else {
                     guard let keyRequest = neteaseLoginRequest(
@@ -1147,13 +1265,24 @@ final class LoginService: NSObject, ObservableObject {
                         legacyBusiness: ["type": "3"],
                         deviceId: deviceId
                     ) else {
+                        await recordNeteaseAttempt("\(kind.label) 取key 请求构造失败")
                         fail("网易云服务不可用，请重试")
                         return .keyFetchFailed
                     }
                     let (data, response) = try await urlSession.data(for: keyRequest)
-                    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                    let http = response as? HTTPURLResponse
+                    let status = http?.statusCode ?? 0
+                    let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                    guard (200..<300).contains(status), let json,
                           (json["code"] as? Int) == 200 else {
+                        // v26（审计 B2）：HTTP 状态 + 业务 code +
+                        // 服务端原文摘要记进路径记录。
+                        let summary = Self.serverMessageSummary(data: data)
+                        let codeNote = (json?["code"] as? Int).map { " code=\($0)" } ?? ""
+                        await recordNeteaseAttempt(
+                            "\(kind.label) 取key HTTP \(status)\(codeNote)"
+                            + (summary.isEmpty ? "" : " \(summary)")
+                        )
                         fail("网易云服务不可用，请重试")
                         return .keyFetchFailed
                     }
@@ -1162,13 +1291,15 @@ final class LoginService: NSObject, ObservableObject {
                     let value = (json["unikey"] as? String)
                         ?? ((json["data"] as? [String: Any])?["unikey"] as? String)
                     guard let value, !value.isEmpty else {
+                        await recordNeteaseAttempt("\(kind.label) 取key HTTP \(status) 响应无 unikey")
                         fail("网易云服务不可用，请重试")
                         return .keyFetchFailed
                     }
-                    captureCookies(from: http)
+                    if let http { captureCookies(from: http) }
                     key = value
                 }
             } catch {
+                await recordNeteaseAttempt("\(kind.label) 取key 网络异常")
                 fail("网络异常，请重试")
                 return .keyFetchFailed
             }
@@ -1179,6 +1310,7 @@ final class LoginService: NSObject, ObservableObject {
                 ? "https://music.163.com/login?codekey=\(key)&chainId=\(UUID().uuidString)"
                 : "https://music.163.com/login?codekey=\(key)"
             guard let qrImage = Self.makeQRCode(from: qrContent) else {
+                await recordNeteaseAttempt("\(kind.label) 二维码生成失败")
                 fail("二维码生成失败，请重试")
                 return .exhausted
             }
@@ -1216,6 +1348,16 @@ final class LoginService: NSObject, ObservableObject {
                             relayRequest.setValue(
                                 "identity", forHTTPHeaderField: "Accept-Encoding"
                             )
+                            // v26（审计 §1.2）：轮询同样带 Bearer
+                            // （安卓 AuthInterceptor 对 ncmbind 全部
+                            // 请求统一加头，不只取 key 那一发）。
+                            if let token = sessionStore.serverBearerToken,
+                               !token.isEmpty {
+                                relayRequest.setValue(
+                                    "Bearer \(token)",
+                                    forHTTPHeaderField: "Authorization"
+                                )
+                            }
                             pollRequest = relayRequest
                         } else {
                             pollRequest = nil
@@ -1271,7 +1413,12 @@ final class LoginService: NSObject, ObservableObject {
                             )
                         }
                         await neteaseFinishLogin(uid: uid, nickname: nickname)
-                        return await MainActor.run { self.state == .success } ? .loggedIn : .exhausted
+                        let succeeded = await MainActor.run { self.state == .success }
+                        if succeeded {
+                            await recordNeteaseAttempt("\(kind.label) 登录成功")
+                            return .loggedIn
+                        }
+                        return .exhausted
                     case 802:
                         sawScanned = true
                         await MainActor.run {
@@ -1338,6 +1485,11 @@ final class LoginService: NSObject, ObservableObject {
                             )
                             self.state = .failed(serverMessage)
                         }
+                        // v26（审计 B2）：终局裁决也进路径记录
+                        // （原文截断 60 字），换路后仍看得见。
+                        await recordNeteaseAttempt(
+                            "\(kind.label) 轮询 8821 \(String(serverMessage.prefix(60)))"
+                        )
                         runResult = .terminal
                         break codeLoop
                     default:
@@ -1360,6 +1512,8 @@ final class LoginService: NSObject, ObservableObject {
         // v24：终局裁决（8821）已把服务端原文写进状态文案并置 .failed，
         // 这里不再覆盖成「二维码已过期」。
         if runResult != .terminal {
+            // v26（审计 B2）：轮询耗尽（多张码都没扫成）也记一条。
+            await recordNeteaseAttempt("\(kind.label) 轮询结束未登录")
             await MainActor.run { self.state = .expired }
         }
         return runResult
@@ -1477,6 +1631,236 @@ final class LoginService: NSObject, ObservableObject {
         let context = CIContext()
         guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
         return UIImage(cgImage: cgImage)
+    }
+}
+
+
+// MARK: - 聚合音乐服务器账号（v26，审计 §1）
+
+/// 服务器账号登录结果（与安卓 AuthRepository.loginOutcome 同构）：
+/// 直接拿到令牌 / 需要二次验证 / 失败（带可读原因）。
+enum ServerLoginOutcome {
+    case signedIn
+    case challenge
+    case failure(String)
+}
+
+/// CurrentMusic 服务器账号登录服务。基址与中继同台
+/// （https://cm.bileizhen.top/cm/），端点按安卓 AuthRepository
+/// smali 逐项核实：POST auth/login {username, password, device,
+/// platform:"app"}、POST auth/login/email/code {email} 发码、
+/// POST auth/login/email {email, code, device, platform:"app"}、
+/// 挑战完成 POST auth/2fa/login {challengeToken, code} 或
+/// auth/security-question/login {challengeToken, answer}。响应
+/// loginOutcome 同款分流：requires2FA / requiresSecurityQuestion
+/// 恰一 + challengeToken → 挑战；否则 LoginDto {token, user}。
+/// 密码/验证码只在请求那一刻用，不落盘、不进任何日志与诊断；
+/// 令牌成功后经 SessionStore 存 Keychain（诊断只许报长度，本
+/// 服务连长度都不报）。
+@MainActor
+final class ServerAccountService: ObservableObject {
+    @Published private(set) var isBusy = false
+    @Published private(set) var statusMessage: String?
+    /// 待完成的二次验证（登录响应下发 challengeToken 时置位）。
+    @Published private(set) var pendingChallenge: PendingChallenge?
+
+    struct PendingChallenge: Equatable {
+        var isTwoFactor: Bool
+        var token: String
+        var question: String?
+    }
+
+    static let baseURLString = "https://cm.bileizhen.top/cm/"
+
+    private let sessionStore: SessionStore
+    private let urlSession: URLSession
+    /// 本轮登录用的登录名（挑战完成后落盘 accountID 用）。
+    private var pendingAccountID = ""
+
+    init(sessionStore: SessionStore = .shared, urlSession: URLSession = .shared) {
+        self.sessionStore = sessionStore
+        self.urlSession = urlSession
+    }
+
+    private static var deviceName: String { UIDevice.current.model }
+
+    /// 发送邮箱登录验证码（POST auth/login/email/code）。
+    func sendEmailCode(email: String) async {
+        let trimmed = email.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else {
+            statusMessage = "请先填写邮箱"
+            return
+        }
+        isBusy = true
+        defer { isBusy = false }
+        switch await post(path: "auth/login/email/code", body: ["email": trimmed]) {
+        case .http(let status, _) where (200..<300).contains(status):
+            statusMessage = "验证码已发送，请查收邮箱，填入验证码后点登录"
+        case .http(let status, let json):
+            statusMessage = "发送失败（HTTP \(status)）："
+                + (Self.errorText(from: json) ?? "请稍后重试")
+        case .network(let message):
+            statusMessage = "发送失败：\(message)"
+        }
+    }
+
+    /// 账号+密码登录（POST auth/login）。
+    func login(username: String, password: String) async -> ServerLoginOutcome {
+        let name = username.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty, !password.isEmpty else {
+            return .failure("请填写用户名和密码")
+        }
+        isBusy = true
+        defer { isBusy = false }
+        pendingChallenge = nil
+        let result = await post(path: "auth/login", body: [
+            "username": name, "password": password,
+            "device": Self.deviceName, "platform": "app",
+        ])
+        switch result {
+        case .http(let status, let json):
+            return applyLoginResponse(json: json, httpStatus: status, accountID: name)
+        case .network(let message):
+            return .failure("网络异常：\(message)")
+        }
+    }
+
+    /// 邮箱+验证码登录（POST auth/login/email）。
+    func loginWithEmail(email: String, code: String) async -> ServerLoginOutcome {
+        let mail = email.trimmingCharacters(in: .whitespaces)
+        let trimmedCode = code.trimmingCharacters(in: .whitespaces)
+        guard !mail.isEmpty, !trimmedCode.isEmpty else {
+            return .failure("请填写邮箱和验证码")
+        }
+        isBusy = true
+        defer { isBusy = false }
+        pendingChallenge = nil
+        let result = await post(path: "auth/login/email", body: [
+            "email": mail, "code": trimmedCode,
+            "device": Self.deviceName, "platform": "app",
+        ])
+        switch result {
+        case .http(let status, let json):
+            return applyLoginResponse(json: json, httpStatus: status, accountID: mail)
+        case .network(let message):
+            return .failure("网络异常：\(message)")
+        }
+    }
+
+    /// 完成二次验证：2FA 走 auth/2fa/login {challengeToken, code}，
+    /// 安全问题走 auth/security-question/login {challengeToken,
+    /// answer}；响应同走 loginOutcome 分流。
+    func verifyChallenge(input: String) async -> ServerLoginOutcome {
+        guard let challenge = pendingChallenge else {
+            return .failure("没有待完成的验证，请重新登录")
+        }
+        let value = input.trimmingCharacters(in: .whitespaces)
+        guard !value.isEmpty else {
+            return .failure(challenge.isTwoFactor ? "请填写两步验证码" : "请填写安全问题答案")
+        }
+        isBusy = true
+        defer { isBusy = false }
+        var body: [String: Any] = ["challengeToken": challenge.token]
+        if challenge.isTwoFactor { body["code"] = value } else { body["answer"] = value }
+        let result = await post(
+            path: challenge.isTwoFactor ? "auth/2fa/login" : "auth/security-question/login",
+            body: body
+        )
+        switch result {
+        case .http(let status, let json):
+            return applyLoginResponse(
+                json: json, httpStatus: status, accountID: pendingAccountID
+            )
+        case .network(let message):
+            return .failure("网络异常：\(message)")
+        }
+    }
+
+    // MARK: - 内部
+
+    private enum PostResult {
+        case http(status: Int, json: [String: Any]?)
+        case network(String)
+    }
+
+    private func post(path: String, body: [String: Any]) async -> PostResult {
+        guard let url = URL(string: Self.baseURLString + path),
+              let httpBody = try? JSONSerialization.data(withJSONObject: body) else {
+            return .network("请求构造失败")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = httpBody
+        do {
+            let (data, response) = try await urlSession.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            return .http(status: status, json: json)
+        } catch {
+            return .network(error.localizedDescription)
+        }
+    }
+
+    /// 安卓 loginOutcome 同款分流 + acceptLogin 落盘：挑战标志
+    /// 任一为真时记下 challengeToken 进二次验证；否则解
+    /// LoginDto {token, user} 并把令牌存进 Keychain。
+    private func applyLoginResponse(
+        json: [String: Any]?, httpStatus: Int, accountID: String
+    ) -> ServerLoginOutcome {
+        let body = (json?["data"] as? [String: Any]) ?? json
+        guard let body else {
+            return .failure("服务器无响应（HTTP \(httpStatus)）")
+        }
+        guard (200..<300).contains(httpStatus) else {
+            return .failure(
+                "登录失败（HTTP \(httpStatus)）："
+                + (Self.errorText(from: json) ?? "请检查账号信息后重试")
+            )
+        }
+        let requires2FA = (body["requires2FA"] as? Bool) ?? false
+        let requiresQuestion = (body["requiresSecurityQuestion"] as? Bool) ?? false
+        if requires2FA || requiresQuestion {
+            let challengeToken = (body["challengeToken"] as? String) ?? ""
+            guard !challengeToken.isEmpty else {
+                return .failure("服务器要求二次验证，但未下发 challengeToken，请稍后重试")
+            }
+            pendingChallenge = PendingChallenge(
+                isTwoFactor: requires2FA, token: challengeToken,
+                question: body["securityQuestion"] as? String
+            )
+            pendingAccountID = accountID
+            return .challenge
+        }
+        guard let token = body["token"] as? String, !token.isEmpty else {
+            return .failure(
+                "登录响应缺少令牌："
+                + (Self.errorText(from: json) ?? "未知原因")
+            )
+        }
+        let user = body["user"] as? [String: Any]
+        let displayName = (user?["nickname"] as? String)
+            ?? (user?["username"] as? String)
+        sessionStore.saveServerAccount(ServerAccountSession(
+            accountID: accountID, token: token,
+            displayName: displayName, server: Self.baseURLString
+        ))
+        pendingChallenge = nil
+        return .signedIn
+    }
+
+    /// 服务端错误原文（error/message/msg 任一，顶层或 data 内）。
+    static func errorText(from json: [String: Any]?) -> String? {
+        guard let json else { return nil }
+        for container in [json, (json["data"] as? [String: Any]) ?? [:]] {
+            for key in ["error", "message", "msg"] {
+                if let value = container[key] as? String, !value.isEmpty {
+                    return value
+                }
+            }
+        }
+        return nil
     }
 }
 
