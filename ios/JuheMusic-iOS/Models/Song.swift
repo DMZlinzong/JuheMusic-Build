@@ -1,12 +1,13 @@
 import Foundation
 
-/// 音源。iOS v1 只做 QQ 与网易。
-/// 汽水（QISHUI）后放：安卓侧下载后端只支持网易/QQ，汽水连下载入口都没有，iOS v1 不做。
+/// 音源。v28 起三个平台：QQ、网易、汽水（QishuiClient，抖音扫码登录）。
 enum MusicSource: String, Codable, CaseIterable, Identifiable {
     /// LX 内部代号 tx
     case qq = "tx"
     /// LX 内部代号 wy
     case netease = "wy"
+    /// 汽水音乐（安卓 sourceKey = QISHUI）
+    case qishui = "qishui"
 
     var id: String { rawValue }
 
@@ -14,6 +15,7 @@ enum MusicSource: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .qq: return "QQ音乐"
         case .netease: return "网易云音乐"
+        case .qishui: return "汽水音乐"
         }
     }
 }
@@ -64,6 +66,33 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
     /// filename = prefix + songmid + mediaMid + "." + ext（smali 核实）。
     /// 网易歌曲没有这个字段，为 nil。
     var mediaMid: String? = nil
+    /// v28：收藏时间（epoch 毫秒），首页合并收藏按它交错排序（新在前）。
+    /// 取数对标安卓 FavoriteTimeKt：从条目及其包裹对象里按
+    /// collect_time / collect_timestamp / collected_at / added_at /
+    /// added_timestamp 顺序找第一个合法时间戳（秒级自动 ×1000，
+    /// 合法窗口 [2000-01-01, 明天]）；拿不到为 nil，合并时按 0 处理、
+    /// 以该平台列表自身顺序兜底。非收藏场景解析到也无妨，只在
+    /// homeFeed 的合并排序里消费。
+    var favoriteTime: Int64? = nil
+
+    /// FavoriteTimeKt.favoriteTime 的逐项移植：dicts 按安卓 values 数组
+    /// 的顺序（外层包裹在前），每个 dict 内按候选键序找；返回毫秒，0 = 无。
+    static func extractFavoriteTime(from dicts: [[String: Any]]) -> Int64 {
+        let keys = ["collect_time", "collect_timestamp", "collected_at",
+                    "added_at", "added_timestamp"]
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        for dict in dicts {
+            for key in keys {
+                var value: Int64?
+                if let number = dict[key] as? NSNumber { value = number.int64Value }
+                else if let text = dict[key] as? String { value = Int64(text) }
+                guard var v = value else { continue }
+                if v >= 946_684_800, v < 4_102_444_801 { v *= 1000 }
+                if v >= 946_684_800_000, v <= nowMs + 86_400_000 { return v }
+            }
+        }
+        return 0
+    }
 
     /// 下载/缓存用的安全文件名（去掉路径分隔符与控制字符）。
     /// 安卓侧下载保存到 Download/JuheMusic，文件名同样是“歌名 - 歌手”形式；
