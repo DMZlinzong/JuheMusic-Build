@@ -725,8 +725,9 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
 
     // MARK: - 双平台聚合首页（v23 工作流 D）
 
-    /// 首页三区：每日推荐（双平台歌曲合并）/ 推荐歌单（双平台歌单合并）/
-    /// 收藏歌曲（双平台喜欢合并）。每项自带来源（song/playlist 的 source），
+    /// 首页四区：每日推荐（双平台歌曲合并）/ 推荐歌单（双平台歌单合并）/
+    /// 收藏歌单（v26 新增：双平台收藏/订阅的歌单合并）/ 收藏歌曲
+    /// （双平台喜欢合并）。每项自带来源（song/playlist 的 source），
     /// 视图层据此打标签。需登录而未登录的平台在对应区放占位行明示，
     /// 不拿别的内容冒充。
     func homeFeed(
@@ -764,9 +765,49 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         } else {
             playlistItems.append(Self.loginPlaceholder(source: .qq, area: "推荐歌单"))
         }
-        let nePlaylists = await neteaseRecommendedPlaylists()
-        diagnostics.append("网易 " + nePlaylists.diagnostic)
-        playlistItems += nePlaylists.items
+        if let neteaseSession {
+            let nePlaylists = await neteaseRecommendedPlaylists(session: neteaseSession)
+            diagnostics.append("网易 " + nePlaylists.diagnostic)
+            playlistItems += nePlaylists.items
+        } else {
+            // v26（审计 §3/E2）：recommend/resource 按设计要登录
+            // （游客实测 code=301「未登录」，个性化推荐按账号生成），
+            // 未登录时给「登录网易云后显示」占位、不再报失败诊断。
+            playlistItems.append(RecommendationItem(
+                title: "推荐歌单（网易云音乐）",
+                subtitle: "登录网易云后显示",
+                song: nil, keyword: nil, playlist: nil,
+                isPlaceholder: true, sourceTag: MusicSource.netease.displayName
+            ))
+        }
+
+        // v26（审计 §4.2）：网易音乐库一次取回——同一份
+        // /api/user/playlist 响应同时供下面的「收藏歌单」区与
+        // 「收藏歌曲」区，零额外请求。
+        var neLibrary: (likedSongs: [Song], likedDiagnostic: String,
+                        collectedItems: [RecommendationItem],
+                        collectedDiagnostic: String)?
+        if let neteaseSession {
+            neLibrary = await neteaseLibrary(session: neteaseSession)
+        }
+
+        // 收藏歌单（v26 新增区，用户 10:40 需求：首页直接显示我
+        // 收藏的歌单列表——用户本人在各平台收藏/订阅的歌单，与
+        // 「收藏歌曲」是两回事，独立成区、逐项标来源、可点进）
+        var collectedItems: [RecommendationItem] = []
+        if let qqSession {
+            let collected = await qqCollectedPlaylists(session: qqSession)
+            diagnostics.append("QQ " + collected.diagnostic)
+            collectedItems += collected.items
+        } else {
+            collectedItems.append(Self.loginPlaceholder(source: .qq, area: "收藏歌单"))
+        }
+        if let neLibrary {
+            diagnostics.append("网易 " + neLibrary.collectedDiagnostic)
+            collectedItems += neLibrary.collectedItems
+        } else {
+            collectedItems.append(Self.loginPlaceholder(source: .netease, area: "收藏歌单"))
+        }
 
         // 收藏歌曲（显示上限 60 项，完整列表放 allSongs 供「全部 >」）
         var likedSongs: [Song] = []
@@ -778,10 +819,9 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         } else {
             likedItems.append(Self.loginPlaceholder(source: .qq, area: "收藏歌曲"))
         }
-        if let neteaseSession {
-            let liked = await neteaseLikedSongs(session: neteaseSession)
-            diagnostics.append("网易 " + liked.diagnostic)
-            likedSongs += liked.songs
+        if let neLibrary {
+            diagnostics.append("网易 " + neLibrary.likedDiagnostic)
+            likedSongs += neLibrary.likedSongs
         } else {
             likedItems.append(Self.loginPlaceholder(source: .netease, area: "收藏歌曲"))
         }
@@ -792,6 +832,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         let sections = [
             RecommendationSection(title: "每日推荐", items: dailyItems),
             RecommendationSection(title: "推荐歌单", items: playlistItems),
+            RecommendationSection(title: "收藏歌单", items: collectedItems),
             RecommendationSection(
                 title: "收藏歌曲", items: likedItems,
                 allSongs: likedSongs.isEmpty ? nil : likedSongs
@@ -964,22 +1005,27 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return (songs, "每日推荐成功：\(songs.count) 首")
     }
 
-    /// 网易推荐歌单（免登录）。
+    /// 网易推荐歌单（需登录）。
     /// v25（审计 E）：列表改直连官方 EAPI
     /// /api/v1/discovery/recommend/resource（安卓网关同款），不再经
     /// 中继 ncm/personalized——中继 500 后首页根本渲染不出网易歌单
     /// 条目，「点不动」的真死点在这里（点击链路与详情直连本身没
     /// 问题，审计 E 已实测）。响应条目在 data（兼容 result）数组里，
     /// 字段 id/name/copywriter/playcount 与旧 personalized 同名族。
+    /// v26（审计 §3/E2）：v25 写死 session: nil 是错的——该接口按
+    /// 设计要登录（游客同构造实测回 code=301「未登录」，无 data），
+    /// 不是解析错。改透传当前网易会话（与 neteaseDailySongs 同款）；
+    /// 未登录由 homeFeed 给占位，不再走到这里报失败。
     private func neteaseRecommendedPlaylists(
+        session: MusicSession
     ) async -> (items: [RecommendationItem], diagnostic: String) {
         guard let json = await neteaseEAPIJSON(
             apiPath: "/api/v1/discovery/recommend/resource",
-            payload: [:], session: nil
+            payload: [:], session: session
         ), (json["code"] as? Int) == 200,
            let result = (json["data"] as? [[String: Any]])
             ?? (json["result"] as? [[String: Any]]) else {
-            return ([], "推荐歌单失败：直连未返回数据")
+            return ([], "推荐歌单失败：直连未返回数据（会话可能已失效）")
         }
         let items = result.compactMap { entry -> RecommendationItem? in
             var id: String?
@@ -998,36 +1044,135 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return (items, "推荐歌单成功：\(items.count) 个")
     }
 
-    /// 网易我喜欢（需登录）。
-    /// v25（审计 F.2）：改直连官方 EAPI——/api/user/playlist 取用户
-    /// 歌单第一张（惯例即「我喜欢的音乐」），再 /api/v6/playlist/detail
-    /// （带会话版）拉歌；不再经中继 ncm/user/playlist +
-    /// ncm/playlist/detail（中继数据库故障 500）。会话 Cookie 由
-    /// neteaseEAPIJSON 并入 header，与安卓网关同构。
-    private func neteaseLikedSongs(
+    /// v26（审计 §4.2）：拉一次 /api/user/playlist 全量列表，原始
+    /// 条目数组交回调用方复用——我喜欢取第一张、收藏歌单按
+    /// subscribed 过滤，零额外请求。失败返回 nil + 原因（不带
+    /// 业务前缀，调用方按各自区名拼诊断）。
+    private func neteaseUserPlaylists(
         session: MusicSession
-    ) async -> (songs: [Song], diagnostic: String) {
+    ) async -> (playlists: [[String: Any]]?, failure: String) {
         let uid = session.accountID
         guard !uid.isEmpty, uid != "netease" else {
-            return ([], "我喜欢失败：会话缺少用户 id，请重新登录网易云")
+            return (nil, "会话缺少用户 id，请重新登录网易云")
         }
         guard let listJSON = await neteaseEAPIJSON(
             apiPath: "/api/user/playlist",
             payload: ["uid": uid, "limit": 1000, "offset": 0],
             session: session
         ), (listJSON["code"] as? Int) == 200,
-           let playlists = listJSON["playlist"] as? [[String: Any]],
-           let first = playlists.first,
-           let playlistID = (first["id"] as? Int).map(String.init)
-            ?? (first["id"] as? String) else {
-            return ([], "我喜欢失败：未取到用户歌单（会话可能已失效）")
+           let playlists = listJSON["playlist"] as? [[String: Any]] else {
+            return (nil, "未取到用户歌单（会话可能已失效）")
+        }
+        return (playlists, "")
+    }
+
+    /// v26（审计 §4.2）：网易音乐库一次取回——同一份
+    /// /api/user/playlist 响应同时产出我喜欢（第一张歌单拉详情，
+    /// 即原 neteaseLikedSongs 逻辑）与收藏歌单（subscribed == true
+    /// 过滤；第一张「我喜欢」subscribed=false，不会误入），供
+    /// homeFeed 的「收藏歌单」「收藏歌曲」两区复用。
+    /// v25（审计 F.2）背景：读路已直连官方 EAPI（会话 Cookie 由
+    /// neteaseEAPIJSON 并入 header，与安卓网关同构），不再经中继。
+    private func neteaseLibrary(
+        session: MusicSession
+    ) async -> (likedSongs: [Song], likedDiagnostic: String,
+                collectedItems: [RecommendationItem], collectedDiagnostic: String) {
+        let (playlists, listFailure) = await neteaseUserPlaylists(session: session)
+        guard let playlists else {
+            return ([], "我喜欢失败：\(listFailure)",
+                    [], "收藏歌单失败：\(listFailure)")
+        }
+        let collected = playlists.compactMap { entry -> RecommendationItem? in
+            let subscribed = (entry["subscribed"] as? Bool)
+                ?? ((entry["subscribed"] as? Int) == 1)
+            guard subscribed else { return nil }
+            var id: String?
+            if let value = entry["id"] as? Int { id = String(value) }
+            else if let value = entry["id"] as? String { id = value }
+            let title = (entry["name"] as? String) ?? ""
+            guard let id, !title.isEmpty else { return nil }
+            let count = entry["trackCount"] as? Int
+            return RecommendationItem(
+                title: title,
+                subtitle: count.map { "\($0) 首" },
+                song: nil, keyword: nil,
+                playlist: PlaylistRef(source: .netease, id: id, title: title)
+            )
+        }
+        let collectedDiagnostic = "收藏歌单成功：\(collected.count) 个"
+        guard let first = playlists.first,
+              let playlistID = (first["id"] as? Int).map(String.init)
+                ?? (first["id"] as? String) else {
+            return ([], "我喜欢失败：未取到用户歌单（会话可能已失效）",
+                    collected, collectedDiagnostic)
         }
         guard let songs = await neteaseEAPIPlaylistSongs(
             id: playlistID, session: session
         ) else {
-            return ([], "我喜欢失败：歌单详情未返回数据")
+            return ([], "我喜欢失败：歌单详情未返回数据",
+                    collected, collectedDiagnostic)
         }
-        return (songs, "我喜欢成功：\(songs.count) 首")
+        return (songs, "我喜欢成功：\(songs.count) 首",
+                collected, collectedDiagnostic)
+    }
+
+    /// v26（审计 §4.1）：QQ 收藏歌单——收藏专用口
+    /// music.musicasset.PlaylistFavRead / CgiGetPlaylistFavInfo
+    /// （安卓 userPlaylists 实证），param {uin: encryptUin, offset,
+    /// size}；条目在 v_playlist（兼容 playlist/playlists），字段
+    /// tid/id、title/name、songnum/songNum。分页同 offset/size
+    /// 语义，size=100 一页为主，条数/total 判尽。
+    private func qqCollectedPlaylists(
+        session: MusicSession
+    ) async -> (items: [RecommendationItem], diagnostic: String) {
+        guard let encryptUin = session.qqEncryptUin, !encryptUin.isEmpty else {
+            return ([], "收藏歌单失败：会话缺少加密账号标识（encryptUin），请退出 QQ 后重新扫码登录")
+        }
+        let size = 100
+        var items: [RecommendationItem] = []
+        var offset = 0
+        for _ in 0..<10 {
+            let result = await qqCGICall(
+                module: "music.musicasset.PlaylistFavRead",
+                method: "CgiGetPlaylistFavInfo",
+                param: ["uin": encryptUin, "offset": offset, "size": size],
+                session: session
+            )
+            guard let data = result.data else {
+                if items.isEmpty {
+                    return ([], "收藏歌单失败：\(result.failure ?? "未知原因")")
+                }
+                break
+            }
+            var rawList: [[String: Any]] = []
+            for key in ["v_playlist", "playlist", "playlists"] {
+                if let arr = data[key] as? [[String: Any]] { rawList = arr; break }
+            }
+            let pageItems = rawList.compactMap { entry -> RecommendationItem? in
+                var id: String?
+                for key in ["tid", "id", "dissid"] {
+                    if let value = entry[key] as? String, !value.isEmpty { id = value; break }
+                    if let value = entry[key] as? Int, value > 0 { id = String(value); break }
+                }
+                let title = (entry["title"] as? String) ?? (entry["name"] as? String) ?? ""
+                guard let id, !title.isEmpty else { return nil }
+                let count = (entry["songnum"] as? Int) ?? (entry["songNum"] as? Int)
+                return RecommendationItem(
+                    title: title,
+                    subtitle: count.map { "\($0) 首" },
+                    song: nil, keyword: nil,
+                    playlist: PlaylistRef(source: .qq, id: id, title: title)
+                )
+            }
+            items += pageItems
+            offset += rawList.count
+            let total = (data["total"] as? Int)
+                ?? (data["total_num"] as? Int)
+                ?? (data["totalPlaylistNum"] as? Int)
+            if rawList.isEmpty || rawList.count < size { break }
+            if let total, offset >= total { break }
+        }
+        return (items, "收藏歌单成功：\(items.count) 个")
     }
 
     /// 每日推荐（安卓 dailySongs）：先 RecommendFeed 取每日歌单卡的 dissid，
