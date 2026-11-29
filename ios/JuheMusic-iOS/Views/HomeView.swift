@@ -14,6 +14,14 @@ struct HomeView: View {
     @State private var selectedRecommendationSong: Song?
     /// v22：歌单页路由（每日推荐 / 我喜欢整区打开 PlaylistDetailView）。
     @State private var playlistRoute: PlaylistRoute?
+    /// v28（用户 11-29 11:32 追加）：英雄区「推荐」按钮的浮窗开关——
+    /// 每日推荐 / 推荐歌单从首页正文撤出、收进这个浮窗（与安卓
+    /// HomeRecommendations 浮层同构），数据与点按行为复用现有实现。
+    @State private var showRecommendations = false
+    /// v28（用户 11-29 11:37 追加）：首页收藏列表「定位正在播放」的
+    /// 高亮行下标与未找到时的小字提示。
+    @State private var highlightedFavoriteIndex: Int?
+    @State private var favoriteLocateHint: String?
     /// v17：搜索框聚焦状态——聚焦中（或有关键词）时在搜索框右侧显示“取消”。
     @FocusState private var searchFocused: Bool
 
@@ -39,11 +47,16 @@ struct HomeView: View {
                 .navigationDestination(item: $playlistRoute) { route in
                     PlaylistDetailView(title: route.title, songs: route.songs)
                 }
+                // v28：推荐浮窗（每日推荐 + 推荐歌单），自带导航栈，
+                // 浮窗内点歌单卡也能进歌单页。
+                .sheet(isPresented: $showRecommendations) {
+                    RecommendationsSheetView(viewModel: viewModel)
+                }
         }
     }
 
     private var content: some View {
-        // v27：ScrollViewReader 供英雄区「推荐」按钮滚到每日推荐区锚点。
+        // v28：ScrollViewReader 供收藏列表「定位正在播放」滚动用。
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
@@ -66,6 +79,11 @@ struct HomeView: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
+            // v28：下拉刷新 = 显式强制刷新（绕过 10 分钟缓存 TTL）；
+            // 平时切后台回来走缓存、不无条件重拉（用户 11-29 11:39）。
+            .refreshable {
+                await viewModel.loadRecommendations(force: true)
+            }
         }
     }
 
@@ -142,90 +160,40 @@ struct HomeView: View {
     // MARK: - 推荐
 
     /// v27（用户 11-29 11:12 指令）：首页按安卓版截图重排——搜索框下
-    /// 先副标题、「全部喜欢」英雄区、收藏歌曲直列（前 20 首），其下
-    /// 依次是每日推荐 / 推荐歌单 / 收藏歌单，诊断行仍在最底部。
-    /// 数据仍全部来自 RecommendationsService.sections（顺序由
-    /// homeFeed 定版），这里只做呈现重排：把「收藏歌曲」区从
-    /// ForEach 里摘出来单独渲染成直列，其余区保持原渲染不变。
+    /// 先副标题、「全部喜欢」英雄区、收藏歌曲直列，诊断行在最底部。
+    /// v28（用户 11-29 11:32/11:33 两次追加纠正）：每日推荐 / 推荐歌单
+    /// 从正文撤出、收进英雄区「推荐」按钮的浮窗（RecommendationsSheetView）；
+    /// 「收藏歌单」分区整个取消（首页不再有此分区）；收藏歌曲是三平台
+    /// 按收藏时间交错合并的单一列表（新收藏在前，homeFeed 合并，
+    /// 对标安卓 FavoriteTime），不按平台分组。正文只剩：副标题 →
+    /// 英雄区 → 合并收藏直列 → 诊断行。无收藏区时（本地兜底）其余区
+    /// 原样渲染（快捷搜索）。
     private func recommendationsSection(proxy: ScrollViewProxy) -> some View {
         let service = viewModel.recommendationsService
         let favoritesSection = service.sections.first { $0.title == "收藏歌曲" }
         let favorites = favoritesSection?.allSongs
             ?? favoritesSection?.items.compactMap { $0.song } ?? []
-        let otherSections = service.sections.filter { $0.title != "收藏歌曲" }
         return VStack(alignment: .leading, spacing: 20) {
             // 安卓版页眉副标题（大标题「聚合音乐」已在导航栏，不重复）。
             Text("你的音乐，都在这里")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             if service.isLoading && service.sections.isEmpty {
-                ProgressView("加载推荐…")
+                ProgressView("加载中…")
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.top, 40)
             }
             if let favoritesSection {
-                favoritesHero(songs: favorites, proxy: proxy)
-                favoritesListBlock(section: favoritesSection, songs: favorites)
-            }
-            ForEach(otherSections) { section in
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text(section.title)
-                            .font(.headline)
-                        Spacer()
-                        // v22：整区有歌时给「全部 >」入口打开歌单页。
-                        // v23：收藏歌曲区显示有上限，「全部 >」用完整列表。
-                        let sectionSongs = section.allSongs
-                            ?? section.items.compactMap { $0.song }
-                        if !sectionSongs.isEmpty {
-                            Button {
-                                playlistRoute = PlaylistRoute(
-                                    title: section.title, songs: sectionSongs
-                                )
-                            } label: {
-                                HStack(spacing: 2) {
-                                    Text("全部")
-                                    Image(systemName: "chevron.right")
-                                }
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    if horizontalSizeClass == .regular {
-                        LazyVGrid(
-                            columns: [GridItem(.adaptive(minimum: 160), spacing: 12)],
-                            spacing: 12
-                        ) {
-                            ForEach(section.items) { item in
-                                RecommendationCard(item: item) {
-                                    handleRecommendationTap(item, in: section)
-                                }
-                            }
-                        }
-                    } else {
-                        AdaptiveRecommendationRow(items: section.items) {
-                            handleRecommendationTap($0, in: section)
-                        }
-                    }
-                }
-                // v27：英雄区「推荐」按钮的滚动锚点。
-                .id("home-section-\(section.title)")
-                // v25（审计 E）：歌单拉空提示就地显示在被点的
-                // 「推荐歌单」分区正下方——用户点卡片时视线就在这里。
-                // v24 把它放在整页最底部（所有分区与诊断行之下），
-                // 实际等于不可见。
-                // v26（审计 §4.3）：「收藏歌单」新区同样是歌单项、
-                // 同走 fetchPlaylistSongs，拉空提示一并覆盖。
-                if section.title == "推荐歌单" || section.title == "收藏歌单",
-                   let notice = viewModel.playlistNotice {
-                    Text(notice)
-                        .font(.footnote)
-                        .foregroundStyle(.orange)
+                favoritesHero(songs: favorites)
+                favoritesListBlock(
+                    section: favoritesSection, songs: favorites, proxy: proxy
+                )
+            } else {
+                ForEach(service.sections) { section in
+                    sectionBlock(section)
                 }
             }
-            // v21 诊断：QQ 每日推荐/我喜欢的逐项成败（含服务端 code）小字显示，
+            // v21 诊断：各平台逐项成败（含服务端 code）小字显示，
             // 失败时截图这一行就能定位，不再静默兜底。
             if let diagnostic = viewModel.recommendationsService.lastDiagnostic {
                 Text(diagnostic)
@@ -235,12 +203,67 @@ struct HomeView: View {
         }
     }
 
+    /// 通用分区渲染（卡片网格 / 横向芯片行 + 「全部 >」+ 拉空提示）：
+    /// v28 起正文只在本地兜底时用它；推荐浮窗的推荐歌单区同款渲染
+    /// 在 RecommendationsSheetView 内（点按走浮窗自己的路由）。
+    private func sectionBlock(_ section: RecommendationSection) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(section.title)
+                    .font(.headline)
+                Spacer()
+                // v22：整区有歌时给「全部 >」入口打开歌单页。
+                let sectionSongs = section.allSongs
+                    ?? section.items.compactMap { $0.song }
+                if !sectionSongs.isEmpty {
+                    Button {
+                        playlistRoute = PlaylistRoute(
+                            title: section.title, songs: sectionSongs
+                        )
+                    } label: {
+                        HStack(spacing: 2) {
+                            Text("全部")
+                            Image(systemName: "chevron.right")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            if horizontalSizeClass == .regular {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 160), spacing: 12)],
+                    spacing: 12
+                ) {
+                    ForEach(section.items) { item in
+                        RecommendationCard(item: item) {
+                            handleRecommendationTap(item, in: section)
+                        }
+                    }
+                }
+            } else {
+                AdaptiveRecommendationRow(items: section.items) {
+                    handleRecommendationTap($0, in: section)
+                }
+            }
+            // v25（审计 E）：歌单拉空提示就地显示在被点分区正下方。
+            if section.title == "推荐歌单",
+               let notice = viewModel.playlistNotice {
+                Text(notice)
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+
     /// v27：收藏英雄区，镜像安卓版「全部喜欢」——caps 小标签、大标题、
-    /// 总数、双平台分项、动作行（播放全部 / 搜索 / 推荐）。
-    /// iOS 只有网易 + QQ 两个源（Song.swift 定版，无汽水），分项只写两项。
-    private func favoritesHero(songs: [Song], proxy: ScrollViewProxy) -> some View {
+    /// 总数、平台分项、动作行（播放全部 / 搜索 / 推荐）。
+    /// v28：汽水接通后分项变三项（网易云 / QQ音乐 / 汽水）。
+    private func favoritesHero(songs: [Song]) -> some View {
         let neteaseCount = songs.filter { $0.source == .netease }.count
         let qqCount = songs.filter { $0.source == .qq }.count
+        let qishuiCount = songs.filter { $0.source == .qishui }.count
         return VStack(alignment: .leading, spacing: 8) {
             Text("YOUR FAVORITES")
                 .font(.caption)
@@ -253,7 +276,7 @@ struct HomeView: View {
             Text("\(songs.count) 首歌曲")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            Text("网易云：\(neteaseCount) 首 · QQ音乐：\(qqCount) 首")
+            Text("网易云：\(neteaseCount) 首 · QQ音乐：\(qqCount) 首 · 汽水：\(qishuiCount) 首")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack(spacing: 10) {
@@ -273,11 +296,11 @@ struct HomeView: View {
                 }
                 .buttonStyle(.bordered)
 
-                // 「推荐」：滚到每日推荐区锚点。
+                // 「推荐」：v28 改开浮窗（每日推荐 + 推荐歌单收进
+                // RecommendationsSheetView），不再滚锚点——两区已
+                // 从首页正文撤出（用户 11-29 11:32 追加要求）。
                 Button {
-                    withAnimation {
-                        proxy.scrollTo("home-section-每日推荐", anchor: .top)
-                    }
+                    showRecommendations = true
                 } label: {
                     Label("推荐", systemImage: "sparkles")
                 }
@@ -290,8 +313,12 @@ struct HomeView: View {
     /// v27：收藏歌曲直列——分区头（标题 + 「全部 >」，与其它区一致，
     /// 打开完整收藏页）+ 未登录占位行（原样保留）+ 前 20 首歌行。
     /// 点行以合并收藏为队列、从该首开始播（与歌单页点行一致）。
+    /// v28：列表上方工具行加「定位正在播放」——按 source+id 在完整
+    /// 合并列表里找当前曲：在首页直列范围内（前 20 首）就滚动到
+    /// 该行并短暂高亮；收藏了但排在 20 首之外、或根本不在收藏里，
+    /// 都给小字提示，不无反应。
     private func favoritesListBlock(
-        section: RecommendationSection, songs: [Song]
+        section: RecommendationSection, songs: [Song], proxy: ScrollViewProxy
     ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -314,6 +341,23 @@ struct HomeView: View {
                     .buttonStyle(.plain)
                 }
             }
+            // v28 工具行：定位正在播放 + 未找到提示。
+            HStack(spacing: 10) {
+                Button {
+                    locateCurrentFavorite(songs: songs, proxy: proxy)
+                } label: {
+                    Label("定位正在播放", systemImage: "scope")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .disabled(songs.isEmpty)
+                if let favoriteLocateHint {
+                    Text(favoriteLocateHint)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                Spacer()
+            }
             ForEach(section.items.filter { $0.isPlaceholder }) { item in
                 Text(item.title)
                     .font(.subheadline)
@@ -326,7 +370,46 @@ struct HomeView: View {
                 ) {
                     Task { await playback.playQueue(songs, startingAt: pair.offset) }
                 }
+                .id(pair.offset)
+                .background(
+                    highlightedFavoriteIndex == pair.offset
+                        ? Color.accentColor.opacity(0.18)
+                        : Color.clear
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10))
             }
+        }
+    }
+
+    /// 首页收藏列表的定位逻辑（v28）：当前曲按 source+id 匹配。
+    private func locateCurrentFavorite(songs: [Song], proxy: ScrollViewProxy) {
+        guard let current = playback.currentSong,
+              let index = songs.firstIndex(where: {
+                  $0.source == current.source && $0.id == current.id
+              }) else {
+            showFavoriteLocateHint("当前歌曲不在收藏列表")
+            return
+        }
+        guard index < 20 else {
+            showFavoriteLocateHint("当前歌曲在收藏里，点「全部」打开完整列表定位")
+            return
+        }
+        favoriteLocateHint = nil
+        withAnimation {
+            proxy.scrollTo(index, anchor: .center)
+        }
+        highlightedFavoriteIndex = index
+        Task {
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            if highlightedFavoriteIndex == index { highlightedFavoriteIndex = nil }
+        }
+    }
+
+    private func showFavoriteLocateHint(_ text: String) {
+        favoriteLocateHint = text
+        Task {
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            if favoriteLocateHint == text { favoriteLocateHint = nil }
         }
     }
 
@@ -362,6 +445,144 @@ struct HomeView: View {
     }
 }
 
+/// v28（用户 11-29 11:32 追加）：推荐浮窗——每日推荐 + 推荐歌单从
+/// 首页正文撤出后收进这里（与安卓 HomeRecommendations 浮层同构）。
+/// 数据线复用 RecommendationsService.sections（经 HomeViewModel 转发
+/// 变更通知，加载完成浮窗内也会刷新）；点按行为与原正文一致：
+/// 每日推荐点行直接播放（整区歌曲为队列）、区头「全部 >」打开整区
+/// 歌单页；推荐歌单点卡现拉歌曲进歌单页，拉空提示就地显示。
+/// 浮窗自带 NavigationStack，歌单页在浮窗内推进，不干扰首页路由。
+struct RecommendationsSheetView: View {
+    @ObservedObject var viewModel: HomeViewModel
+    @EnvironmentObject private var playback: PlaybackService
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var sheetRoute: PlaylistRoute?
+
+    private var dailySection: RecommendationSection? {
+        viewModel.recommendationsService.sections.first { $0.title == "每日推荐" }
+    }
+
+    private var playlistSection: RecommendationSection? {
+        viewModel.recommendationsService.sections.first { $0.title == "推荐歌单" }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if viewModel.recommendationsService.isLoading,
+                       dailySection == nil, playlistSection == nil {
+                        ProgressView("加载推荐…")
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.top, 40)
+                    }
+                    if let dailySection {
+                        dailyBlock(dailySection)
+                    }
+                    if let playlistSection {
+                        playlistsBlock(playlistSection)
+                    }
+                    if dailySection == nil, playlistSection == nil,
+                       !viewModel.recommendationsService.isLoading {
+                        Text("暂时没有推荐内容")
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.top, 40)
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle("推荐")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .navigationDestination(item: $sheetRoute) { route in
+                PlaylistDetailView(title: route.title, songs: route.songs)
+            }
+        }
+    }
+
+    /// 每日推荐：歌曲行直列（点行播放）+ 区头「全部 >」（原入口行为）。
+    private func dailyBlock(_ section: RecommendationSection) -> some View {
+        let songs = section.allSongs ?? section.items.compactMap { $0.song }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(section.title)
+                    .font(.headline)
+                Spacer()
+                if !songs.isEmpty {
+                    Button {
+                        sheetRoute = PlaylistRoute(title: section.title, songs: songs)
+                    } label: {
+                        HStack(spacing: 2) {
+                            Text("全部")
+                            Image(systemName: "chevron.right")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            ForEach(section.items.filter { $0.isPlaceholder }) { item in
+                Text(item.title)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(Array(songs.enumerated()), id: \.element.id) { pair in
+                SongRow(song: pair.element, isPlaying: playback.currentSong == pair.element) {
+                    Task { await playback.playQueue(songs, startingAt: pair.offset) }
+                }
+            }
+        }
+    }
+
+    /// 推荐歌单：卡片（宽屏网格 / 窄屏横向行，与原正文同款渲染），
+    /// 点卡现拉歌曲进歌单页；拉空提示就地显示在本区下方。
+    private func playlistsBlock(_ section: RecommendationSection) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(section.title)
+                .font(.headline)
+            if horizontalSizeClass == .regular {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 160), spacing: 12)],
+                    spacing: 12
+                ) {
+                    ForEach(section.items) { item in
+                        RecommendationCard(item: item) {
+                            handlePlaylistTap(item)
+                        }
+                    }
+                }
+            } else {
+                AdaptiveRecommendationRow(items: section.items) {
+                    handlePlaylistTap($0)
+                }
+            }
+            if let notice = viewModel.playlistNotice {
+                Text(notice)
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private func handlePlaylistTap(_ item: RecommendationItem) {
+        if item.isPlaceholder { return }
+        guard let ref = item.playlist else { return }
+        Task {
+            let songs = await viewModel.fetchPlaylistSongs(ref)
+            if !songs.isEmpty {
+                sheetRoute = PlaylistRoute(title: ref.title, songs: songs)
+            }
+        }
+    }
+}
+
 /// v22：歌单页路由参数（每日推荐 / 我喜欢整区共用一页）。
 struct PlaylistRoute: Hashable {
     var title: String
@@ -376,6 +597,9 @@ struct PlaylistDetailView: View {
     var title: String
     var songs: [Song]
     @EnvironmentObject private var playback: PlaybackService
+    /// v28：「定位正在播放」的高亮行与未找到提示（短暂显示）。
+    @State private var highlightedIndex: Int?
+    @State private var locateHint: String?
 
     private var totalDuration: TimeInterval {
         songs.reduce(0) { $0 + $1.duration }
@@ -396,16 +620,25 @@ struct PlaylistDetailView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            playAllHeader
-            Divider()
-            List {
-                ForEach(Array(songs.enumerated()), id: \.element.id) { pair in
-                    let song = pair.element
-                    let isCurrent = playback.currentSong == song
-                    Button {
-                        Task { await playback.playQueue(songs, startingAt: pair.offset) }
-                    } label: {
+        ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                playAllHeader(proxy: proxy)
+                if let locateHint {
+                    Text(locateHint)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                }
+                Divider()
+                List {
+                    ForEach(Array(songs.enumerated()), id: \.element.id) { pair in
+                        let song = pair.element
+                        let isCurrent = playback.currentSong == song
+                        Button {
+                            Task { await playback.playQueue(songs, startingAt: pair.offset) }
+                        } label: {
                         HStack(spacing: 12) {
                             AsyncImage(url: song.coverURL) { phase in
                                 switch phase {
@@ -437,15 +670,22 @@ struct PlaylistDetailView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .id(pair.offset)
+                    .listRowBackground(
+                        highlightedIndex == pair.offset
+                            ? Color.accentColor.opacity(0.22)
+                            : Color.clear
+                    )
+                    }
                 }
+                .listStyle(.plain)
             }
-            .listStyle(.plain)
         }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    private var playAllHeader: some View {
+    private func playAllHeader(proxy: ScrollViewProxy) -> some View {
         HStack(spacing: 14) {
             Button {
                 Task { await playback.playQueue(songs, startingAt: 0) }
@@ -467,9 +707,42 @@ struct PlaylistDetailView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            // v28：「定位正在播放」——按 source+id 找当前曲，滚动到
+            // 该行并短暂高亮；不在本页列表里给小字提示，不无反应。
+            Button {
+                locateCurrent(proxy: proxy)
+            } label: {
+                Label("定位正在播放", systemImage: "scope")
+                    .font(.caption)
+            }
+            .buttonStyle(.bordered)
+            .disabled(songs.isEmpty)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+    }
+
+    private func locateCurrent(proxy: ScrollViewProxy) {
+        guard let current = playback.currentSong,
+              let index = songs.firstIndex(where: {
+                  $0.source == current.source && $0.id == current.id
+              }) else {
+            locateHint = "当前歌曲不在此列表"
+            Task {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                locateHint = nil
+            }
+            return
+        }
+        locateHint = nil
+        withAnimation {
+            proxy.scrollTo(index, anchor: .center)
+        }
+        highlightedIndex = index
+        Task {
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            if highlightedIndex == index { highlightedIndex = nil }
+        }
     }
 
     /// 参考图行副标题格式：歌手 - 专辑（无专辑时只显示歌手）。
