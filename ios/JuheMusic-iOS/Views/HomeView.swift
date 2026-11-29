@@ -61,8 +61,9 @@ struct HomeView: View {
                     viewModel.recommendationsService
                         .reconcileFavorites(withLikes: newLikes)
                 }
-                // v43（ITEM W2）：前台重验两路触发（同一 60 秒闸，
-                // 见 RecommendationsService.revalidateFavoritesIfStale）：
+                // v43（ITEM W2）立、v44 订正：前台重验两路触发（每次
+                // 都触发、仅 5 秒合并窗，见 RecommendationsService
+                // .revalidateFavoritesIfStale）：
                 // ① App 从原平台切回前台；② 在聚合内从别的标签切回
                 // 首页。用户在原平台取消收藏后切回来，列表在短阈值
                 // 外自动对齐，不用重启、不用下拉。
