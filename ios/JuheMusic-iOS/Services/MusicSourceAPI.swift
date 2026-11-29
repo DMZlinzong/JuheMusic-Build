@@ -1310,7 +1310,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     private static func qishuiFailureDiagnostic(_ error: Error, area: String) -> String {
         if let qishuiError = error as? QishuiError {
             switch qishuiError {
-            case .loginExpired, .tokenExchangeFailed:
+            case .loginExpired(_), .tokenExchangeFailed:
                 return "\(area)：登录已过期，请重新扫码"
             // v34：accessTokenInvalid 经 platform() 重试后一般不会
             // 逃出来；万一逃出，按过期口径提示（不静默吞成 0）。
