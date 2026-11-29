@@ -1848,6 +1848,42 @@ final class LoginService: NSObject, ObservableObject {
         await MainActor.run { self.state = .success }
     }
 
+    /// v33：官网页登录的收割入口（NeteaseWebLoginView 调用）。网页里
+    /// 登录成功后，WKWebView 的 cookie 存储里会出现 MUSIC_U——把整批
+    /// 163.com cookie 并入 v29 持久罐，再走既有 account/get 校验
+    /// （neteaseFetchAccountProfile，WEAPI /api/w/nuser/account/get），
+    /// 拿到 profile 就复用 neteaseFinishLogin 落盘，与 QR-803 成功
+    /// 完全同一套状态（首页收藏/歌单/播放随之解锁）。App 只收 cookie
+    /// 结果，网页里输入的账号密码验证码一概不经手。成败都记一条
+    /// 路径记录（只记 MUSIC_U 有/无与校验结果，绝不记值）。
+    func neteaseAcceptWebLoginCookies(_ harvested: [String: String]) {
+        NeteaseCookieJar.merge(harvested)
+        guard let musicU = harvested["MUSIC_U"], !musicU.isEmpty else {
+            Task { await self.recordNeteaseAttempt("官网页登录 凭证已收割 MUSIC_U 无 → 未完成登录") }
+            return
+        }
+        // 已提交到这条路：停掉扫码轮询，免得它随后把状态覆盖掉。
+        let previous = pollTask
+        pollTask = nil
+        previous?.cancel()
+        pollTask = Task {
+            await previous?.value
+            if Task.isCancelled { return }
+            let fetched = await self.neteaseFetchAccountProfile()
+            if let fetched, let uid = fetched.uid, !uid.isEmpty {
+                await self.recordNeteaseAttempt("官网页登录 凭证已收割 MUSIC_U 有 → account/get 成功")
+                await self.neteaseFinishLogin(uid: uid, nickname: fetched.nickname)
+            } else {
+                await self.recordNeteaseAttempt("官网页登录 凭证已收割 MUSIC_U 有 → account/get 失败")
+                await MainActor.run {
+                    self.state = .failed("官网登录凭证校验未通过")
+                    self.statusDetail = "网页里已经登录，但账号校验没过（account/get 没返回账号资料），原因见下方路径记录。可以点「重试」，或换下面的其他路再试。"
+                    self.neteaseShowFallbackChoices = true
+                }
+            }
+        }
+    }
+
 
     // MARK: - 汽水：抖音 OAuth 扫码（v28）
 
