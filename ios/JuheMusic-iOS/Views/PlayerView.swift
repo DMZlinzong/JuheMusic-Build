@@ -71,46 +71,64 @@ struct PlayerView: View {
     var body: some View {
         ZStack {
             backgroundView
-            VStack(spacing: 0) {
-                header
-                // v32（BUG 1）：取址/加载失败的显著提示 — 标题正下方
-                // 橙字 + 图标整行展示，不再只有底部诊断小字（录像里
-                // 失败原因埋在最底部，用户根本看不见）。成功播放时
-                // playbackError 为 nil，本行不存在，版式与 v31 一致。
-                if let playbackError = playback.playbackError {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                        Text(playbackError)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
+            // v34（ITEM 5，系统性修）：内容列宽度改由 GeometryReader
+            // 给定硬宽度（视口宽，宽屏封顶 720），不再由子视图理想
+            // 宽度决定。v31 的歌词行、v32 的标题下错误行先后复发同一
+            // 机制：某个长 Text 的单行理想宽度（数百 pt）经 HStack/VStack
+            // 理想宽度求和把整列撑过屏幕、居中后左右对称溢出（错误文案
+            // 左端被切、控制行两端按钮各悬出半个）。给定硬宽度后，
+            // 任何子视图只能在列宽内换行/截断，不许再参与撑宽。
+            GeometryReader { geo in
+                let columnWidth = min(
+                    geo.size.width,
+                    horizontalSizeClass == .regular ? 720 : .infinity
+                )
+                VStack(spacing: 0) {
+                    header
+                    // v32（BUG 1）：取址/加载失败的显著提示 — 标题正下方
+                    // 橙字 + 图标整行展示，不再只有底部诊断小字（录像里
+                    // 失败原因埋在最底部，用户根本看不见）。成功播放时
+                    // playbackError 为 nil，本行不存在，版式与 v31 一致。
+                    // v34：错误 Text 给 frame(maxWidth:.infinity) 成为
+                    // HStack 内的弹性项——按剩余宽度换行，不按理想宽度
+                    // 撑宽（只加 fixedSize 不够，见文件头定因）。
+                    if let playbackError = playback.playbackError {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                            Text(playbackError)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                        .frame(width: columnWidth - 44, alignment: .leading)
+                        .padding(.top, 10)
                     }
-                    .font(.footnote)
-                    .foregroundStyle(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, 10)
+                    LyricsView(onDarkBackground: true)
+                        .frame(maxHeight: .infinity)
+                    progressSection
+                        .padding(.top, 10)
+                    transportRow
+                        .padding(.top, 14)
+                    if let diagnostic = playback.lastDiagnostic {
+                        Text(diagnostic)
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.55))
+                            .multilineTextAlignment(.center)
+                            // v31：诊断含长地址/长串，强制在列宽内换行，
+                            // 不许按理想宽度把内容列撑出屏幕（见 LyricsView 定因）。
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 12)
+                    }
                 }
-                LyricsView(onDarkBackground: true)
-                    .frame(maxHeight: .infinity)
-                progressSection
-                    .padding(.top, 10)
-                transportRow
-                    .padding(.top, 14)
-                if let diagnostic = playback.lastDiagnostic {
-                    Text(diagnostic)
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.55))
-                        .multilineTextAlignment(.center)
-                        // v31：诊断含长地址/长串，强制在列宽内换行，
-                        // 不许按理想宽度把内容列撑出屏幕（见 LyricsView 定因）。
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 12)
-                }
+                .padding(.horizontal, 22)
+                .padding(.top, 6)
+                .padding(.bottom, 14)
+                .frame(width: columnWidth)
+                .frame(maxWidth: .infinity, alignment: .center)
             }
-            .padding(.horizontal, 22)
-            .padding(.top, 6)
-            .padding(.bottom, 14)
-            .frame(maxWidth: horizontalSizeClass == .regular ? 720 : .infinity)
         }
         .sheet(isPresented: $showQueue) {
             QueueView()
