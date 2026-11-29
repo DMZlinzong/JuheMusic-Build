@@ -213,12 +213,15 @@ final class HomeViewModel: ObservableObject {
             qqSession: sessionStore.session(for: .qq),
             neteaseSession: sessionStore.session(for: .netease),
             qishuiSession: sessionStore.session(for: .qishui),
-            force: force
+            force: force,
+            // v44：force=true 的唯一调用点是首页下拉刷新，诊断戳
+            // 记「手动」；.task 初次加载与登录变化重拉记「自动」。
+            syncSource: force ? "手动" : "自动"
         )
     }
 
-    /// v43（ITEM W2）：前台重验转发——回前台 / 切回首页标签时调，
-    /// 距上次收藏同步超 60 秒才真拉三喜欢槽（闸在服务层）。
+    /// v43（ITEM W2）立、v44 订正：前台重验转发——回前台 / 切回
+    /// 首页标签时每次都调，是否合并由服务层的 5 秒合并窗决定。
     func revalidateFavorites() async {
         await recommendationsService.revalidateFavoritesIfStale(
             api: api,
