@@ -531,7 +531,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             path: apiPath, payload: payload, headerBusiness: [:],
             deviceId: NeteaseDeviceID.current(),
             requestId: "\(Int(Date().timeIntervalSince1970 * 1000))_\(Int.random(in: 1000...9999))",
-            cookies: Self.neteaseCookies(from: session?.credential)
+            cookies: Self.neteaseJarCookies(session: session)
         ) else {
             PlaybackDiagnosticCenter.shared.record("网易云音乐 取址失败：请求构造失败")
             throw SourceError.invalidResponse
@@ -544,8 +544,13 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         request.setValue(NeteaseEAPI.desktopUserAgent, forHTTPHeaderField: "User-Agent")
-        if hasSession, let credential = session?.credential {
-            request.setValue(credential, forHTTPHeaderField: "Cookie")
+        // v29（审计 §3.1）：Cookie 头改带罐+会话的合并值，游客
+        // （无会话）也带罐——此前游客取址一枚 cookie 都不带。
+        let cookieHeader = LoginService.cookieHeader(
+            from: Self.neteaseJarCookies(session: session)
+        )
+        if !cookieHeader.isEmpty {
+            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
         request.httpBody = "params=\(params)".data(using: .utf8)
         let data: Data
@@ -558,6 +563,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
             data = rawData
             http = httpResponse
+            // v29（审计 §3.1）：取址响应同样养罐（每发响应都并入）。
+            NeteaseCookieJar.capture(from: httpResponse)
         } catch let error as SourceError {
             throw error
         } catch {
@@ -620,6 +627,9 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 返回 nil，调用方写诊断，不抛错。
     /// v25 起网易全部读路走这里，不再经中继——中继数据库故障，
     /// 全部 ncm/* 路由一律 HTTP 500（审计 C/F.2 实测）。
+    /// v29（审计 §3.1）：Cookie 组成改走 neteaseJarCookies（持久罐
+    /// 打底 + 会话凭证覆盖），游客（session=nil）同样带罐出门、
+    /// 响应 Set-Cookie 一律并入罐——日常读路即养罐，登录时罐已热。
     private func neteaseEAPIJSON(
         apiPath: String, payload: [String: Any], session: MusicSession?
     ) async -> [String: Any]? {
@@ -628,7 +638,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         guard let url = URL(
             string: "https://interfacepc.music.163.com/eapi" + urlPath
         ) else { return nil }
-        let cookies = Self.neteaseCookies(from: session?.credential)
+        let cookies = Self.neteaseJarCookies(session: session)
         guard let params = NeteaseEAPI.params(
             path: apiPath, payload: payload, headerBusiness: [:],
             deviceId: NeteaseDeviceID.current(),
@@ -641,16 +651,32 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         request.setValue(NeteaseEAPI.desktopUserAgent, forHTTPHeaderField: "User-Agent")
-        if let credential = session?.credential, !credential.isEmpty {
-            request.setValue(credential, forHTTPHeaderField: "Cookie")
+        let cookieHeader = LoginService.cookieHeader(from: cookies)
+        if !cookieHeader.isEmpty {
+            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
         request.httpBody = "params=\(params)".data(using: .utf8)
         // 注意：参数 session 是 MusicSession?，发请求必须走 self.session
         // （URLSession 属性），写错会编不过。
         guard let (data, response) = try? await self.session.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode) else { return nil }
+              let http = response as? HTTPURLResponse else { return nil }
+        // v29（审计 §3.1）：每发响应都并入持久罐（不限状态码，与
+        // 安卓 transport 的 updateCookies 同款），游客调用也养罐。
+        NeteaseCookieJar.capture(from: http)
+        guard (200..<300).contains(http.statusCode) else { return nil }
         return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    /// v29（审计 §3.1）：网易请求的 Cookie 组成 = NeteaseCookieJar
+    /// 持久罐打底 + 会话凭证覆盖（登录态是权威值，盖掉罐里同名旧
+    /// 值）。游客（session=nil）只带罐——与安卓 gateway 的 session
+    /// 罐同构：罐里既有平时浏览攒的，也有登录后回写的 MUSIC_U。
+    private static func neteaseJarCookies(session: MusicSession?) -> [String: String] {
+        var cookies = NeteaseCookieJar.all()
+        for (name, value) in neteaseCookies(from: session?.credential) {
+            cookies[name] = value
+        }
+        return cookies
     }
 
     /// 会话 Cookie 串 → 字典（并入 EAPI header 用；值里含 "=" 时保留
