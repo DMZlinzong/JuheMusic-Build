@@ -104,7 +104,9 @@ final class HomeViewModel: ObservableObject {
                     group.addTask {
                         do {
                             return (source, .success(
-                                try await api.search(keyword: keyword, source: source)
+                                try await Self.searchWithTimeout(
+                                    api: api, keyword: keyword, source: source
+                                )
                             ))
                         } catch {
                             return (source, .failure(error))
@@ -131,6 +133,29 @@ final class HomeViewModel: ObservableObject {
                     }
                 }
             }
+        }
+    }
+
+    /// v34（ITEM 3）：单源搜索硬超时 20 秒——真实搜索与定时器赛跑，
+    /// 先到者赢；超时以「搜索超时」错误落地该组。网易组真机实证过
+    /// 永远停在「搜索中…」（请求无超时被挂住），自此任何一源都
+    /// 不许无限转圈：要么出结果，要么在组内显示原因小字。
+    private static func searchWithTimeout(
+        api: MusicSourceAPI, keyword: String, source: MusicSource
+    ) async throws -> [Song] {
+        try await withThrowingTaskGroup(of: [Song].self) { group in
+            group.addTask {
+                try await api.search(keyword: keyword, source: source)
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: 20_000_000_000)
+                throw SourceError.network(NSError(
+                    domain: "JuheMusic.searchTimeout", code: -1001,
+                    userInfo: [NSLocalizedDescriptionKey: "搜索超时，请稍后重试"]
+                ))
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
         }
     }
 
