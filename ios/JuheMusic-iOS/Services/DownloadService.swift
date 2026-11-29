@@ -235,6 +235,51 @@ final class DownloadService: ObservableObject {
         loadRegistry()[baseName]
     }
 
+    /// 从登记表摘掉一首（删空时直接删索引文件，loadRegistry 自然返回空）。
+    private static func unregisterDownloadedSong(baseName: String) {
+        var registry = loadRegistry()
+        guard registry.removeValue(forKey: baseName) != nil else { return }
+        if registry.isEmpty {
+            try? FileManager.default.removeItem(at: registryURL)
+        } else if let data = try? JSONEncoder().encode(registry) {
+            try? data.write(to: registryURL, options: .atomic)
+        }
+    }
+
+    // MARK: - 删除（v41）
+
+    /// 删除一首歌的全部本地文件：音频 + 同名封面/歌词（凡文件名基名
+    /// 相同者一并删），并摘掉下载登记。文件不存在不报错。
+    /// 返回实际删掉的文件数。
+    @discardableResult
+    func deleteDownload(baseName: String) -> Int {
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: Self.downloadsDirectory, includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        var removed = 0
+        for url in urls where url.lastPathComponent != Self.registryFileName
+            && url.deletingPathExtension().lastPathComponent == baseName {
+            if (try? FileManager.default.removeItem(at: url)) != nil {
+                removed += 1
+            }
+        }
+        Self.unregisterDownloadedSong(baseName: baseName)
+        return removed
+    }
+
+    /// 全部删除：清掉下载目录内所有下载文件，登记表整体删除。
+    func deleteAllDownloads() {
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: Self.downloadsDirectory, includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        for url in urls where url.lastPathComponent != Self.registryFileName {
+            try? FileManager.default.removeItem(at: url)
+        }
+        try? FileManager.default.removeItem(at: Self.registryURL)
+    }
+
     /// 已下载的文件列表（下载页展示用）。
     func downloadedFiles() -> [DownloadedFile] {
         let urls = (try? FileManager.default.contentsOfDirectory(
