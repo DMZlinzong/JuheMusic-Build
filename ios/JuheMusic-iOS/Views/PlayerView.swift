@@ -73,6 +73,22 @@ struct PlayerView: View {
             backgroundView
             VStack(spacing: 0) {
                 header
+                // v32（BUG 1）：取址/加载失败的显著提示 — 标题正下方
+                // 橙字 + 图标整行展示，不再只有底部诊断小字（录像里
+                // 失败原因埋在最底部，用户根本看不见）。成功播放时
+                // playbackError 为 nil，本行不存在，版式与 v31 一致。
+                if let playbackError = playback.playbackError {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                        Text(playbackError)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 10)
+                }
                 LyricsView(onDarkBackground: true)
                     .frame(maxHeight: .infinity)
                 progressSection
