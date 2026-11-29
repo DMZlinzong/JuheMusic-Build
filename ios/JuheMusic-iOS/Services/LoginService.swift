@@ -970,10 +970,30 @@ final class LoginService: NSObject, ObservableObject {
     /// 轮询改读全响应体：-462/8810 带 verifyUrl/redirectUrl 时把验证页
     /// 地址写进状态文案供用户打开，8821 是通道级终局裁决——显示服务端
     /// message 原文并停轮询，不再无限转圈误导用户去 App 里找验证页。
+    /// v25（审计 B）：主路换中继代办 ncmbind（安卓 BindingRepository
+    /// 同款，服务器以既有身份代办 unikey/校验）——iOS 自造的 PC 直连
+    /// 与网页流两套指纹都被 8821 通道级裁决，只留作兜底（顺序：
+    /// 中继 → PC/EAPI → 网页端）。全响应处理（8821 原文、-462 验证
+    /// 页地址、803 收 cookie/profile）四路共用，未改。
     private func neteaseLoginFlow() async {
         // v24（V24-AUDIT B.3-1）：顺序对调——PC/EAPI 提回第一路先单独
         // 验证（v23 真机只跑到网页路就停了，EAPI 在 v23 构造下实际未被
         // 验证到，「EAPI 也卡」是 v22 旧结论）；网页端降为兜底。
+        // v25（审计 B）：主路再换——走安卓日常能登的那条中继代办通道
+        // ncmbind（BindingRepository 同款：POST ncmbind/qr/key 取 key、
+        // GET ncmbind/qr/check 轮询；unikey 的铸造与校验由中继服务
+        // 器以它自己的既有身份完成，App 不自铸身份）。iOS 自造的两
+        // 套指纹（PC 直连 / 网页流）都被 8821 通道级裁决过，只保留
+        // 为兜底：中继 → PC/EAPI（主 header → 旧 header 变体）→
+        // 网页端。注意中继数据库故障期间 ncmbind 同样不可用（审计
+        // B.3），取 key 失败会自动落到 EAPI，不会卡死在主路上。
+        switch await neteaseLoginRun(kind: .relay, maxCodes: 3) {
+        case .loggedIn:
+            return
+        case .keyFetchFailed, .exhausted, .terminal:
+            break
+        }
+        if Task.isCancelled { return }
         switch await neteaseLoginRun(kind: .pcMain, maxCodes: 3) {
         case .loggedIn:
             return
@@ -997,14 +1017,17 @@ final class LoginService: NSObject, ObservableObject {
         case terminal
     }
 
-    /// 登录路径种类：网页端（WEAPI）/ PC 端安卓 header / PC 端旧 header 变体。
+    /// 登录路径种类：中继代办（ncmbind，v25 主路）/ 网页端（WEAPI）/
+    /// PC 端安卓 header / PC 端旧 header 变体。
     private enum NeteasePathKind {
+        case relay
         case web
         case pcMain
         case pcLegacyHeader
 
         var label: String {
             switch self {
+            case .relay: return "中继"
             case .web: return "网页端"
             case .pcMain, .pcLegacyHeader: return "PC 端"
             }
@@ -1018,6 +1041,11 @@ final class LoginService: NSObject, ObservableObject {
         deviceId: String
     ) -> URLRequest? {
         switch kind {
+        case .relay:
+            // 中继路不走 apiPath/payload 形状（取 key 是无参 POST、
+            // 轮询是带 key 的 GET），在 neteaseLoginRun 里单独构造，
+            // 不经本方法；这里返回 nil 只是防御。
+            return nil
         case .web:
             return neteaseWEAPIRequest(apiPath: apiPath, payload: payload)
         case .pcMain:
@@ -1044,6 +1072,23 @@ final class LoginService: NSObject, ObservableObject {
         return text
     }
 
+    /// v25（审计 B）：中继 ncmbind 通道地址——与 MusicSourceAPI 的
+    /// SourceConfiguration.neteaseRelayBaseURL 同一台中继
+    /// （cm.bileizhen.top/cm），路径在其下拼 ncmbind/...。
+    private func neteaseRelayURL(
+        _ path: String, query: [String: String] = [:]
+    ) -> URL? {
+        var components = URLComponents(
+            string: "https://cm.bileizhen.top/cm/" + path
+        )
+        if !query.isEmpty {
+            components?.queryItems = query.map {
+                URLQueryItem(name: $0.key, value: $0.value)
+            }
+        }
+        return components?.url
+    }
+
     private func neteaseLoginRun(
         kind: NeteasePathKind, maxCodes: Int
     ) async -> NeteaseRunResult {
@@ -1061,33 +1106,68 @@ final class LoginService: NSObject, ObservableObject {
                 : ["type": 3]
             let key: String
             do {
-                guard let keyRequest = neteaseLoginRequest(
-                    kind: kind,
-                    apiPath: "/api/login/qrcode/unikey",
-                    payload: unikeyPayload,
-                    legacyBusiness: ["type": "3"],
-                    deviceId: deviceId
-                ) else {
-                    fail("网易云服务不可用，请重试")
-                    return .keyFetchFailed
+                if kind == .relay {
+                    // v25（审计 B）：中继代办取 key——安卓
+                    // BindingRepository.qrKey 同款：POST
+                    // ncmbind/qr/key（无参），响应顶层 key 字段即
+                    // unikey；二维码内容仍是官方 login?codekey=
+                    // （qrUrl 同款，在下方共用构造）。中继故障时
+                    // 非 2xx 或无 key → .keyFetchFailed，外层自动
+                    // 回落 EAPI，不卡死在主路上。
+                    guard let keyURL = neteaseRelayURL("ncmbind/qr/key") else {
+                        fail("网易云服务不可用，请重试")
+                        return .keyFetchFailed
+                    }
+                    var keyRequest = URLRequest(url: keyURL)
+                    keyRequest.httpMethod = "POST"
+                    keyRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+                    let (data, response) = try await urlSession.data(for: keyRequest)
+                    guard let http = response as? HTTPURLResponse,
+                          (200..<300).contains(http.statusCode),
+                          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                    else {
+                        fail("网易云服务不可用，请重试")
+                        return .keyFetchFailed
+                    }
+                    let value = (json["key"] as? String)
+                        ?? (json["unikey"] as? String)
+                        ?? ((json["data"] as? [String: Any])?["key"] as? String)
+                        ?? ((json["data"] as? [String: Any])?["unikey"] as? String)
+                    guard let value, !value.isEmpty else {
+                        fail("网易云服务不可用，请重试")
+                        return .keyFetchFailed
+                    }
+                    captureCookies(from: http)
+                    key = value
+                } else {
+                    guard let keyRequest = neteaseLoginRequest(
+                        kind: kind,
+                        apiPath: "/api/login/qrcode/unikey",
+                        payload: unikeyPayload,
+                        legacyBusiness: ["type": "3"],
+                        deviceId: deviceId
+                    ) else {
+                        fail("网易云服务不可用，请重试")
+                        return .keyFetchFailed
+                    }
+                    let (data, response) = try await urlSession.data(for: keyRequest)
+                    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          (json["code"] as? Int) == 200 else {
+                        fail("网易云服务不可用，请重试")
+                        return .keyFetchFailed
+                    }
+                    // 安卓 gateway 同款：unikey 先取顶层，没有再看嵌套 data 对象
+                    // （网页端 WEAPI 的 unikey 响应正是 {code:200, data:{unikey}}）。
+                    let value = (json["unikey"] as? String)
+                        ?? ((json["data"] as? [String: Any])?["unikey"] as? String)
+                    guard let value, !value.isEmpty else {
+                        fail("网易云服务不可用，请重试")
+                        return .keyFetchFailed
+                    }
+                    captureCookies(from: http)
+                    key = value
                 }
-                let (data, response) = try await urlSession.data(for: keyRequest)
-                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      (json["code"] as? Int) == 200 else {
-                    fail("网易云服务不可用，请重试")
-                    return .keyFetchFailed
-                }
-                // 安卓 gateway 同款：unikey 先取顶层，没有再看嵌套 data 对象
-                // （网页端 WEAPI 的 unikey 响应正是 {code:200, data:{unikey}}）。
-                let value = (json["unikey"] as? String)
-                    ?? ((json["data"] as? [String: Any])?["unikey"] as? String)
-                guard let value, !value.isEmpty else {
-                    fail("网易云服务不可用，请重试")
-                    return .keyFetchFailed
-                }
-                captureCookies(from: http)
-                key = value
             } catch {
                 fail("网络异常，请重试")
                 return .keyFetchFailed
@@ -1122,16 +1202,37 @@ final class LoginService: NSObject, ObservableObject {
                 do {
                     // v24：poll 的 type 同样按路径分开——PC/EAPI 是
                     // 字符串 "3"（安卓同款），网页流是整数 1。
-                    let pollPayload: [String: Any] = kind == .web
-                        ? ["key": key, "type": 1]
-                        : ["key": key, "type": "3"]
-                    guard let pollRequest = neteaseLoginRequest(
-                        kind: kind,
-                        apiPath: "/api/login/qrcode/client/login",
-                        payload: pollPayload,
-                        legacyBusiness: ["key": key, "type": "3"],
-                        deviceId: deviceId
-                    ) else {
+                    // v25：中继路轮询是 GET ncmbind/qr/check?key=
+                    // （安卓 qrStatus 同款），响应同为 {code: 80x...}
+                    // 形状，下方共用同一套读全响应处理（803 收
+                    // cookie/profile、8821 原文、-462 验证页地址）。
+                    let pollRequest: URLRequest?
+                    if kind == .relay {
+                        if let checkURL = neteaseRelayURL(
+                            "ncmbind/qr/check", query: ["key": key]
+                        ) {
+                            var relayRequest = URLRequest(url: checkURL)
+                            relayRequest.httpMethod = "GET"
+                            relayRequest.setValue(
+                                "identity", forHTTPHeaderField: "Accept-Encoding"
+                            )
+                            pollRequest = relayRequest
+                        } else {
+                            pollRequest = nil
+                        }
+                    } else {
+                        let pollPayload: [String: Any] = kind == .web
+                            ? ["key": key, "type": 1]
+                            : ["key": key, "type": "3"]
+                        pollRequest = neteaseLoginRequest(
+                            kind: kind,
+                            apiPath: "/api/login/qrcode/client/login",
+                            payload: pollPayload,
+                            legacyBusiness: ["key": key, "type": "3"],
+                            deviceId: deviceId
+                        )
+                    }
+                    guard let pollRequest else {
                         continue
                     }
                     let (data, response) = try await urlSession.data(for: pollRequest)
