@@ -167,15 +167,22 @@ final class RecommendationsService: ObservableObject {
     /// 时间起算。前台重验的短阈值闸看它，不看 lastRefreshAt
     /// （后者在刷新失败时也会被 load 更新，不能代表收藏新鲜）。
     private var lastFavoritesSyncAt: Date?
-    /// v43（ITEM W2）立、v44 订正：前台重验合并窗——回前台/回首页
-    /// 标签每次都重验，仅当上次收藏同步完成不足 5 秒时合并跳过
-    /// （防 scenePhase 与切标签两路同刻触发的重复请求）。v43 的
-    /// 60 秒闸实测挡住的正是「原平台取消后立刻切回」的那一次
-    /// （距冷启动同步常不足 60 秒），v44 起不再设新鲜度门槛。
-    private static let favoritesRevalidateThreshold: TimeInterval = 5
+    /// v43（ITEM W2）立、v44 订正、v45 再缩：前台重验合并窗——回
+    /// 前台/回首页标签每次都重验，仅当上次收藏同步完成不足 1 秒
+    /// 时合并跳过（防 scenePhase 与切标签两路同刻触发的重复请求；
+    /// 用户 19:31 指定 1–2 秒，取 1 秒）。v43 的 60 秒闸实测挡住
+    /// 的正是「原平台取消后立刻切回」的那一次（距冷启动同步常
+    /// 不足 60 秒），v44 起不再设新鲜度门槛。
+    private static let favoritesRevalidateThreshold: TimeInterval = 1
     /// v43（ITEM W2）：重验在途标记，防 scenePhase 与切标签两路
     /// 触发叠跑（合并窗也会挡住紧随其后的第二次）。
     private var favoritesRevalidationInFlight = false
+    /// v45：全量 load 在途标记——load 领代次时置位、收尾时按代次
+    /// 清除。前台重验见到它直接让路（见 revalidateFavoritesIfStale）：
+    /// 全量 load 本就含收藏同步，是重验的超集；若不让路，重验领
+    /// 新一代会把在途的手动下拉 load 的发布资格作废（v44 实测：
+    /// 手动刷新跑完却不留痕、诊断戳停在自动同步，见 V45-NOTES）。
+    private var loadInFlight = false
 
     init() {
         // 启动即渲染缓存：用当前会话算账号键，键对得上就把落盘的
@@ -342,6 +349,9 @@ final class RecommendationsService: ObservableObject {
         // 覆盖 + 计数清零。
         let generation = await MainActor.run { () -> Int in
             loadGeneration += 1
+            // v45：标记全量 load 在途，前台重验见此标记让路，
+            // 不再领新一代作废本次（尤其手动下拉）的发布资格。
+            loadInFlight = true
             return loadGeneration
         }
         let result = await api.homeFeed(qqSession: qqSession, neteaseSession: neteaseSession, qishuiSession: qishuiSession)
@@ -352,6 +362,11 @@ final class RecommendationsService: ObservableObject {
             if mayPublish {
                 // 仍是最新一代但任务被取消：只收加载态，不发布。
                 await MainActor.run { isLoading = false }
+            }
+            // v45：在途标记按代次清除——被更新一代顶替时标记归
+            // 后来者所有，本代不误清；仍是最新一代则由本代清。
+            await MainActor.run {
+                if loadGeneration == generation { loadInFlight = false }
             }
             return
         }
@@ -394,6 +409,11 @@ final class RecommendationsService: ObservableObject {
             self.lastAccountKey = key
             self.lastRefreshAt = Date()
             self.isLoading = false
+            // v45：本代收尾清全量 load 在途标记（仍是最新一代
+            // 才清，防与刚启动的下一代交错时误清它的标记）。
+            if self.loadGeneration == generation {
+                self.loadInFlight = false
+            }
         }
     }
 
@@ -412,7 +432,11 @@ final class RecommendationsService: ObservableObject {
     /// 标签（isActiveTab 变 true）。v43 两路都过 60 秒新鲜度闸，
     /// 实测把「取消后立刻切回」的那一次挡在门外（用户 18:08
     /// 澄清：新数目是他手动下拉拉的，自动重验没落地）；v44 改
-    /// 每次触发都重验，仅 5 秒合并窗防两路同刻重复请求。
+    /// 每次触发都重验，仅合并窗防两路同刻重复请求（v44 为 5 秒，
+    /// v45 按用户指定缩到 1 秒）。
+    /// v45 让路：全量 load 在途时直接返回——全量 load 含收藏同步、
+    /// 是重验的超集，且重验领新一代会作废在途 load 的发布资格
+    /// （v44 实测手动下拉被 15 秒兜底重验顶掉、戳来源不属实）。
     /// v44 传播兜底：本次发布后收藏键集与取数前完全一致（无法
     /// 区分「真没变」与「平台增删还没传播到列表接口」——QQ 旧案
     /// 有数秒至数十秒传播延迟）时，15 秒后再自动重验一发
@@ -430,12 +454,19 @@ final class RecommendationsService: ObservableObject {
              lastKey: lastAccountKey,
              lastSync: lastFavoritesSyncAt ?? lastRefreshAt,
              inFlight: favoritesRevalidationInFlight,
+             loadInFlight: loadInFlight,
              preKeys: Set(
                  (sections.first { $0.title == "收藏歌曲" }?.allSongs ?? [])
                      .filter { $0.sourceLabel == nil }
                      .map { "\($0.source.rawValue)|\($0.id)" }
              ))
         }
+        // v45：全量 load 在途 → 让路。它发布时即完成一次收藏同步
+        // 并按其来源（手动下拉/自动）盖戳；此处若领新一代，只会
+        // 把它的发布资格作废、再由本重验盖「自动」戳——正是 v44
+        // 实测「手动刷新显示自动时间」的成因。fallback 的全量
+        // load 同理不必再发，在途那份会处理账号键与收藏分区。
+        if state.loadInFlight { return }
         guard state.hasFavorites, state.lastKey == key else {
             await load(api: api, qqSession: qqSession,
                        neteaseSession: neteaseSession,
