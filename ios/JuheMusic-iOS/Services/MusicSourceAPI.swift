@@ -1830,10 +1830,22 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         }
         let pageSize = 100
         var collected: [Song] = []
-        var seenIDs = Set<String>()
         var total: Int?
         var rawCollected = 0
         var begin = 0
+        // v38（ITEM R2）：去重口径推翻 v25 的裸 song.id 去重——同一
+        // songmid 在「我喜欢」里真实出现两次的条目会被吃掉（验收
+        // 数：原 App 1126 首，旧代码拉 1124 = 原始 1126 条被吃 2；
+        // 服务端 total_song_num 自报 1125 只是个计数器、与列表实际
+        // 条数可差 1，不作准）。只去掉「分页接缝重叠」的真重复：
+        // 拉取期间列表漂移会让上一页末条在下一页页首原样重现，
+        // 仅此一种按全同键（id+收藏时间+标题）丢弃；整页 id 序列
+        // 与上一页完全相同时判服务端重复吐页，整页丢弃并停。
+        var previousPageIDs: [String] = []
+        var previousLastKey: String?
+        func fullKey(_ song: Song) -> String {
+            "\(song.id)|\(song.favoriteTime ?? -1)|\(song.title)"
+        }
         for _ in 0..<100 {
             let result = await qqCGICall(
                 module: "music.srfDissInfo.DissInfo", method: "CgiGetDiss",
@@ -1852,33 +1864,47 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 return (collected, "我喜欢部分成功：已拉 \(collected.count) 首，"
                     + "第 \(begin / pageSize + 1) 页失败（\(result.failure ?? "未知原因")）")
             }
-            if total == nil {
-                total = (data["total_song_num"] as? Int)
-                    ?? (data["songlist_size"] as? Int)
-                    ?? (data["total"] as? Int)
-                    ?? (data["songnum"] as? Int)
+            // total 每页都读、取最新（第一页的计数可能已过期）；
+            // 只作诊断展示与「响应完全没给 hasmore 时」的兜底收尾，
+            // 不再按它提前截断（见上 v38 注）。
+            if let pageTotal = (data["total_song_num"] as? Int)
+                ?? (data["songlist_size"] as? Int)
+                ?? (data["total"] as? Int)
+                ?? (data["songnum"] as? Int) {
+                total = pageTotal
             }
-            // v25（审计 D）：续页条件改安卓 DissInfo 分页同款——看服务端
-            // hasmore 标志 + 本页原始 songlist 条数 + 累计原始条数对
-            // total，不再拿解析后条数比页长：v23 的 page.count <
-            // pageSize 在第一页就触发（服务端给 99 条、解析后也是 99，
-            // 而 total=1125），分页形同虚设。song_begin 继续按页号
-            // ×100 递增（区间偏移语义，与安卓一致，不按实收递增）。
+            // v25（审计 D）：song_begin 按页号 ×100 递增（区间偏移
+            // 语义，与安卓一致，不按实收递增）；续页看服务端
+            // hasmore，不拿解析后条数比页长。
             let rawCount = (data["songlist"] as? [[String: Any]])?.count ?? 0
-            rawCollected += rawCount
             let page = Self.qqSongs(fromDissData: data)
-            for song in page where seenIDs.insert(song.id).inserted {
-                collected.append(song)
+            let pageIDs = page.map { $0.id }
+            if !pageIDs.isEmpty, pageIDs == previousPageIDs {
+                // 服务端把同一页重复吐出：整页丢弃并停，防死循环灌数。
+                break
             }
+            var accepted = page
+            if let seamKey = previousLastKey, let first = accepted.first,
+               fullKey(first) == seamKey {
+                accepted.removeFirst()
+            }
+            collected.append(contentsOf: accepted)
+            rawCollected += rawCount
+            previousPageIDs = pageIDs
+            previousLastKey = page.last.map { fullKey($0) }
             begin += pageSize
-            let hasMore = (data["hasmore"] as? Bool)
-                ?? ((data["hasmore"] as? Int) == 1)
-            if !hasMore { break }
+            let hasMoreFlag = (data["hasmore"] as? Bool)
+                ?? (data["hasmore"] as? Int).map { $0 == 1 }
+            if let hasMoreFlag {
+                if !hasMoreFlag { break }
+            } else if let total, rawCollected >= total {
+                break
+            }
             if rawCount == 0 { break }
-            if let total, rawCollected >= total { break }
         }
         if let total {
-            return (collected, "我喜欢成功：\(collected.count) 首（服务端共 \(total) 首）")
+            return (collected, "我喜欢成功：\(collected.count) 首"
+                + "（服务端共 \(total) 首，原始 \(rawCollected) 条）")
         }
         return (collected, "我喜欢成功：\(collected.count) 首")
     }
