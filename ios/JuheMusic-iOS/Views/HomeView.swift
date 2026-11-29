@@ -19,6 +19,10 @@ struct HomeView: View {
     /// 每日推荐 / 推荐歌单从首页正文撤出、收进这个浮窗（与安卓
     /// HomeRecommendations 浮层同构），数据与点按行为复用现有实现。
     @State private var showRecommendations = false
+    /// v35（ITEM J）：网易云盘入口的页面开关与云盘共享快照
+    /// （homeFeed 拉到的那一份，云盘页复用、不重复请求）。
+    @State private var showCloudDrive = false
+    @ObservedObject private var cloudStore = NeteaseCloudStore.shared
     /// v28（用户 11-29 11:37 追加）：首页收藏列表「定位正在播放」的
     /// 高亮行下标与未找到时的小字提示。
     @State private var highlightedFavoriteIndex: Int?
@@ -44,6 +48,10 @@ struct HomeView: View {
                 }
                 .navigationDestination(item: $playlistRoute) { route in
                     PlaylistDetailView(title: route.title, songs: route.songs)
+                }
+                // v35（ITEM J）：网易云盘页（首页入口在收藏英雄区下方）。
+                .navigationDestination(isPresented: $showCloudDrive) {
+                    NeteaseCloudView()
                 }
                 // v28：推荐浮窗（每日推荐 + 推荐歌单），自带导航栈，
                 // 浮窗内点歌单卡也能进歌单页。
@@ -283,6 +291,7 @@ struct HomeView: View {
             }
             if let favoritesSection {
                 favoritesHero(songs: favorites)
+                cloudDriveEntry
                 favoritesListBlock(
                     section: favoritesSection, songs: favorites, proxy: proxy
                 )
@@ -405,6 +414,47 @@ struct HomeView: View {
                 .buttonStyle(.bordered)
             }
             .padding(.top, 4)
+        }
+    }
+
+    /// v35（ITEM J）：网易云盘入口——与收藏区同级，放在英雄区
+    /// 正下方。未登录网易时只显示「登录网易云后可见」、不可点；
+    /// 已登录点开进云盘页（歌曲可点播，取址走网易正路）。
+    private var cloudDriveEntry: some View {
+        let loggedIn = sessionStore.session(for: .netease) != nil
+            && sessionStore.isLoggedIn(.netease)
+        let subtitle: String = loggedIn
+            ? (cloudStore.loaded ? "\(cloudStore.songs.count) 首歌曲" : "点开查看云盘歌曲")
+            : "登录网易云后可见"
+        let row = HStack(spacing: 12) {
+            Image(systemName: "cloud.fill")
+                .font(.title3)
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .background(Color.red, in: RoundedRectangle(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 2) {
+                Text("网易云盘")
+                    .font(.body)
+                    .fontWeight(.medium)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if loggedIn {
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .contentShape(Rectangle())
+        return Group {
+            if loggedIn {
+                Button { showCloudDrive = true } label: { row }
+                    .buttonStyle(.plain)
+            } else {
+                row
+            }
         }
     }
 
@@ -549,6 +599,9 @@ struct RecommendationsSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var sheetRoute: SheetRoute?
+    /// v35（ITEM B）：浮窗内的播放页开关——点浮窗底部迷你卡在
+    /// 浮窗内再套一层呈示打开 PlayerView（根层卡片不动）。
+    @State private var sheetShowPlayer = false
 
     /// 浮窗内路由：整份歌曲页（每日推荐查看全部 / 点歌单卡拉到的歌）
     /// 与某平台全部歌单卡列表页（推荐歌单查看全部）。
@@ -597,7 +650,23 @@ struct RecommendationsSheetView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        // v35（ITEM B）：sheet 会盖住根层的迷你播放卡——浮窗自己
+        // 在底部常驻同一张 MiniPlayerBar（同组件、同 PlaybackService）。
+        // 卡放在 NavigationStack 之外：浮窗内推歌单页时导航栈换页、
+        // 卡不跟着走，始终留在浮窗底部；无歌时卡自带零高度。
+        VStack(spacing: 0) {
+            NavigationStack {
+                sheetContent
+            }
+            MiniPlayerBar(showPlayer: $sheetShowPlayer)
+                .padding(.top, 8)
+        }
+        .fullScreenCover(isPresented: $sheetShowPlayer) {
+            PlayerView()
+        }
+    }
+
+    private var sheetContent: some View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     if viewModel.recommendationsService.isLoading,
@@ -663,7 +732,6 @@ struct RecommendationsSheetView: View {
                     )
                 }
             }
-        }
     }
 
     /// 一个平台栏：平台名 → 每日推荐（预览 4）→ 推荐歌单（预览 4）。
@@ -1259,7 +1327,7 @@ struct FavoriteSongRow: View {
                         .font(.subheadline)
                         .fontWeight(isPlaying ? .semibold : .regular)
                         .lineLimit(1)
-                    Text("\(song.artist) · \(song.source.displayName)")
+                    Text("\(song.artist) · \(song.sourceLabel ?? song.source.displayName)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -1275,5 +1343,121 @@ struct FavoriteSongRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// v35（ITEM J）：网易云盘页——云盘歌曲列表，点行以云盘列表为
+/// 队列从该首播（歌曲是普通网易歌，取址走既有网易正路）。
+/// 数据优先用 homeFeed 已拉到的那一份（NeteaseCloudStore，
+/// 同一份拉取不重复请求）；没有才自己拉，下拉刷新强拉。
+/// 拉不到时页面显示真实原因，不空白装没事。
+struct NeteaseCloudView: View {
+    @EnvironmentObject private var playback: PlaybackService
+    @EnvironmentObject private var sessionStore: SessionStore
+    @ObservedObject private var cloudStore = NeteaseCloudStore.shared
+    @State private var isLoading = false
+    private let api = DefaultMusicSourceAPI()
+
+    var body: some View {
+        Group {
+            if isLoading && cloudStore.songs.isEmpty {
+                ProgressView("加载云盘…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if cloudStore.songs.isEmpty {
+                Text(cloudStore.failure ?? "云盘里暂时没有歌曲")
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    Section {
+                        Button {
+                            Task {
+                                await playback.playQueue(
+                                    cloudStore.songs, startingAt: 0
+                                )
+                            }
+                        } label: {
+                            Label(
+                                "播放全部（\(cloudStore.songs.count) 首）",
+                                systemImage: "play.fill"
+                            )
+                        }
+                    }
+                    ForEach(
+                        Array(cloudStore.songs.enumerated()), id: \.offset
+                    ) { pair in
+                        let song = pair.element
+                        Button {
+                            Task {
+                                await playback.playQueue(
+                                    cloudStore.songs, startingAt: pair.offset
+                                )
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                AsyncImage(url: song.coverURL) { phase in
+                                    switch phase {
+                                    case .success(let image):
+                                        image.resizable().scaledToFill()
+                                    default:
+                                        Color.secondary.opacity(0.2)
+                                    }
+                                }
+                                .frame(width: 48, height: 48)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(song.title)
+                                        .font(.subheadline)
+                                        .fontWeight(
+                                            playback.currentSong == song
+                                                ? .semibold : .regular
+                                        )
+                                        .lineLimit(1)
+                                    Text(song.artist)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if playback.currentSong == song {
+                                    Image(systemName: "waveform")
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if let failure = cloudStore.failure {
+                        Text(failure)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                .listStyle(.plain)
+                .refreshable { await reload() }
+            }
+        }
+        .navigationTitle("网易云盘")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            // 已有 homeFeed 的那一份就直接用，不重复请求。
+            if !cloudStore.loaded { await reload() }
+        }
+    }
+
+    private func reload() async {
+        guard let session = sessionStore.session(for: .netease) else {
+            cloudStore.replace(
+                songs: [], failure: "未登录网易云，请先在设置页登录"
+            )
+            return
+        }
+        isLoading = true
+        let result = await api.neteaseCloudSongs(session: session)
+        cloudStore.replace(songs: result.songs, failure: result.failure)
+        isLoading = false
     }
 }
