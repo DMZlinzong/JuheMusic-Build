@@ -191,7 +191,7 @@ final class HomeViewModel: ObservableObject {
     ) -> String {
         if source == .qishui, let qishuiError = error as? QishuiError {
             switch qishuiError {
-            case .loginExpired, .tokenExchangeFailed(_):
+            case .loginExpired(_), .tokenExchangeFailed(_):
                 return "登录已过期，请重新扫码"
             default:
                 break
