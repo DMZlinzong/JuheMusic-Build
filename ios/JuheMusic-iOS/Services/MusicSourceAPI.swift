@@ -119,11 +119,14 @@ protocol MusicSourceAPI {
     /// v23（工作流 D）：双平台聚合首页——每日推荐 + 推荐歌单 + 收藏歌曲，
     /// 每项带来源；需登录而未登录的平台给占位行。不抛错，逐项诊断带回。
     func homeFeed(
-        qqSession: MusicSession?, neteaseSession: MusicSession?
+        qqSession: MusicSession?, neteaseSession: MusicSession?,
+        qishuiSession: MusicSession?
     ) async -> (sections: [RecommendationSection], diagnostic: String)
     /// v23（工作流 D）：拉一个推荐歌单的全部歌曲（点开推荐歌单时用）。
+    /// v28：汽水歌单走 QishuiClient（需 qishuiSession）。
     func playlistSongs(
-        ref: PlaylistRef, qqSession: MusicSession?, neteaseSession: MusicSession?
+        ref: PlaylistRef, qqSession: MusicSession?, neteaseSession: MusicSession?,
+        qishuiSession: MusicSession?
     ) async -> [Song]
 }
 
@@ -143,6 +146,14 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     // MARK: - 搜索
 
     func search(keyword: String, source: MusicSource) async throws -> [Song] {
+        // v28：汽水搜索走 QishuiClient（/search/ 未签名 + client_token，
+        // 游标翻页在 client 内）。已存汽水会话时带上 record（换证失败
+        // 会顺带点亮过期标记，见 QishuiClient.ticketExpired）。
+        if source == .qishui {
+            let session = SessionStore.shared.session(for: .qishui)
+            let record = session.map { QishuiRecord(session: $0) }
+            return try await QishuiClient.shared.search(keyword: keyword, record: record)
+        }
         // v25（审计 C）：网易搜索改直连官方 EAPI /api/cloudsearch/pc
         // （安卓网关同款端点，游客可读），不再经中继 ncm/cloudsearch
         // ——中继数据库故障、全部 ncm/* 一律 HTTP 500，真机文案
@@ -206,6 +217,32 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 session: session
             )
         }
+        // v28：汽水取址走 QishuiClient（guard 签名 mget →
+        // video_model_info 候选 + 域名白名单）。汽水只有一条直链、
+        // 无档位概念，quality 固定 standard；成败写播放诊断。
+        if song.source == .qishui {
+            let record = session.map { QishuiRecord(session: $0) }
+            do {
+                let urlString = try await QishuiClient.shared.resolvePlayURL(
+                    song: song, record: record
+                )
+                guard let url = URL(string: urlString) else {
+                    throw SourceError.noURLReturned
+                }
+                PlaybackDiagnosticCenter.shared.record(
+                    "汽水音乐 取址成功（\(url.host ?? "")）"
+                )
+                return AudioSource(
+                    url: url, md5: nil, format: nil, quality: .standard,
+                    isDolby: false, isFromCache: false, cacheKey: nil
+                )
+            } catch {
+                PlaybackDiagnosticCenter.shared.record(
+                    "汽水音乐 取址失败：\(error.localizedDescription)"
+                )
+                throw error
+            }
+        }
         let request: URLRequest
         do {
             request = try SourceEndpoints.resolveRequest(
@@ -261,6 +298,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             if let code = json["code"] as? Int {
                 codeText = "code=\(code)"
             }
+        case .qishui:
+            // 汽水不经本路（resolveURL 已在 QishuiClient 分支处理），
+            // 仅为穷举完整保留。
+            break
         }
         if let audio {
             let host = audio.url.host ?? "本地文件"
@@ -631,6 +672,13 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     // MARK: - 歌词
 
     func fetchLyrics(song: Song) async throws -> String {
+        // v28：汽水歌词走 QishuiClient（实体 lyric_entity；lrc 直回、
+        // krc 转行级 LRC）。未签名 mget，有会话时带 record 供换证。
+        if song.source == .qishui {
+            let session = SessionStore.shared.session(for: .qishui)
+            let record = session.map { QishuiRecord(session: $0) }
+            return try await QishuiClient.shared.lyrics(song: song, record: record)
+        }
         // v25（审计 F.2）：网易歌词改直连官方 EAPI /api/song/lyric
         // （安卓网关同款，游客可读），不再经中继 ncm/lyric（中继
         // 数据库故障）。响应 {lrc:{lyric:"..."}} 正是
@@ -723,15 +771,17 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return (sections, lines.joined(separator: "；"))
     }
 
-    // MARK: - 双平台聚合首页（v23 工作流 D）
+    // MARK: - 三平台聚合首页（v23 工作流 D；v28 扩汽水）
 
-    /// 首页四区：每日推荐（双平台歌曲合并）/ 推荐歌单（双平台歌单合并）/
-    /// 收藏歌单（v26 新增：双平台收藏/订阅的歌单合并）/ 收藏歌曲
-    /// （双平台喜欢合并）。每项自带来源（song/playlist 的 source），
-    /// 视图层据此打标签。需登录而未登录的平台在对应区放占位行明示，
-    /// 不拿别的内容冒充。
+    /// 首页三区：每日推荐 / 推荐歌单（两区正文不渲染、收进英雄区
+    /// 「推荐」浮窗）/ 收藏歌曲（三平台喜欢按收藏时间交错合并）。
+    /// v28（用户 11-29 11:33）：「收藏歌单」分区整个取消——v26 的
+    /// 首页区撤销，各平台收藏歌单接口保留在客户端、不再往首页接。
+    /// 每项自带来源（song/playlist 的 source），视图层据此打标签。
+    /// 需登录而未登录的平台在对应区放占位行明示，不拿别的内容冒充。
     func homeFeed(
-        qqSession: MusicSession?, neteaseSession: MusicSession?
+        qqSession: MusicSession?, neteaseSession: MusicSession?,
+        qishuiSession: MusicSession?
     ) async -> (sections: [RecommendationSection], diagnostic: String) {
         var diagnostics: [String] = []
 
@@ -781,9 +831,9 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             ))
         }
 
-        // v26（审计 §4.2）：网易音乐库一次取回——同一份
-        // /api/user/playlist 响应同时供下面的「收藏歌单」区与
-        // 「收藏歌曲」区，零额外请求。
+        // v26（审计 §4.2）：网易音乐库一次取回（/api/user/playlist
+        // + 喜欢歌单详情）。v28 起只供「收藏歌曲」：用户 11-29 11:33
+        // 拍板首页取消「收藏歌单」分区，collected 部分不再取用。
         var neLibrary: (likedSongs: [Song], likedDiagnostic: String,
                         collectedItems: [RecommendationItem],
                         collectedDiagnostic: String)?
@@ -791,54 +841,98 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             neLibrary = await neteaseLibrary(session: neteaseSession)
         }
 
-        // 收藏歌单（v26 新增区，用户 10:40 需求：首页直接显示我
-        // 收藏的歌单列表——用户本人在各平台收藏/订阅的歌单，与
-        // 「收藏歌曲」是两回事，独立成区、逐项标来源、可点进）
-        var collectedItems: [RecommendationItem] = []
-        if let qqSession {
-            let collected = await qqCollectedPlaylists(session: qqSession)
-            diagnostics.append("QQ " + collected.diagnostic)
-            collectedItems += collected.items
-        } else {
-            collectedItems.append(Self.loginPlaceholder(source: .qq, area: "收藏歌单"))
-        }
-        if let neLibrary {
-            diagnostics.append("网易 " + neLibrary.collectedDiagnostic)
-            collectedItems += neLibrary.collectedItems
-        } else {
-            collectedItems.append(Self.loginPlaceholder(source: .netease, area: "收藏歌单"))
-        }
-
-        // 收藏歌曲（显示上限 60 项，完整列表放 allSongs 供「全部 >」）
-        var likedSongs: [Song] = []
+        // 收藏歌曲：三平台先各自成列，再按收藏时间交错合并
+        // （v28，用户 11-29 11:33：对标安卓 FavoriteTime——按各条目
+        // favoriteTime 降序、新收藏在前；拿不到时间的条目以该平台
+        // 列表自身顺序兜底，见 mergeFavoritesByTime）。
+        // 显示上限 60 项，完整列表放 allSongs 供「全部 >」。
+        var qqLikedList: [Song] = []
+        var neLikedList: [Song] = []
+        var qsLikedList: [Song] = []
         var likedItems: [RecommendationItem] = []
         if let qqSession {
             let liked = await qqLikedSongs(session: qqSession)
             diagnostics.append("QQ " + liked.diagnostic)
-            likedSongs += liked.songs
+            qqLikedList = liked.songs
         } else {
             likedItems.append(Self.loginPlaceholder(source: .qq, area: "收藏歌曲"))
         }
         if let neLibrary {
             diagnostics.append("网易 " + neLibrary.likedDiagnostic)
-            likedSongs += neLibrary.likedSongs
+            neLikedList = neLibrary.likedSongs
         } else {
             likedItems.append(Self.loginPlaceholder(source: .netease, area: "收藏歌曲"))
         }
+        // v28：汽水我喜欢并入合并收藏；登录失效时诊断明示
+        // 「登录已过期，请重新扫码」（审计风险 3，绝不静默）。
+        if let qishuiSession {
+            let liked = await qishuiLikedSongs(session: qishuiSession)
+            diagnostics.append("汽水 " + liked.diagnostic)
+            qsLikedList = liked.songs
+        } else {
+            likedItems.append(Self.loginPlaceholder(source: .qishui, area: "收藏歌曲"))
+        }
+        let likedSongs = Self.mergeFavoritesByTime(
+            [qqLikedList, neLikedList, qsLikedList]
+        )
         likedItems += likedSongs.prefix(60).map {
             RecommendationItem(title: $0.title, subtitle: $0.artist, song: $0, keyword: nil)
         }
 
+        // v28（用户 11-29 11:33）：首页分区只剩三区——每日推荐 /
+        // 推荐歌单（正文不渲染、收进英雄区「推荐」浮窗）/ 收藏歌曲。
+        // 「收藏歌单」分区整个取消（v26 的首页区撤销；各平台收藏
+        // 歌单接口保留在客户端，不再往首页接）。
         let sections = [
             RecommendationSection(title: "每日推荐", items: dailyItems),
             RecommendationSection(title: "推荐歌单", items: playlistItems),
-            RecommendationSection(title: "收藏歌单", items: collectedItems),
             RecommendationSection(
                 title: "收藏歌曲", items: likedItems,
                 allSongs: likedSongs.isEmpty ? nil : likedSongs
             ),
         ]
         return (sections, diagnostics.joined(separator: "；"))
+    }
+
+    /// v28：三平台收藏按收藏时间交错合并（对标安卓 FavoriteTime 的
+    /// 用法）：favoriteTime 降序（新收藏在前）；Swift sorted 稳定，
+    /// 时间相同/同为 0（拿不到时间）的条目保持输入相对顺序——
+    /// 输入按平台成列拼接，故无时间条目以各自平台列表顺序兜底。
+    private static func mergeFavoritesByTime(_ lists: [[Song]]) -> [Song] {
+        lists.flatMap { $0 }.sorted {
+            ($0.favoriteTime ?? 0) > ($1.favoriteTime ?? 0)
+        }
+    }
+
+    // MARK: - 汽水用户数据（v28）
+
+    /// 汽水侧失败的统一诊断文案：登录失效类错误一律明示
+    /// 「登录已过期，请重新扫码」（ticket 无续期，安卓同缺陷；
+    /// QishuiClient 已同步置 ticketExpired，设置页汽水行也会亮）。
+    private static func qishuiFailureDiagnostic(_ error: Error, area: String) -> String {
+        if let qishuiError = error as? QishuiError {
+            switch qishuiError {
+            case .loginExpired, .tokenExchangeFailed:
+                return "\(area)：登录已过期，请重新扫码"
+            case .server(let message):
+                return "\(area)失败：\(message)"
+            }
+        }
+        return "\(area)失败：\(error.localizedDescription)"
+    }
+
+    /// 汽水我喜欢（/me/collection/mixed/ 签名分页，见 QishuiClient）。
+    private func qishuiLikedSongs(
+        session: MusicSession
+    ) async -> (songs: [Song], diagnostic: String) {
+        do {
+            let songs = try await QishuiClient.shared.likedSongs(
+                record: QishuiRecord(session: session)
+            )
+            return (songs, "我喜欢成功：\(songs.count) 首")
+        } catch {
+            return ([], Self.qishuiFailureDiagnostic(error, area: "我喜欢"))
+        }
     }
 
     /// 占位行：某平台某区内容需登录而未登录时明示（点按无动作）。
@@ -855,7 +949,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
 
     /// 拉一个推荐歌单的全部歌曲（点开推荐歌单时调用）。
     func playlistSongs(
-        ref: PlaylistRef, qqSession: MusicSession?, neteaseSession: MusicSession?
+        ref: PlaylistRef, qqSession: MusicSession?, neteaseSession: MusicSession?,
+        qishuiSession: MusicSession?
     ) async -> [Song] {
         switch ref.source {
         case .qq:
@@ -903,6 +998,13 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             return await neteaseEAPIPlaylistSongs(
                 id: ref.id, session: neteaseSession
             ) ?? []
+        case .qishui:
+            // v28：汽水歌单详情（/playlist/detail/ 签名分页）。
+            guard let qishuiSession else { return [] }
+            return (try? await QishuiClient.shared.playlistSongs(
+                playlistID: ref.id, ownerID: ref.ownerID ?? "",
+                record: QishuiRecord(session: qishuiSession)
+            )) ?? []
         }
     }
 
@@ -1069,8 +1171,9 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// v26（审计 §4.2）：网易音乐库一次取回——同一份
     /// /api/user/playlist 响应同时产出我喜欢（第一张歌单拉详情，
     /// 即原 neteaseLikedSongs 逻辑）与收藏歌单（subscribed == true
-    /// 过滤；第一张「我喜欢」subscribed=false，不会误入），供
-    /// homeFeed 的「收藏歌单」「收藏歌曲」两区复用。
+    /// 过滤；第一张「我喜欢」subscribed=false，不会误入）。
+    /// v28：homeFeed 只取用我喜欢部分（首页「收藏歌单」分区已取消，
+    /// collected 两项保留在返回值里但不再被消费）。
     /// v25（审计 F.2）背景：读路已直连官方 EAPI（会话 Cookie 由
     /// neteaseEAPIJSON 并入 header，与安卓网关同构），不再经中继。
     private func neteaseLibrary(
@@ -1116,64 +1219,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 collected, collectedDiagnostic)
     }
 
-    /// v26（审计 §4.1）：QQ 收藏歌单——收藏专用口
-    /// music.musicasset.PlaylistFavRead / CgiGetPlaylistFavInfo
-    /// （安卓 userPlaylists 实证），param {uin: encryptUin, offset,
-    /// size}；条目在 v_playlist（兼容 playlist/playlists），字段
-    /// tid/id、title/name、songnum/songNum。分页同 offset/size
-    /// 语义，size=100 一页为主，条数/total 判尽。
-    private func qqCollectedPlaylists(
-        session: MusicSession
-    ) async -> (items: [RecommendationItem], diagnostic: String) {
-        guard let encryptUin = session.qqEncryptUin, !encryptUin.isEmpty else {
-            return ([], "收藏歌单失败：会话缺少加密账号标识（encryptUin），请退出 QQ 后重新扫码登录")
-        }
-        let size = 100
-        var items: [RecommendationItem] = []
-        var offset = 0
-        for _ in 0..<10 {
-            let result = await qqCGICall(
-                module: "music.musicasset.PlaylistFavRead",
-                method: "CgiGetPlaylistFavInfo",
-                param: ["uin": encryptUin, "offset": offset, "size": size],
-                session: session
-            )
-            guard let data = result.data else {
-                if items.isEmpty {
-                    return ([], "收藏歌单失败：\(result.failure ?? "未知原因")")
-                }
-                break
-            }
-            var rawList: [[String: Any]] = []
-            for key in ["v_playlist", "playlist", "playlists"] {
-                if let arr = data[key] as? [[String: Any]] { rawList = arr; break }
-            }
-            let pageItems = rawList.compactMap { entry -> RecommendationItem? in
-                var id: String?
-                for key in ["tid", "id", "dissid"] {
-                    if let value = entry[key] as? String, !value.isEmpty { id = value; break }
-                    if let value = entry[key] as? Int, value > 0 { id = String(value); break }
-                }
-                let title = (entry["title"] as? String) ?? (entry["name"] as? String) ?? ""
-                guard let id, !title.isEmpty else { return nil }
-                let count = (entry["songnum"] as? Int) ?? (entry["songNum"] as? Int)
-                return RecommendationItem(
-                    title: title,
-                    subtitle: count.map { "\($0) 首" },
-                    song: nil, keyword: nil,
-                    playlist: PlaylistRef(source: .qq, id: id, title: title)
-                )
-            }
-            items += pageItems
-            offset += rawList.count
-            let total = (data["total"] as? Int)
-                ?? (data["total_num"] as? Int)
-                ?? (data["totalPlaylistNum"] as? Int)
-            if rawList.isEmpty || rawList.count < size { break }
-            if let total, offset >= total { break }
-        }
-        return (items, "收藏歌单成功：\(items.count) 个")
-    }
+    // v28：QQ 收藏歌单助手（v26 PlaylistFavRead）已随首页「收藏歌单」
+    // 分区取消而删除（用户 11-29 11:33）；接口形状记录在 V26-AUDIT §4.1。
 
     /// 每日推荐（安卓 dailySongs）：先 RecommendFeed 取每日歌单卡的 dissid，
     /// 再用 DissInfo 拉这个歌单的歌。
@@ -1336,10 +1383,19 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
 
     /// DissInfo 响应 data.songlist → [Song]（条目可能是裸歌曲对象，
     /// 也可能包了一层 "song"，两种都认）。
+    /// v28：收藏时间先在 Song(from:) 内层提取；内层没有时再看外层
+    /// 条目（安卓 QqMusicParsing 传 values=[条目, 内层 song] 同款）。
     private static func qqSongs(fromDissData data: [String: Any]) -> [Song] {
         let list = data["songlist"] as? [[String: Any]] ?? []
         return list.compactMap { entry in
-            Song(from: (entry["song"] as? [String: Any]) ?? entry, source: .qq)
+            guard var song = Song(
+                from: (entry["song"] as? [String: Any]) ?? entry, source: .qq
+            ) else { return nil }
+            if song.favoriteTime == nil {
+                let outer = Song.extractFavoriteTime(from: [entry])
+                if outer != 0 { song.favoriteTime = outer }
+            }
+            return song
         }
     }
 
@@ -1437,6 +1493,9 @@ enum SourceEndpoints {
                 query: ["keywords": keyword, "type": "1", "limit": "20"],
                 session: nil
             )
+        case .qishui:
+            // 汽水搜索走 QishuiClient 直连，本路不达（仅为穷举完整）。
+            throw SourceError.notConfigured("汽水搜索走 QishuiClient 直连")
         }
     }
 
@@ -1466,6 +1525,9 @@ enum SourceEndpoints {
                 ],
                 session: session
             )
+        case .qishui:
+            // 汽水取址走 QishuiClient 直连，本路不达（仅为穷举完整）。
+            throw SourceError.notConfigured("汽水取址走 QishuiClient 直连")
         }
     }
 
@@ -1792,6 +1854,9 @@ enum SourceEndpoints {
                 query: ["id": song.id],
                 session: nil
             )
+        case .qishui:
+            // 汽水歌词走 QishuiClient 直连，本路不达（仅为穷举完整）。
+            throw SourceError.notConfigured("汽水歌词走 QishuiClient 直连")
         }
     }
 
@@ -1812,6 +1877,9 @@ enum SourceEndpoints {
                 base: config.neteaseRelayBaseURL, path: "ncm/personalized/newsong",
                 query: [:], session: nil
             )
+        case .qishui:
+            // 汽水没有推荐面（安卓同样无），首页推荐区不含汽水。
+            throw SourceError.notConfigured("汽水音乐没有推荐")
         }
     }
 
@@ -2124,10 +2192,16 @@ private extension Song {
             ?? (dict["mediaMid"] as? String)
             ?? (dict["strMediaMid"] as? String)
 
+        // v28：收藏时间（安卓 FavoriteTimeKt 同款）——从条目及其
+        // 嵌套容器里提取，首页合并收藏按它交错排序；搜索等场景
+        // 一般没有这些键，提取为 0 即不带。
+        let favoriteTime = Song.extractFavoriteTime(from: containers)
+
         self.init(
             id: id, title: title, artist: artist, album: album,
             source: source, duration: duration, coverURL: coverURL,
-            mediaMid: mediaMid
+            mediaMid: mediaMid,
+            favoriteTime: favoriteTime == 0 ? nil : favoriteTime
         )
     }
 }
