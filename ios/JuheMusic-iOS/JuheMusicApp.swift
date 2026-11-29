@@ -65,7 +65,7 @@ struct ContentView: View {
                     .opacity(selectedTab == 0 ? 1 : 0)
                     .allowsHitTesting(selectedTab == 0)
                     .accessibilityHidden(selectedTab != 0)
-                DownloadsView()
+                DownloadsView(isActive: selectedTab == 1)
                     .opacity(selectedTab == 1 ? 1 : 0)
                     .allowsHitTesting(selectedTab == 1)
                     .accessibilityHidden(selectedTab != 1)
