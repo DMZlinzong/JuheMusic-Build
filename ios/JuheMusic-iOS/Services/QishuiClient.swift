@@ -515,6 +515,11 @@ final class QishuiClient: ObservableObject {
     /// 靠它一锤定音。mixedShapeCaptured 为本轮已抓标记。
     private var lastMixedShapeProbe: String = ""
     private var mixedShapeCaptured = false
+    /// v59（任务五）：喜欢歌单详情第一页第一条条目的
+    /// create_time 原始形态（类型名 + 值前 20 字符，只记形
+    /// 态）——v58 提取全灭（覆盖率 0/5），靠它定 create_time
+    /// 到底是微秒/小数秒/ISO 哪种形状，对症修提取。
+    private var firstEntryCreateTimeForm: String = ""
     /// v43（ITEM W1）：最近一次取消收藏实际发了什么（只记发数与
     /// 第二发的 key 类型，不记任何 id 值）。由 setCollected 写、
     /// MusicSourceAPI.qishuiLikedSongs 读后清空并拼进首页诊断行，
@@ -1105,15 +1110,14 @@ extension QishuiClient {
         // 合集条目的顶层 create_time 是「条目被收藏/加入的时
         // 间」（设备探针实证条目键含 create_time）。只从条目
         // 侧（wrappers / 条目即 item）取，绝不从实体取——实
-        // 体的 create_time 是曲目自身创建时间，不是收藏时
-        // 间。命中值借 extractFavoriteTime 的合法窗口校验
-        // （秒/毫秒自适应、[2000-01-01, 明天]）把关。
+        // 体的 create_time 是曲目自身创建时间，不是收藏时间。
+        // v59（任务五）：提取改多形态解析（favoriteMillis
+        // FromRaw）——v58 借 Int64 口径对微秒/小数秒/ISO 全
+        // 灭、设备覆盖率 0/5；新解析按形态分流、合法窗口不变。
         if favoriteTime == 0 {
             for dict in wrappers + [item] {
                 guard let raw = dict["create_time"] else { continue }
-                let validated = Song.extractFavoriteTime(
-                    from: [["collect_time": raw]]
-                )
+                let validated = Self.favoriteMillisFromRaw(raw)
                 if validated != 0 { favoriteTime = validated; break }
             }
         }
@@ -1171,6 +1175,26 @@ extension QishuiClient {
         return songs
     }
 
+    /// v59（任务三）：喜欢歌单选取（likedSongs 与
+    /// likedFingerprint 共用）——① 名称含「我喜欢」者优先
+    /// （官方名「我喜欢的音乐」）；② type==1 里列表计数最大
+    /// 者（v56 口径，并列取先）；③ 名称含「喜欢」者。
+    static func pickLikedPlaylist(
+        from playlists: [QishuiPlaylist]
+    ) -> QishuiPlaylist? {
+        if let named = playlists.first(where: {
+            $0.name.contains("我喜欢")
+        }) { return named }
+        var best: QishuiPlaylist?
+        for candidate in playlists where candidate.type == 1 {
+            if candidate.trackCount > (best?.trackCount ?? -1) {
+                best = candidate
+            }
+        }
+        if let best { return best }
+        return playlists.first { $0.name.contains("喜欢") }
+    }
+
     /// 我喜欢（v48：双集合合并）：歌单路（v42 定版，安卓
     /// likedSongs 同构——accountPlaylists 找 base_info.type == 1
     /// 的喜欢歌单，再 playlistSongs(onlyTracks=true, kind="auto")
@@ -1189,36 +1213,42 @@ extension QishuiClient {
         // v56：mixed 形状探针按轮重置（第一发首页重新抓）。
         lastMixedShapeProbe = ""
         mixedShapeCaptured = false
+        // v59：create_time 形态探针按轮重置（详情第一页重抓）。
+        firstEntryCreateTimeForm = ""
         let playlists = try await accountPlaylists(record: record)
         // v56：歌单普查——全部歌单的 type / 列表计数 / id 短
-        // 哈希入探针（截断 110 字）。设备实证官方 App 我喜欢
-        // 5 首、聚合只读到 4 首且正是 App 第 2~5 位：疑有第
-        // 二张「喜欢类」歌单被认错/漏认，普查先把全账亮出来。
+        // 哈希入探针。设备实证官方 App 我喜欢 5 首、聚合只读
+        // 到 4 首且正是 App 第 2~5 位：疑有第二张「喜欢类」
+        // 歌单被认错/漏认，普查先把全账亮出来。
+        // v59（任务三）：普查全量打印——每个歌单的「名/计数
+        // /id 前缀」都打全（≤6 个、整段 ≤220 字），核对详情
+        // 请求用的歌单 id 与列表里「我喜欢的音乐」那条一致。
         var censusParts: [String] = []
-        for playlist in playlists {
+        for playlist in playlists.prefix(6) {
+            let name = playlist.name.isEmpty
+                ? "无名" : String(playlist.name.prefix(8))
             censusParts.append(
-                "t\(playlist.type)·n\(playlist.trackCount)"
-                + "·#\(Self.shortHash(playlist.id))"
+                "\(name)·t\(playlist.type)·n\(playlist.trackCount)"
+                + "·id\(String(playlist.id.prefix(6)))"
+                + "#\(Self.shortHash(playlist.id))"
             )
         }
+        if playlists.count > 6 {
+            censusParts.append("等\(playlists.count)个")
+        }
         var census = censusParts.joined(separator: " ")
-        if census.count > 110 {
-            census = String(census.prefix(110)) + "…"
+        if census.count > 220 {
+            census = String(census.prefix(220)) + "…"
         }
         let censusReport = census.isEmpty ? "" : " 普查[\(census)]"
-        // v56：喜欢歌单选取改「type==1 里列表计数最大者」
-        // （并列取先）——此前恒取第一张 type==1，若账号下有
-        // 两张 type==1（真喜欢歌单是计数大的那张）就会认错；
-        // 无 type==1 时退名字含「喜欢」者，再无才判失败。
+        // v59（任务三）：选歌单复核——优先级：① 名称含
+        // 「我喜欢」（官方就叫「我喜欢的音乐」）；② type==1
+        // 里列表计数最大者（v56 口径）；③ 名称含「喜欢」。
+        // 与 likedFingerprint 共用 pickLikedPlaylist，指纹与
+        // 全量同源。12:31 设备实证选单无误（普查计数与详情
+        // 一致），本改动是把口径钉死、防多张 type==1 时认错。
         let typeOnes = playlists.filter { $0.type == 1 }
-        var liked = typeOnes.first
-        for candidate in typeOnes
-        where candidate.trackCount > (liked?.trackCount ?? -1) {
-            liked = candidate
-        }
-        if liked == nil {
-            liked = playlists.first { $0.name.contains("喜欢") }
-        }
+        let liked = Self.pickLikedPlaylist(from: playlists)
         guard let liked else {
             lastCollectionProbe = "探针：\(collectionProbePrefix)"
                 + " 歌单\(playlists.count)个 无type1喜欢歌单"
@@ -1301,6 +1331,55 @@ extension QishuiClient {
                 }
             }
         }
+        // v59（任务三）：双拉差分——同一张选中歌单的详情隔
+        // 约 1 秒连发第二次（nonce 随 platform 的 _juhe_ts
+        // 逐发不同），比两次条数与 ID 集哈希：不同 = 服务端
+        // 正在分步传播（12:31 实证 5→6、分钟级最终一致）；
+        // 相同而与列表计数不符 = 另有问题（探针注明）。第
+        // 二次是更晚的快照、与第一次不同即以第二次为准发
+        // 布；第二次失败保留第一次。仅首拉 ≤200 首时做
+        // （页数有界、成本可控）。注意第二次调用会把详情侧
+        // 探针状态（自报/ID 集/页探针）刷新为第二次的值——
+        // 那正是更晚的事实，拼装在后、口径自洽。
+        var doubleFetchNote = ""
+        if playlistSongs.count <= 200 {
+            let firstHash = Self.shortHash(
+                playlistSongs.map { $0.id }.sorted()
+                    .joined(separator: ",")
+            )
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            var second = try? await likedPlaylistSongs(
+                playlistID: usedLiked.id,
+                ownerID: usedLiked.ownerID,
+                record: record, signed: true
+            )
+            if second == nil {
+                second = try? await likedPlaylistSongs(
+                    playlistID: usedLiked.id,
+                    ownerID: usedLiked.ownerID,
+                    record: record, signed: false
+                )
+            }
+            if let second {
+                let secondHash = Self.shortHash(
+                    second.map { $0.id }.sorted()
+                        .joined(separator: ",")
+                )
+                doubleFetchNote = " 双拉 \(playlistSongs.count)"
+                    + "/\(second.count) #\(firstHash)/#\(secondHash)"
+                    + (firstHash == secondHash ? " 同" : " 异")
+                if secondHash != firstHash {
+                    playlistSongs = second
+                }
+            } else {
+                doubleFetchNote = " 双拉 #\(firstHash)/二拉失败"
+            }
+            if usedLiked.trackCount > 0,
+               Int(usedLiked.trackCount) != playlistSongs.count {
+                doubleFetchNote += " 列表\(usedLiked.trackCount)"
+                    + "≠详情\(playlistSongs.count)"
+            }
+        }
         // v48：双集合合并——官方 App 的「我喜欢」= 喜欢歌单 +
         // 收藏集（/me/collection/mixed/）：设备实证新加的歌落进
         // 收藏集、歌单 8 小时不更新（见 V48-NOTES）。收藏集拉取
@@ -1367,15 +1446,18 @@ extension QishuiClient {
         // 「单曲补入 +1」。核查失败只记原因、不拖垮整槽。
         // v58：补入判据已按双条件纠偏（孙燕姿版 + 用户标记
         // 严格为真），详见 missingSongProbe 注释。
+        // v59：目标作废、核查降级为只报不补（见下方调用处与
+        // missingSongProbe 的 v59 注释），上段 v56 的「补入」
+        // 叙述自此失效。
         var singleNote = ""
         if merged.contains(where: { $0.title.contains("我怀念的") }) {
             singleNote = " 单曲《我怀念的》已在列表"
         } else {
+            // v59（任务六降级）：核查只报不补——《我怀念的》
+            // 已不在官方列表（用户此前测试时取消了），目标
+            // 作废；探针结论只记进本行，绝不据此增删列表。
             let probe = await missingSongProbe(record: record)
             singleNote = probe.note
-            if let song = probe.appendSong {
-                merged.append(song)
-            }
         }
         // v51：歌单数后拼服务端自报（有才拼），收藏集数后拼
         // 变体原始计数——判读：自报 ≠ 实拉 = 服务端生成滞后；
@@ -1430,15 +1512,84 @@ extension QishuiClient {
         // v56：mixed 形状段（顶层键 + total 类原值，抓到才拼）。
         let mixedReport = lastMixedShapeProbe.isEmpty
             ? "" : " mixed[\(lastMixedShapeProbe)]"
+        // v59（任务五）：create_time 形态段（抓到才拼）。
+        let createTimeReport = firstEntryCreateTimeForm.isEmpty
+            ? "" : " 首条ct[\(firstEntryCreateTimeForm)]"
         lastCollectionProbe = "探针：\(collectionProbePrefix)"
             + " 歌单 \(playlistSongs.count)\(selfReport)"
             + "\(listReport)\(idReport)\(pageReport)\(keyReport)"
-            + "\(censusReport)\(alternateNote)"
+            + "\(createTimeReport)"
+            + "\(censusReport)\(alternateNote)\(doubleFetchNote)"
             + " / 收藏集 \(collected.count)\(variantProbe)"
             + "\(mixedReport)"
             + " / 合并 \(merged.count)\(collectedNote)"
             + singleNote
         return merged
+    }
+
+    /// v59（任务五）：原始值形态描述——类型 + 值前 20 字符，
+    /// 只供探针判读字段形状（create_time 是纯数字串/微秒
+    /// /ISO 串），不记全值。
+    static func rawValueForm(_ raw: Any?) -> String {
+        guard let raw else { return "无" }
+        if let number = raw as? NSNumber {
+            return "数:" + String(number.stringValue.prefix(20))
+        }
+        if let text = raw as? String {
+            return "串:" + String(text.prefix(20))
+        }
+        return "其他:\(type(of: raw))"
+    }
+
+    /// v59（任务五）：create_time 多形态解析（毫秒）——v58
+    /// 只借 extractFavoriteTime 的 Int64 口径：16 位微秒、
+    /// 带小数的秒、ISO 字符串全灭（设备覆盖率 0/5）。现按
+    /// 形态分流：NSNumber / 纯数字串 / 带小数串走数值路
+    /// （≥1e15 按微秒 /1000、1e9–1e12 间按秒 ×1000、其余
+    /// 按毫秒），含 -/T/空格的串走 ISO8601（带与不带小数
+    /// 秒）与「yyyy-MM-dd HH:mm:ss」兜底；结果统一过合法
+    /// 窗口 [2000-01-01, 明天]。全程 Double 中转、窗口内才
+    /// 转 Int64，防溢出。仍只从条目侧取、不读实体。
+    static func favoriteMillisFromRaw(_ raw: Any) -> Int64 {
+        var millis: Double?
+        if let number = raw as? NSNumber {
+            millis = number.doubleValue
+        } else if let text = raw as? String {
+            let trimmed = text.trimmingCharacters(in: .whitespaces)
+            if let value = Double(trimmed) {
+                millis = value
+            } else {
+                let iso = ISO8601DateFormatter()
+                if let date = iso.date(from: trimmed) {
+                    millis = date.timeIntervalSince1970 * 1000
+                } else {
+                    let isoFractional = ISO8601DateFormatter()
+                    isoFractional.formatOptions = [
+                        .withInternetDateTime, .withFractionalSeconds,
+                    ]
+                    if let date = isoFractional.date(from: trimmed) {
+                        millis = date.timeIntervalSince1970 * 1000
+                    } else {
+                        let spaceForm = DateFormatter()
+                        spaceForm.dateFormat = "yyyy-MM-dd HH:mm:ss"
+                        spaceForm.timeZone = TimeZone(
+                            secondsFromGMT: 8 * 3600
+                        )
+                        if let date = spaceForm.date(from: trimmed) {
+                            millis = date.timeIntervalSince1970 * 1000
+                        }
+                    }
+                }
+            }
+        }
+        guard var v = millis, v > 0 else { return 0 }
+        if v >= 1e15 { v /= 1000 }
+        else if v >= 1e9, v < 1e12 { v *= 1000 }
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        guard v >= 946_684_800_000, v <= nowMs + 86_400_000 else {
+            return 0
+        }
+        return Int64(v)
     }
 
     /// v56：id 短哈希（FNV-1a 截断 4 位 hex，确定性、不随机）
@@ -1468,6 +1619,13 @@ extension QishuiClient {
     /// 候选（上限 4）× ID 双形（track / media）× mget 签名 /
     /// 公开双路，全灭留凝缩失败矩阵。核查请求随调用方
     /// likedSongs 的 load 生命周期走（v57 起即如此，不变）。
+    /// v59（任务六降级）：核查目标作废——《我怀念的》已不
+    /// 在官方我喜欢里（用户 2026-11-30 12:30 确认此前测试
+    /// 时取消了）。本探针降为纯观察：双条件判据与结论口径
+    /// 全保留、候选扩到 2 页搜索（收集 ≤12、探针打前 3 个
+    /// 「标题-歌手」+同名总数），但**绝不据此增删列表**
+    /// （appendSong 恒 nil）；汽水列表的对齐靠任务一的长
+    /// 收敛（ID 集稳定判据），不再靠单曲补入。
     private func missingSongProbe(
         record: QishuiRecord
     ) async -> (note: String, appendSong: Song?) {
@@ -1480,28 +1638,47 @@ extension QishuiClient {
         }
         var candidates: [Candidate] = []
         var sawSameTitle = false
+        // v59（任务六）：同名候选预览——前 3 个「标题-歌手」
+        // （各截断 30 字）与同名总数入探针，「无孙燕姿版」
+        // 的结论从此可核查（候选到底是谁一目了然）。
+        var sameTitleCount = 0
+        var previewParts: [String] = []
         for item in rawItems {
             let entity = QishuiJSON.obj(item, "entity")
             let parsed = entity.isEmpty ? item : entity
             guard let song = Self.song(from: parsed),
                   song.title.contains("我怀念的") else { continue }
             sawSameTitle = true
+            sameTitleCount += 1
+            if previewParts.count < 3 {
+                previewParts.append(
+                    String("\(song.title)-\(song.artist)".prefix(30))
+                )
+            }
             // v58 条件①（候选关）：艺人不符直接跳过——同名
             // 异版（崔佳莹版）连候选都不许进。
             guard song.artist.contains("孙燕姿") else { continue }
+            // v59：候选收集上限 12（搜索 2 页口径）；路线试
+            // 探仍只取前 4（见下方 prefix(4)），成本不放大。
+            if candidates.count >= 12 { continue }
             let mediaID = Self.entryMediaID(item)
                 ?? (entity.isEmpty ? nil : Self.entryMediaID(entity))
             candidates.append(Candidate(song: song, mediaID: mediaID))
         }
+        let preview = sameTitleCount == 0 ? ""
+            : " 候选\(sameTitleCount)["
+                + previewParts.joined(separator: " / ") + "]"
         if candidates.isEmpty {
             return (sawSameTitle
-                ? " 单曲核查：同名候选无孙燕姿版"
+                ? " 单曲核查：同名候选无孙燕姿版" + preview
                 : " 单曲核查：搜索无《我怀念的》候选", nil)
         }
         var matrix: [String] = []
         // 实体可达但未过条件②的最好证据（false 优先于无字段）。
         var reachableFalse: String?
         var reachableNoFlag: String?
+        // v59：标记为真的证据（只记录、永不补入）。
+        var reachableTrue: String?
         for candidate in candidates.prefix(4) {
             let hash = Self.shortHash(candidate.song.id)
             var routes: [(id: String, form: String, signed: Bool)] = [
@@ -1539,15 +1716,18 @@ extension QishuiClient {
                     let flagsText = scan.flags.isEmpty
                         ? " 无红心标记字段"
                         : " " + scan.flags.joined(separator: " ")
-                    // v58 条件②：仅用户维度标记严格为真才补。
+                    // v58 条件②：仅用户维度标记严格为真才算
+                    // 「账号侧确实收藏了」。
+                    // v59（任务六降级）：命中也只记证据、不补
+                    // 入——目标歌已不在官方列表，列表对齐靠
+                    // 收敛重试，不靠单曲核查增删。
                     switch Self.userCollectedFlag(in: entity) {
                     case .some(true):
-                        var note = " 单曲核查：#\(hash) 命中[\(label)]"
-                            + flagsText + " 用户标记为真"
-                        if note.count > 200 {
-                            note = String(note.prefix(200)) + "…"
+                        if reachableTrue == nil {
+                            reachableTrue = "#\(hash) 命中[\(label)]"
+                                + flagsText
                         }
-                        return (note + " 单曲补入 +1", song)
+                        routeNotes.append("\(label):标记true")
                     case .some(false):
                         if reachableFalse == nil {
                             reachableFalse = "#\(hash) 命中[\(label)]"
@@ -1568,6 +1748,15 @@ extension QishuiClient {
                 }
             }
             matrix.append("#\(hash)[\(routeNotes.joined(separator: " "))]")
+        }
+        // v59：标记为真也只是记录（不补入）——结论如实落字。
+        if let reachableTrue {
+            var note = " 单曲核查：" + reachableTrue
+                + " 用户标记为真（仅记录·不补入）" + preview
+            if note.count > 200 {
+                note = String(note.prefix(200)) + "…"
+            }
+            return (note, nil)
         }
         // 没补入：优先报「实体可达·用户标记 false」（孙燕姿版
         // 明明在、只是用户标记为假——与全灭是两回事）。
@@ -1705,18 +1894,31 @@ extension QishuiClient {
         keyword: String, record: QishuiRecord?
     ) async -> [[String: Any]] {
         let searchID = String(Int(Date().timeIntervalSince1970 * 1000))
-        guard let data = try? await platform(path: "/search/", body: [
-            "q": keyword, "cursor": "0",
-            "search_id": searchID, "from_search_id": searchID,
-            "search_method": "input", "search_type": "track",
-            "search_scene": "normal", "scene_name": "search",
-            "ab_param": "", "last_viewed_media": [String: Any](),
-        ], signed: false, record: record) else { return [] }
-        let groups = QishuiJSON.arr(data, "result_groups")
-        guard let group = groups.first(where: {
-            QishuiJSON.str($0, "id") == "tracks"
-        }) ?? groups.first else { return [] }
-        return QishuiJSON.arr(group, "data")
+        var items: [[String: Any]] = []
+        var cursor = "0"
+        // v59（任务六）：扩到 2 页（与 search() 同游标口径：
+        // result_groups 里 tracks 组的 next_cursor/has_more）。
+        for _ in 0..<2 {
+            guard let data = try? await platform(path: "/search/", body: [
+                "q": keyword, "cursor": cursor,
+                "search_id": searchID, "from_search_id": searchID,
+                "search_method": "input", "search_type": "track",
+                "search_scene": "normal", "scene_name": "search",
+                "ab_param": "", "last_viewed_media": [String: Any](),
+            ], signed: false, record: record) else { break }
+            let groups = QishuiJSON.arr(data, "result_groups")
+            guard let group = groups.first(where: {
+                QishuiJSON.str($0, "id") == "tracks"
+            }) ?? groups.first else { break }
+            let page = QishuiJSON.arr(group, "data")
+            items += page
+            let next = QishuiJSON.str(group, "next_cursor")
+            guard QishuiJSON.bool(group, "has_more"),
+                  !page.isEmpty, !next.isEmpty, next != cursor
+            else { break }
+            cursor = next
+        }
+        return items
     }
 
     /// v56：我喜欢指纹（前台快轮询专用）——只拉喜欢歌单详情
@@ -1727,14 +1929,12 @@ extension QishuiClient {
     /// 不写 lastCollectionProbe 等探针状态，不与全量路互相污染。
     func likedFingerprint(record: QishuiRecord) async -> String? {
         let playlists = try? await accountPlaylists(record: record)
-        // v56：选单口径与 likedSongs 对齐（type==1 里列表计数
-        // 最大者），指纹与全量内容同源、比对才有意义。
-        var liked = playlists?.first(where: { $0.type == 1 })
-        for candidate in playlists ?? [] where candidate.type == 1
-            && candidate.trackCount > (liked?.trackCount ?? -1) {
-            liked = candidate
-        }
-        guard let liked else { return nil }
+        // v59：选单口径与 likedSongs 共用 pickLikedPlaylist；
+        // 指纹纳入歌单列表计数（n）——服务端分步传播时列表
+        // 计数先变，指纹察觉后立刻触发槽刷新（任务一配套）。
+        guard let playlists,
+              let liked = Self.pickLikedPlaylist(from: playlists)
+        else { return nil }
         let body: [String: Any] = [
             "playlist_id": liked.id, "owner_id": liked.ownerID,
             "count": 100, "cursor": "", "type": 1,
@@ -1760,7 +1960,8 @@ extension QishuiClient {
         }
         let hasMore = ["has_more", "hasMore", "has_next", "more"]
             .contains { QishuiJSON.bool(data, $0) }
-        return ids.joined(separator: ",")
+        return "n\(liked.trackCount)|"
+            + ids.joined(separator: ",")
             + "|m" + (hasMore ? "1" : "0")
     }
 
@@ -2014,6 +2215,14 @@ extension QishuiClient {
             rawTotal += entries.count
             pageCounts.append(entries.count)
             emptyStreak = entries.isEmpty ? emptyStreak + 1 : 0
+            // v59（任务五）：第一页第一条的 create_time 原始
+            // 形态留存（只记一次/轮，likedSongs 拼进探针）。
+            if cursor.isEmpty, firstEntryCreateTimeForm.isEmpty,
+               let firstEntry = entries.first {
+                firstEntryCreateTimeForm = Self.rawValueForm(
+                    firstEntry["create_time"]
+                )
+            }
             for entry in entries {
                 if let song = Self.songFromCollectionEntry(entry) {
                     songs.append(song)
