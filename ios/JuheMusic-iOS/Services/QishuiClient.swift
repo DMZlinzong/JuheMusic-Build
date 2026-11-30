@@ -3505,7 +3505,7 @@ extension QishuiClient {
         // v67（任务二）：这首歌的全部已知身份（复查判成员
         // 用）——qishuiId 本体 + 挂载的 media_id / track 实体
         // id（有才算），接力每发再并入本发 id。
-        let knownIDs: Set<String> = [trackID]
+        var knownIDs: Set<String> = [trackID]
         if let mediaID = song.qishuiMediaID {
             knownIDs.insert(mediaID)
         }
