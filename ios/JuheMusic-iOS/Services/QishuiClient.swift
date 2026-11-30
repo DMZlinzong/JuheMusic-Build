@@ -520,6 +520,17 @@ final class QishuiClient: ObservableObject {
     /// 态）——v58 提取全灭（覆盖率 0/5），靠它定 create_time
     /// 到底是微秒/小数秒/ISO 哪种形状，对症修提取。
     private var firstEntryCreateTimeForm: String = ""
+    /// v60（任务二）：喜欢详情首条条目的 create_time 递归键
+    /// 路径清单（深度 ≤3、逗号连接、截断）与主路径命中统计
+    /// ——v59 设备实证顶层无 create_time（首条ct[无]）、提取
+    /// 仍 0/7，本版把嵌套层级摊开定真实路径。likedSongs 每
+    /// 轮重置、likedPlaylistSongs 写、likedSongs 拼进探针。
+    private var firstEntryCreateTimePaths: String = ""
+    private var createTimePathHitNote: String = ""
+    /// v60（任务三）：喜欢歌单原始解析（去重前）中同 track
+    /// id 出现 ≥2 次的首个曲目标题（截断）——判「少一首」
+    /// 是否被重复条目顶替。likedPlaylistSongs 每轮写。
+    private var playlistDuplicateTitle: String = ""
     /// v43（ITEM W1）：最近一次取消收藏实际发了什么（只记发数与
     /// 第二发的 key 类型，不记任何 id 值）。由 setCollected 写、
     /// MusicSourceAPI.qishuiLikedSongs 读后清空并拼进首页诊断行，
@@ -1121,6 +1132,16 @@ extension QishuiClient {
                 if validated != 0 { favoriteTime = validated; break }
             }
         }
+        // v60（任务二）：顶层没有再往嵌套层找——v59 设备实证
+        // 条目顶层无 create_time、疑在条目侧包裹的嵌套层：递
+        // 归找路径、只认条目侧包裹层（实体层是歌曲创建时
+        // 间、禁用），见 entrySideCreateTimeMillis。
+        if favoriteTime == 0 {
+            for dict in wrappers + [item] {
+                let deep = Self.entrySideCreateTimeMillis(from: dict)
+                if deep != 0 { favoriteTime = deep; break }
+            }
+        }
         return Song(
             id: id,
             title: name,
@@ -1215,6 +1236,9 @@ extension QishuiClient {
         mixedShapeCaptured = false
         // v59：create_time 形态探针按轮重置（详情第一页重抓）。
         firstEntryCreateTimeForm = ""
+        // v60（任务二）：create_time 路径探针按轮重置。
+        firstEntryCreateTimePaths = ""
+        createTimePathHitNote = ""
         let playlists = try await accountPlaylists(record: record)
         // v56：歌单普查——全部歌单的 type / 列表计数 / id 短
         // 哈希入探针。设备实证官方 App 我喜欢 5 首、聚合只读
@@ -1513,8 +1537,17 @@ extension QishuiClient {
         let mixedReport = lastMixedShapeProbe.isEmpty
             ? "" : " mixed[\(lastMixedShapeProbe)]"
         // v59（任务五）：create_time 形态段（抓到才拼）。
-        let createTimeReport = firstEntryCreateTimeForm.isEmpty
+        var createTimeReport = firstEntryCreateTimeForm.isEmpty
             ? "" : " 首条ct[\(firstEntryCreateTimeForm)]"
+        // v60（任务二）：递归路径清单（截断）+ 主路径命中段。
+        if !firstEntryCreateTimePaths.isEmpty {
+            createTimeReport += " 路径["
+                + String(firstEntryCreateTimePaths.prefix(120))
+                + "]"
+        }
+        if !createTimePathHitNote.isEmpty {
+            createTimeReport += " \(createTimePathHitNote)"
+        }
         lastCollectionProbe = "探针：\(collectionProbePrefix)"
             + " 歌单 \(playlistSongs.count)\(selfReport)"
             + "\(listReport)\(idReport)\(pageReport)\(keyReport)"
@@ -1524,6 +1557,19 @@ extension QishuiClient {
             + "\(mixedReport)"
             + " / 合并 \(merged.count)\(collectedNote)"
             + singleNote
+        // v60（任务三）：曲目名单——本次合并发布的全部标题
+        // （每首截 8 字、顿号连接、整段截断），用户可逐首对
+        // 官方名单点名缺哪首；歌单原始解析有同 id 重复时附
+        // 注「重复:<标题>」。
+        let nameList = merged
+            .map { String($0.title.prefix(8)) }
+            .joined(separator: "、")
+        var nameReport = " 名单["
+            + String(nameList.prefix(200)) + "]"
+        if !playlistDuplicateTitle.isEmpty {
+            nameReport += " 重复:\(playlistDuplicateTitle)"
+        }
+        lastCollectionProbe += nameReport
         return merged
     }
 
@@ -1590,6 +1636,126 @@ extension QishuiClient {
             return 0
         }
         return Int64(v)
+    }
+
+    /// v60（任务二）：create_time 键路径递归扫描（深度 ≤3，
+    /// 只下钻 dict 与「dict 数组的首元」）：返回全部命中路径
+    /// （点分、字典序遍历、保序），形如
+    /// media.track_entity.create_time。v59 只探条目顶层报
+    /// 「无」，本版据此定 create_time 的真实层级。
+    static func createTimePaths(
+        in dict: [String: Any], prefix: String = "", depth: Int = 1
+    ) -> [String] {
+        var out: [String] = []
+        for key in dict.keys.sorted() {
+            let path = prefix.isEmpty ? key : prefix + "." + key
+            if key == "create_time" { out.append(path) }
+            guard depth < 3, let value = dict[key] else { continue }
+            if let child = value as? [String: Any] {
+                out += createTimePaths(
+                    in: child, prefix: path, depth: depth + 1)
+            } else if let array = value as? [[String: Any]],
+                      let first = array.first {
+                out += createTimePaths(
+                    in: first, prefix: path + "[]", depth: depth + 1)
+            }
+        }
+        return out
+    }
+
+    /// v60（任务二）：trackEntity(from:) 的键路径版——按同一
+    /// 候选序返回实体 dict 在条目内的路径（空数组 = 条目自
+    /// 身即实体），供 create_time 路径分层判读。
+    static func trackEntityPath(in item: [String: Any]) -> [String] {
+        if !QishuiJSON.obj(item, "track_entity").isEmpty {
+            return ["track_entity"]
+        }
+        let entityMedia = QishuiJSON.obj(
+            QishuiJSON.obj(item, "entity"), "media")
+        if !QishuiJSON.obj(entityMedia, "track_entity").isEmpty {
+            return ["entity", "media", "track_entity"]
+        }
+        if !QishuiJSON.obj(QishuiJSON.obj(item, "media"),
+                           "track_entity").isEmpty {
+            return ["media", "track_entity"]
+        }
+        if !QishuiJSON.obj(QishuiJSON.obj(item, "entity"),
+                           "track").isEmpty {
+            return ["entity", "track"]
+        }
+        if !QishuiJSON.obj(item, "track").isEmpty {
+            return ["track"]
+        }
+        return []
+    }
+
+    /// v60（任务二）：路径分层——命中路径经过 track_entity /
+    /// base_info 任一键、或落在实体 dict 之内（实体路径为其
+    /// 前缀），记实体层。实体层是歌曲本体，其 create_time
+    /// 是曲目创建时间、不是收藏时间，禁止提取。
+    static func isEntityLayerPath(
+        _ path: String, entityPath: [String]
+    ) -> Bool {
+        let parts = path.split(separator: ".").map(String.init)
+        if parts.contains("track_entity")
+            || parts.contains("base_info") {
+            return true
+        }
+        if !entityPath.isEmpty, parts.count > entityPath.count,
+           Array(parts.prefix(entityPath.count)) == entityPath {
+            return true
+        }
+        return false
+    }
+
+    /// v60（任务二）：按点分路径取嵌套值（路径段带 [] 后缀
+    /// = 取该键数组的首元），取不到为 nil。
+    static func valueAtPath(
+        _ parts: [String], in dict: [String: Any]
+    ) -> Any? {
+        var current: Any = dict
+        for part in parts {
+            if part.hasSuffix("[]") {
+                let key = String(part.dropLast(2))
+                guard let container = current as? [String: Any],
+                      let array = container[key] as? [[String: Any]],
+                      let first = array.first else { return nil }
+                current = first
+            } else {
+                guard let container = current as? [String: Any],
+                      let next = container[part] else { return nil }
+                current = next
+            }
+        }
+        return current
+    }
+
+    /// v60（任务二）：条目侧 create_time 提取——在给定 dict
+    /// （条目或其包裹）内递归找 create_time（深度 ≤3），只认
+    /// 条目侧包裹层的路径（条目被加入歌单的记录层）；实体层
+    /// 路径禁用（见 isEntityLayerPath）。按路径浅 → 深取第
+    /// 一个能解析出合法毫秒的值（形态解析沿用
+    /// favoriteMillisFromRaw：秒/毫秒/微秒/小数秒/ISO）。
+    /// 给定 dict 本身即实体（无独立包裹层）时返回 0。
+    static func entrySideCreateTimeMillis(
+        from dict: [String: Any]
+    ) -> Int64 {
+        let entityPath = trackEntityPath(in: dict)
+        guard !entityPath.isEmpty else { return 0 }
+        let candidates = createTimePaths(in: dict)
+            .filter { !isEntityLayerPath($0, entityPath: entityPath) }
+            .sorted { a, b in
+                a.split(separator: ".").count
+                    < b.split(separator: ".").count
+            }
+        for path in candidates {
+            let parts = path.split(separator: ".").map(String.init)
+            if let raw = valueAtPath(parts, in: dict) {
+                let millis = favoriteMillisFromRaw(raw)
+                if millis != 0 { return millis }
+            }
+        }
+        return 0
     }
 
     /// v56：id 短哈希（FNV-1a 截断 4 位 hex，确定性、不随机）
@@ -2173,6 +2339,7 @@ extension QishuiClient {
         playlistIDCompleted = 0
         playlistDetailKeys = ""
         playlistPageProbe = ""
+        playlistDuplicateTitle = ""
         // v54：页级探针素材——每页原始条数、停因、末页
         // has_more。v53 设备实证详情顶层确有 has_more /
         // next_cursor、曲目在 media_entities（键名清单在
@@ -2181,6 +2348,14 @@ extension QishuiClient {
         // 端明示还有）会被误停。本版翻页判定前置，空页按
         // 游标续翻（连续空页 ≥3 才停），停因细分入探针。
         var pageCounts: [Int] = []
+        // v60（任务二）：create_time 主路径命中统计（全部页
+        // 累计）——主路径 = 首条条目里第一个条目侧路径（按
+        // 浅 → 深；全为实体层时退第一个命中路径），首条定
+        // 标后逐条计数。
+        var ctPrimaryPath: String?
+        var ctPrimaryIsEntity = false
+        var ctPathHits = 0
+        var ctEntriesSeen = 0
         var pageStop = "上限"
         var lastHasMore = false
         var emptyStreak = 0
@@ -2222,6 +2397,37 @@ extension QishuiClient {
                 firstEntryCreateTimeForm = Self.rawValueForm(
                     firstEntry["create_time"]
                 )
+                // v60（任务二）：首条递归路径清单 + 主路径定
+                // 标（条目侧优先、按浅 → 深；全为实体层时主
+                // 路径退第一个命中，探针据分层如实报）。
+                let paths = Self.createTimePaths(in: firstEntry)
+                firstEntryCreateTimePaths = paths
+                    .joined(separator: ",")
+                let entityPath = Self.trackEntityPath(in: firstEntry)
+                let entrySide = paths
+                    .filter {
+                        !Self.isEntityLayerPath(
+                            $0, entityPath: entityPath)
+                    }
+                    .sorted { a, b in
+                        a.split(separator: ".").count
+                            < b.split(separator: ".").count
+                    }
+                ctPrimaryPath = entrySide.first ?? paths.first
+                ctPrimaryIsEntity = entrySide.isEmpty
+                    && !paths.isEmpty
+            }
+            // v60（任务二）：主路径命中逐条计数（定标当页起计，
+            // 首条自身计入）。
+            if let primary = ctPrimaryPath {
+                let parts = primary.split(separator: ".")
+                    .map(String.init)
+                for entry in entries {
+                    ctEntriesSeen += 1
+                    if Self.valueAtPath(parts, in: entry) != nil {
+                        ctPathHits += 1
+                    }
+                }
             }
             for entry in entries {
                 if let song = Self.songFromCollectionEntry(entry) {
@@ -2261,6 +2467,32 @@ extension QishuiClient {
         playlistPageProbe = "页\(pageCounts.count) \(countsText)"
             + " has末\(lastHasMore ? "真" : "假")"
             + (pageStop == "has假" ? "" : " \(pageStop)")
+        // v60（任务二）：create_time 路径命中收尾——主路径在
+        // 实体层时如实报「ct仅实体层·不用」（那是歌曲创建
+        // 时间、非收藏时间）；条目侧报路径与命中数，提取覆
+        // 盖看组装层时戳段；首条三层内根本没有时报「ct径:无」。
+        if let primary = ctPrimaryPath {
+            if ctPrimaryIsEntity {
+                createTimePathHitNote = "ct仅实体层·不用"
+                    + " 径:\(primary)"
+                    + " 命中\(ctPathHits)/\(ctEntriesSeen)"
+            } else {
+                createTimePathHitNote = "径:\(primary)"
+                    + " 命中\(ctPathHits)/\(ctEntriesSeen)"
+            }
+        } else {
+            createTimePathHitNote = "ct径:无"
+        }
+        // v60（任务三）：去重前记重复——同 track id 解析出
+        // ≥2 条时，首个重复者的标题留给名单探针（判「少一
+        // 首」是否被重复条目顶替）。
+        var idCounts: [String: Int] = [:]
+        for song in songs { idCounts[song.id, default: 0] += 1 }
+        if let dup = songs.first(where: {
+            (idCounts[$0.id] ?? 0) > 1
+        }) {
+            playlistDuplicateTitle = String(dup.title.prefix(8))
+        }
         var seen: Set<String> = []
         var result = songs.filter { seen.insert($0.id).inserted }
         // v52：ID 全集对差补全——ID 集比实拉多时，缺的多半
