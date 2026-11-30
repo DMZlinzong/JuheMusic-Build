@@ -747,8 +747,8 @@ final class QishuiClient: ObservableObject {
         let data = Data(cookie.utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: passportCookieService,
-            kSecAttrAccount as String: passportCookieAccount,
+            kSecAttrService as String: Self.passportCookieService,
+            kSecAttrAccount as String: Self.passportCookieAccount,
             kSecAttrAccessible as String:
                 kSecAttrAccessibleAfterFirstUnlock,
         ]
