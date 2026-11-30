@@ -286,12 +286,44 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         } else {
             qqWriteParamProbeText = text
         }
+        // v63（任务二③）：参数账只追加会随本程写操作无限膨
+        // 胀、把结论越推越靠后——留尾 800 字封顶，最新的一
+        // 试永远在行内。
+        if let text = qqWriteParamProbeText, text.count > 800 {
+            qqWriteParamProbeText = String(text.suffix(800))
+        }
         qqWriteProbeLock.unlock()
     }
     static func qqWriteParamProbeSuffix() -> String {
         qqWriteProbeLock.lock()
         defer { qqWriteProbeLock.unlock() }
         return qqWriteParamProbeText.map { " \($0)" } ?? ""
+    }
+    /// v63（任务二③）：最近一次 QQ 写的复查结论——覆盖式
+    /// 单槽（「写后复查 已变/未变/未知」「换typeN后成」），
+    /// 与参数账分开存：v62 设备截图里结论没出现在页脚——
+    /// 它落进静态探针的时机比写参晚约 6–15 秒（两次静置 +
+    /// 两次 DissInfo 全量现拉），截图前最后一次组装发生在
+    /// 写参已记、结论未记的空窗里，其后又只有网易单槽快刷
+    /// （不重组 QQ 行），结论始终没被组装带出。本槽只存最
+    /// 新一条、短串定长，组装时排在写段最前，下一次全量或
+    /// QQ 槽组装必带出且位置固定（详见 V63-NOTES 排查节）。
+    private static var qqVerifyProbeText: String?
+    static func recordQQVerifyProbe(_ text: String) {
+        qqWriteProbeLock.lock()
+        qqVerifyProbeText = text
+        qqWriteProbeLock.unlock()
+    }
+    static func qqVerifyProbeSuffix() -> String {
+        qqWriteProbeLock.lock()
+        defer { qqWriteProbeLock.unlock() }
+        return qqVerifyProbeText.map { " \($0)" } ?? ""
+    }
+    /// v63（任务二③）：复查结论统一落点——参数账留全程历
+    /// 史、结论槽只留最新，两边同记，组装时结论槽排前。
+    static func recordQQVerifyConclusion(_ text: String) {
+        recordQQWriteParamProbe(text)
+        recordQQVerifyProbe(text)
     }
     /// v59：网易喜欢歌单最近一次 trackCount（neteaseLibrary
     /// 本体在拿到歌单列表处写，likelist 胜出时同样有效）。
@@ -1719,6 +1751,17 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         likedItems += likedSongs.prefix(60).map {
             RecommendationItem(title: $0.title, subtitle: $0.artist, song: $0, keyword: nil)
         }
+        // v63（任务二③）：QQ 写段提前到本行一切追加段之首
+        // （分区/时戳/估时之前）——v62 时写段排在最末，复查
+        // 结论又比写参晚约 6–15 秒才落探针，组装空窗里截的
+        // 图只见写参不见结论（详见 V63-NOTES 排查节）。段
+        // 内序：复查结论（覆盖槽、最新一条）→ 重试结论 →
+        // 逐试参数账。
+        if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
+            diagnostics[idx] += Self.qqVerifyProbeSuffix()
+            diagnostics[idx] += Self.qqWriteProbeSuffix()
+            diagnostics[idx] += Self.qqWriteParamProbeSuffix()
+        }
         // v40（ITEM Q2）：第三段计数——合并分区里 QQ 歌的实际
         // 条数，追加到先前记下的 QQ 我喜欢诊断条（原地改写）。
         if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
@@ -1750,12 +1793,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             diagnostics[idx] += Self.estimateSortMarker(
                 lists: mergeLists, index: 2)
         }
-        // v60（任务一）：最近一次 QQ 写重试结论拼 QQ 行尾。
-        // v61（任务二 b）：逐试参数账紧随其后。
-        if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
-            diagnostics[idx] += Self.qqWriteProbeSuffix()
-            diagnostics[idx] += Self.qqWriteParamProbeSuffix()
-        }
+        // （QQ 写段已前移到分区段之前，见上方 v63 注。）
         likedDiagnostics = diagnostics.filter {
             $0.hasPrefix("QQ 我喜欢") || $0.hasPrefix("网易 我喜欢")
                 || $0.hasPrefix("汽水 我喜欢")
@@ -1942,6 +1980,14 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         likedItems += likedSongs.prefix(60).map {
             RecommendationItem(title: $0.title, subtitle: $0.artist, song: $0, keyword: nil)
         }
+        // v63（任务二③）：QQ 写段前移，口径同 homeFeed 组
+        // 装路（复查结论 → 重试结论 → 逐试参数账，排在本行
+        // 一切追加段之首）。
+        if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
+            diagnostics[idx] += Self.qqVerifyProbeSuffix()
+            diagnostics[idx] += Self.qqWriteProbeSuffix()
+            diagnostics[idx] += Self.qqWriteParamProbeSuffix()
+        }
         if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
             let inSection = likedSongs.filter { $0.source == .qq }.count
             diagnostics[idx] += "（分区 \(inSection) 首）"
@@ -1971,12 +2017,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             diagnostics[idx] += Self.estimateSortMarker(
                 lists: mergeLists, index: 2)
         }
-        // v60（任务一）：QQ 写重试结论，口径同 homeFeed 组装路。
-        // v61（任务二 b）：逐试参数账紧随其后。
-        if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
-            diagnostics[idx] += Self.qqWriteProbeSuffix()
-            diagnostics[idx] += Self.qqWriteParamProbeSuffix()
-        }
+        // （QQ 写段已前移到分区段之前，见上方 v63 注。）
         let section = RecommendationSection(
             title: "收藏歌曲", items: likedItems,
             allSongs: likedSongs.isEmpty ? nil : likedSongs
@@ -2326,18 +2367,27 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             // 包码不可信（v61 实证 Del 回 code=0 却服务端不
             // 删）：写前先查当前状态、已达目标态直接成功不发
             // 写；发写后以「复查状态翻转」为最终判据（见
-            // qqVerifyFavoriteState）。写传输走 v62 任务一的
+            // qqVerifyFavoriteOutcome）。写传输走 v62 任务一的
             // 安卓写路（qqAndroidWriteCall），读路不动。历史：
             // v40/v60 的「首试 + 刷新会话重试一次」保留在下方
-            // 「回包不可接受」分支（回包已接受但复查未变时不
-            // 再重发写，避免对同一发写重复空转）。
-            let writeParam: [String: Any] = [
-                "dirId": 201,
-                "v_songInfo": [[
-                    "songId": numericId,
-                    "songType": song.qqSongType ?? 0,
-                ]],
-            ]
+            // 「回包不可接受」分支（同参数不因复查未变而重
+            // 发；v63 起 Del 复查未变另有换 type 一发，参数
+            // 已变、不算同发空转，见下方换 type 段）。
+            // v63（任务二②）：写参按 type 值现构——首试用歌
+            // 的存值（nil 按 0），Del 复查未变时换另一个 type
+            // 值再发一次（见下方换 type 段），两发共用同一构
+            // 造，差异只有 songType 本身。
+            let storedType = song.qqSongType ?? 0
+            func makeWriteParam(_ typeValue: Int) -> [String: Any] {
+                [
+                    "dirId": 201,
+                    "v_songInfo": [[
+                        "songId": numericId,
+                        "songType": typeValue,
+                    ]],
+                ]
+            }
+            let writeParam = makeWriteParam(storedType)
             let writeMethod = collected ? "AddSonglist" : "DelSonglist"
             let writeOpText = collected ? "收" : "删"
             let writeTitleText = String(song.title.prefix(6))
@@ -2359,12 +2409,46 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             // 与标题（「QQ写参 <收|删> <标题> id type 试
             // code」），防同屏多次写操作互相歧义；type 记原
             // 值（nil 记「空」，与写参里的 ?? 0 区分）。
+            // v63（任务二①）：每试再记回包摘要——回包 data 的
+            // 顶层键清单 + retCode/code/subCode/msg/message
+            // 等关键键的原值（整段 ≤160 字）；data 拿不到
+            // （非 JSON / 缺 req_0 / 传输层失败）记「无回
+            // 包」。回包码会撒谎（v61/v62 实证 code=0 不
+            // 删），回包里还有什么字段、下次判读就靠这段。
+            func writeResponseSummary(
+                _ data: [String: Any]?
+            ) -> String {
+                guard let data else { return "无回包" }
+                var parts: [String] = []
+                let keys = data.keys.sorted()
+                parts.append(
+                    "键[" + keys.prefix(10)
+                        .joined(separator: ",") + "]")
+                for key in ["retCode", "code", "subCode",
+                            "subcode", "msg", "message",
+                            "retMsg", "errMsg"] {
+                    guard let value = data[key] else { continue }
+                    let text = (value as? String)
+                        ?? (value as? NSNumber)?.stringValue
+                        ?? "\(value)"
+                    parts.append(
+                        "\(key)=\(String(text.prefix(30)))")
+                }
+                return String(
+                    parts.joined(separator: " ").prefix(160))
+            }
+            // v63（任务二②）：试次改自增计数——首试 1、回包
+            // 不可接受的刷新重试 2、Del 换 type 再试顺延，
+            // 账上顺序即实际发写顺序。
+            var writeAttemptCount = 0
             func writeAttempt(
-                _ session: MusicSession, attempt: Int
+                _ session: MusicSession, param: [String: Any],
+                typeText: String
             ) async -> (data: [String: Any]?, failure: String?) {
+                writeAttemptCount += 1
                 let outcome = await qqAndroidWriteCall(
                     module: "music.musicasset.PlaylistDetailWrite",
-                    method: writeMethod, param: writeParam,
+                    method: writeMethod, param: param,
                     session: session
                 )
                 let attemptCode = (outcome.data?["retCode"] as? Int)
@@ -2372,8 +2456,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                     ?? Self.qqCodeFromFailure(outcome.failure)
                 Self.recordQQWriteParamProbe(
                     "QQ写参 \(writeOpText) \(writeTitleText)"
-                    + " id=\(numericId) type=\(writeTypeText)"
-                    + " 试\(attempt) code=\(attemptCode ?? -1)")
+                    + " id=\(numericId) type=\(typeText)"
+                    + " 试\(writeAttemptCount)"
+                    + " code=\(attemptCode ?? -1)"
+                    + " \(writeResponseSummary(outcome.data))")
                 return outcome
             }
             // 回包可接受口径（安卓同）：拿到 data 且模块码
@@ -2387,7 +2473,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                     ?? (data["code"] as? Int)
                 return code == nil || code == 0 || code == 80092
             }
-            var result = await writeAttempt(session, attempt: 1)
+            // v63（任务二②）：被服务端接受的那一发所用的会
+            // 话留存——Del 换 type 再试沿用同一会话，不另起
+            // 凭证状态。
+            var acceptedSession = session
+            var result = await writeAttempt(
+                session, param: writeParam, typeText: writeTypeText)
             if !writeAccepted(result) {
                 // v60（任务一）：v59 设备实证 v40 重试仍不够——
                 // 用户在聚合内取消 QQ 收藏第一次必败（服务端
@@ -2408,8 +2499,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 // 结论由写探针记录（QQ写 重试后成/重试仍败）。
                 let refreshed = Self.refreshedQQSession(from: session)
                 try? await Task.sleep(nanoseconds: 800_000_000)
-                result = await writeAttempt(refreshed, attempt: 2)
+                result = await writeAttempt(
+                    refreshed, param: writeParam,
+                    typeText: writeTypeText)
                 if writeAccepted(result) {
+                    acceptedSession = refreshed
                     Self.recordQQWriteProbe("QQ写 重试后成")
                 } else {
                     let finalCode = (result.data?["retCode"] as? Int)
@@ -2434,15 +2528,61 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             // v62（任务二）：回包可接受 ≠ 成功——静置后复查
             // 状态，翻转到目标态才算成；两次复查都没翻转判
             // 失败（调用方乐观回滚 + 失败提示照旧）。
-            guard await qqVerifyFavoriteState(
-                session: session, song: song, target: collected
-            ) else {
-                throw SourceError.network(NSError(
-                    domain: "JuheMusic.qqLike", code: -4,
-                    userInfo: [NSLocalizedDescriptionKey:
-                        "QQ音乐\(collected ? "收藏" : "取消收藏")未成功："
-                        + "服务端回包已接受，但复查收藏状态未变化"]
-                ))
+            // v63（任务二②）：Del 首试（存 type 值）复查确定
+            // 未变时，自动换另一个 type 值再 Del 恰一次并复
+            // 查一次——v61/v62 两轮实证：存值 type=1 的歌
+            // Del 回 code=0 却不删，而收藏记录是 QQ 官方客
+            // 户端建的、其 (songId, songType) 配对里的 type
+            // 未必等于网页口 songtype；换值候选：存值 ≠0 试
+            // 0、存值 ==0（或缺失按 0 发出）试 1。换 type 只
+            // 限 Del、只此一次、仍须复查翻转才判成（回包码
+            // 照旧不作数）；Add 路不做（收藏无既有记录要配
+            // 对，v60 起实证可成）。
+            let verifyOutcome = await qqVerifyFavoriteOutcome(
+                session: session, song: song, target: collected,
+                delays: [1_200_000_000, 3_000_000_000]
+            )
+            switch verifyOutcome {
+            case .flipped:
+                Self.recordQQVerifyConclusion("写后复查 已变")
+            case .unknown:
+                Self.recordQQVerifyConclusion("写后复查 未知")
+            case .unchanged:
+                var resolvedBySwap = false
+                if !collected {
+                    let altType = storedType != 0 ? 0 : 1
+                    let swapResult = await writeAttempt(
+                        acceptedSession,
+                        param: makeWriteParam(altType),
+                        typeText: String(altType)
+                    )
+                    if writeAccepted(swapResult) {
+                        let swapOutcome =
+                            await qqVerifyFavoriteOutcome(
+                                session: session, song: song,
+                                target: collected,
+                                delays: [1_200_000_000]
+                            )
+                        if swapOutcome == .flipped {
+                            Self.recordQQVerifyConclusion(
+                                "换type\(altType)后成")
+                            resolvedBySwap = true
+                        } else if swapOutcome == .unknown {
+                            Self.recordQQVerifyConclusion(
+                                "写后复查 未知")
+                            resolvedBySwap = true
+                        }
+                    }
+                }
+                if !resolvedBySwap {
+                    Self.recordQQVerifyConclusion("写后复查 未变")
+                    throw SourceError.network(NSError(
+                        domain: "JuheMusic.qqLike", code: -4,
+                        userInfo: [NSLocalizedDescriptionKey:
+                            "QQ音乐\(collected ? "收藏" : "取消收藏")未成功："
+                            + "服务端回包已接受，但复查收藏状态未变化"]
+                    ))
+                }
             }
         case .qishui:
             guard let session = SessionStore.shared.session(for: .qishui),
@@ -2491,34 +2631,30 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         }
     }
 
-    /// v62（任务二）：写后复查（学安卓「复查状态 == 目标态
-    /// 才算成」）——回包被接受后静置约 1.2 秒查一次、未翻
-    /// 转再静置约 3 秒查第二次：任一次查到目标态记「写后
-    /// 复查 已变」判成；两次都是确定值且未翻转记「写后复
-    /// 查 未变」判败；两次都查不到（DissInfo 拉取失败、无
-    /// 法判定）记「写后复查 未知」并信回包判成——不让读路
-    /// 故障把已接受的写误判成失败（乐观回滚误伤）。
-    private func qqVerifyFavoriteState(
-        session: MusicSession, song: Song, target: Bool
-    ) async -> Bool {
+    /// v63（任务二②）：写后复查的原始结果——只查不判、不
+    /// 记探针，结论由调用方按场景落（首查与换 type 后再查
+    /// 的结论文案不同）。delays 逐个静置后各查一次：任一
+    /// 次查到目标态 = flipped；至少一次拿到确定值且始终
+    /// 未翻转 = unchanged；全部查不到（DissInfo 拉取失
+    /// 败、无法判定）= unknown。
+    private enum QQVerifyOutcome {
+        case flipped, unchanged, unknown
+    }
+
+    private func qqVerifyFavoriteOutcome(
+        session: MusicSession, song: Song, target: Bool,
+        delays: [UInt64]
+    ) async -> QQVerifyOutcome {
         var sawDefinite = false
-        for delay in [1_200_000_000, 3_000_000_000] {
-            try? await Task.sleep(nanoseconds: UInt64(delay))
+        for delay in delays {
+            try? await Task.sleep(nanoseconds: delay)
             guard let membership = await qqFavoriteMembership(
                 session: session, song: song
             ) else { continue }
             sawDefinite = true
-            if membership == target {
-                Self.recordQQWriteParamProbe("写后复查 已变")
-                return true
-            }
+            if membership == target { return .flipped }
         }
-        if !sawDefinite {
-            Self.recordQQWriteParamProbe("写后复查 未知")
-            return true
-        }
-        Self.recordQQWriteParamProbe("写后复查 未变")
-        return false
+        return sawDefinite ? .unchanged : .unknown
     }
 
     /// v60（任务一）：QQ 写重试前的凭证刷新——从入参会话出发：
