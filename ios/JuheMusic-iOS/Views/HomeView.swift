@@ -70,6 +70,11 @@ struct HomeView: View {
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
                         Task { await viewModel.revalidateFavorites() }
+                    } else {
+                        // v56：退后台/失去激活即停指纹快轮询（前台
+                        // 专属机制，iOS 不允许后台轮询）；回前台时
+                        // 上面的重验收尾会重新启轮询。
+                        Task { await viewModel.stopFavoritesFastPoll() }
                     }
                 }
                 .onChange(of: isActiveTab) { _, active in
