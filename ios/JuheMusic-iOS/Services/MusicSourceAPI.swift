@@ -2269,8 +2269,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 回执判成败——网易 EAPI /api/song/like {trackId, userid,
     /// like}（code==200 为成）；QQ musicu PlaylistDetailWrite 的
     /// AddSonglist/DelSonglist（dirId=201 我喜欢歌单，v_songInfo
-    /// [{songId 数字, songType}]，data 的 retCode/code==0 为成；
-    /// v40 Q3：首试回话异形时刷新会话自动重试一次再判）；
+    /// [{songId 数字, songType}]；v62 起 QQ 写走安卓写路传输、
+    /// 判据改写后复查状态翻转，回包码只作进复查的门票）；
     /// 汽水 /media/collect/ collect_action 1/0（platform 的 err
     /// 判错即成败）。任一失败抛 SourceError 带真实原因，调用方
     /// （播放页爱心）据此回滚乐观状态并提示。
@@ -2322,17 +2322,15 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                         "这首 QQ 歌曲缺少数字 id，刷新列表后重试"]
                 ))
             }
-            // v40（ITEM Q3）：写请求改「首试 + 刷新会话重试一次」——
-            // 设备实测第一次点必弹「响应不是 JSON」、第二次才成：
-            // 第一次写其实已在服务端生效（用户确认原平台已更新），
-            // 只是回话不是纯 JSON，qqCGICall 在解析关判死；第二次
-            // 点时列表已是目标状态，服务端回标准 JSON 包才过关。
-            // 安卓的 call 传输内建两段 requestOnce（会话层刷新 +
-            // 重试），异常永不冒到用户面前；iOS 此前无重试，把第
-            // 一次的异形回话直接判失败回滚。本轮把「用户手点的
-            // 第二次」改成代码自动做：首试不达标 → 从 SessionStore
-            // 重取最新会话快照（凭证可能已被登录层刷新）→ 同参数
-            // 重发一次，只按重试结果判成败；重试也败才抛错回滚。
+            // v62（任务二）：判据学安卓 changeSongLike——写回
+            // 包码不可信（v61 实证 Del 回 code=0 却服务端不
+            // 删）：写前先查当前状态、已达目标态直接成功不发
+            // 写；发写后以「复查状态翻转」为最终判据（见
+            // qqVerifyFavoriteState）。写传输走 v62 任务一的
+            // 安卓写路（qqAndroidWriteCall），读路不动。历史：
+            // v40/v60 的「首试 + 刷新会话重试一次」保留在下方
+            // 「回包不可接受」分支（回包已接受但复查未变时不
+            // 再重发写，避免对同一发写重复空转）。
             let writeParam: [String: Any] = [
                 "dirId": 201,
                 "v_songInfo": [[
@@ -2341,15 +2339,30 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 ]],
             ]
             let writeMethod = collected ? "AddSonglist" : "DelSonglist"
-            // v61（任务二 b）：逐试参数账——每次尝试（首试与
-            // v60 的重试）都把实际发的 id/type 与回包码记进
-            // 写参探针：type 取 Song.qqSongType 原值（nil 记
-            // 「空」，与写参里的 ?? 0 区分开——2001 取证要看
-            // 的正是「歌身上到底有没有 type」）。
+            let writeOpText = collected ? "收" : "删"
+            let writeTitleText = String(song.title.prefix(6))
+            let writeTypeText = song.qqSongType.map(String.init)
+                ?? "空"
+            // 写前状态：iOS 无单曲状态读接口，用绕缓存现拉
+            // 的 DissInfo 成员判定兜底（qqFavoriteMembership）；
+            // 查不到（nil）不拦写、照常发。
+            if let membership = await qqFavoriteMembership(
+                session: session, song: song
+            ), membership == collected {
+                Self.recordQQWriteParamProbe(
+                    "QQ写参 \(writeOpText) \(writeTitleText)"
+                    + " id=\(numericId) type=\(writeTypeText)"
+                    + " 试0 code=已达目标态")
+                return
+            }
+            // v61（任务二 b）逐试参数账沿用，v62 起格式带操作
+            // 与标题（「QQ写参 <收|删> <标题> id type 试
+            // code」），防同屏多次写操作互相歧义；type 记原
+            // 值（nil 记「空」，与写参里的 ?? 0 区分）。
             func writeAttempt(
                 _ session: MusicSession, attempt: Int
             ) async -> (data: [String: Any]?, failure: String?) {
-                let outcome = await qqCGICall(
+                let outcome = await qqAndroidWriteCall(
                     module: "music.musicasset.PlaylistDetailWrite",
                     method: writeMethod, param: writeParam,
                     session: session
@@ -2358,20 +2371,24 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                     ?? (outcome.data?["code"] as? Int)
                     ?? Self.qqCodeFromFailure(outcome.failure)
                 Self.recordQQWriteParamProbe(
-                    "QQ写参 id=\(numericId) type="
-                    + (song.qqSongType.map(String.init) ?? "空")
+                    "QQ写参 \(writeOpText) \(writeTitleText)"
+                    + " id=\(numericId) type=\(writeTypeText)"
                     + " 试\(attempt) code=\(attemptCode ?? -1)")
                 return outcome
             }
-            func writeSucceeded(
+            // 回包可接受口径（安卓同）：拿到 data 且模块码
+            // ∈ {nil, 0, 80092}。这只是「进复查」的门票、不
+            // 是成功判据（v61 实证回包 0 也会撒谎）。
+            func writeAccepted(
                 _ result: (data: [String: Any]?, failure: String?)
             ) -> Bool {
                 guard let data = result.data else { return false }
-                let code = (data["retCode"] as? Int) ?? (data["code"] as? Int)
-                return code == nil || code == 0
+                let code = (data["retCode"] as? Int)
+                    ?? (data["code"] as? Int)
+                return code == nil || code == 0 || code == 80092
             }
             var result = await writeAttempt(session, attempt: 1)
-            if !writeSucceeded(result) {
+            if !writeAccepted(result) {
                 // v60（任务一）：v59 设备实证 v40 重试仍不够——
                 // 用户在聚合内取消 QQ 收藏第一次必败（服务端
                 // code=2001）、手点第二次才成。v40 只重读
@@ -2382,16 +2399,17 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 // API 会话 Cookie 罐里本程轮换过的 Cookie，
                 // authst/g_tk 都由 credential 现算随之更新），
                 // 再静置约 0.8 秒（对齐手点第二次已隔数秒的
-                // 成功条件）重发恰一次。重试成功整体按成功走
-                // （乐观发布不回滚、不弹失败字）；仍败才走下
-                // 方抛错、文案带最终 code。幂等口径：首试若
+                // 成功条件）重发恰一次。重试回包可接受即出本
+                // 分支、进下方写后复查定成败（v62 任务二，此
+                // 前是直接按成功走）；仍不可接受才走下方抛
+                // 错、文案带最终 code。幂等口径：首试若
                 // 其实已在服务端生效，重试的 Add/Del 是对已
                 // 达目标状态的重复提交、按服务端回包判成败，
                 // 结论由写探针记录（QQ写 重试后成/重试仍败）。
                 let refreshed = Self.refreshedQQSession(from: session)
                 try? await Task.sleep(nanoseconds: 800_000_000)
                 result = await writeAttempt(refreshed, attempt: 2)
-                if writeSucceeded(result) {
+                if writeAccepted(result) {
                     Self.recordQQWriteProbe("QQ写 重试后成")
                 } else {
                     let finalCode = (result.data?["retCode"] as? Int)
@@ -2401,15 +2419,29 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                         "QQ写 重试仍败 code=\(finalCode ?? -1)")
                 }
             }
-            let data = result.data
-            let failure = result.failure
-            let retCode = (data?["retCode"] as? Int) ?? (data?["code"] as? Int)
-            guard let data, retCode == nil || retCode == 0 else {
+            guard writeAccepted(result) else {
+                let retCode = (result.data?["retCode"] as? Int)
+                    ?? (result.data?["code"] as? Int)
+                    ?? Self.qqCodeFromFailure(result.failure)
                 throw SourceError.network(NSError(
                     domain: "JuheMusic.qqLike", code: retCode ?? -1,
                     userInfo: [NSLocalizedDescriptionKey:
                         "QQ音乐\(collected ? "收藏" : "取消收藏")未成功："
-                        + (failure ?? "服务端 retCode=\(retCode ?? -1)")]
+                        + (result.failure
+                            ?? "服务端 retCode=\(retCode ?? -1)")]
+                ))
+            }
+            // v62（任务二）：回包可接受 ≠ 成功——静置后复查
+            // 状态，翻转到目标态才算成；两次复查都没翻转判
+            // 失败（调用方乐观回滚 + 失败提示照旧）。
+            guard await qqVerifyFavoriteState(
+                session: session, song: song, target: collected
+            ) else {
+                throw SourceError.network(NSError(
+                    domain: "JuheMusic.qqLike", code: -4,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "QQ音乐\(collected ? "收藏" : "取消收藏")未成功："
+                        + "服务端回包已接受，但复查收藏状态未变化"]
                 ))
             }
         case .qishui:
@@ -2428,6 +2460,65 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 record: QishuiRecord(session: session)
             )
         }
+    }
+
+    /// v62（任务二）：QQ 单曲收藏状态查询（写前短路与写后
+    /// 复查共用）——iOS 没有安卓 songFavoriteStatuses 那种
+    /// 单曲状态读接口，兜底用一次绕缓存的 DissInfo 全量现
+    /// 拉（qqLikedSongsViaDissFresh 直调、不读 60 秒短缓
+    /// 存，另绑 bypassResponseCache 防 URLCache 端回旧响
+    /// 应）按双键判成员：Song.id（mid）或数字 id 任一命中
+    /// 即在收藏内（与交集裁剪的 lastDissSet 同口径）。拉
+    /// 不到 / 空集 / 缺 encryptUin → nil（未知，调用方不据
+    /// 此拦写、也不据此判失败）。
+    private func qqFavoriteMembership(
+        session: MusicSession, song: Song
+    ) async -> Bool? {
+        guard let encryptUin = session.qqEncryptUin,
+              !encryptUin.isEmpty else { return nil }
+        let fresh = await Self.$bypassResponseCache.withValue(true) {
+            await qqLikedSongsViaDissFresh(session: session)
+        }
+        guard !fresh.songs.isEmpty else { return nil }
+        let numericText = song.qqNumericId.map(String.init)
+        return fresh.songs.contains { candidate in
+            if candidate.id == song.id { return true }
+            if let numericText,
+               candidate.qqNumericId.map(String.init) == numericText {
+                return true
+            }
+            return false
+        }
+    }
+
+    /// v62（任务二）：写后复查（学安卓「复查状态 == 目标态
+    /// 才算成」）——回包被接受后静置约 1.2 秒查一次、未翻
+    /// 转再静置约 3 秒查第二次：任一次查到目标态记「写后
+    /// 复查 已变」判成；两次都是确定值且未翻转记「写后复
+    /// 查 未变」判败；两次都查不到（DissInfo 拉取失败、无
+    /// 法判定）记「写后复查 未知」并信回包判成——不让读路
+    /// 故障把已接受的写误判成失败（乐观回滚误伤）。
+    private func qqVerifyFavoriteState(
+        session: MusicSession, song: Song, target: Bool
+    ) async -> Bool {
+        var sawDefinite = false
+        for delay in [1_200_000_000, 3_000_000_000] {
+            try? await Task.sleep(nanoseconds: UInt64(delay))
+            guard let membership = await qqFavoriteMembership(
+                session: session, song: song
+            ) else { continue }
+            sawDefinite = true
+            if membership == target {
+                Self.recordQQWriteParamProbe("写后复查 已变")
+                return true
+            }
+        }
+        if !sawDefinite {
+            Self.recordQQWriteParamProbe("写后复查 未知")
+            return true
+        }
+        Self.recordQQWriteParamProbe("写后复查 未变")
+        return false
     }
 
     /// v60（任务一）：QQ 写重试前的凭证刷新——从入参会话出发：
@@ -4383,6 +4474,56 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return (Self.qqSongs(fromDissData: data), nil)
     }
 
+    /// v62（任务一）：QQ 写路专用调用（安卓 cgiAndroidWrite
+    /// 形状，请求构造见 SourceEndpoints.qqAndroidWriteRequest；
+    /// 仅 setFavorite 的 Add/Del 用，读路 qqCGICall 不动）。
+    /// 回包解析与 qqCGICall 同口径：取 req_0（写路顶层键，
+    /// 退 <module>.<method>）→ 其 code/ret 非 0 判失败
+    /// （failure 带「服务端 code=」）→ 返回其 data，模块级
+    /// retCode/code 由调用方（写判据）判读。
+    private func qqAndroidWriteCall(
+        module: String, method: String, param: [String: Any],
+        session: MusicSession
+    ) async -> (data: [String: Any]?, failure: String?) {
+        let request: URLRequest
+        do {
+            request = try SourceEndpoints.qqAndroidWriteRequest(
+                module: module, method: method, param: param,
+                session: session
+            )
+        } catch {
+            return (nil, "请求构造失败")
+        }
+        let data: Data
+        do {
+            data = try await perform(request)
+        } catch let error as SourceError {
+            return (nil, error.errorDescription ?? "请求失败")
+        } catch {
+            return (nil, error.localizedDescription)
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data)
+            as? [String: Any] else {
+            return (nil, "响应不是 JSON")
+        }
+        let key = "\(module).\(method)"
+        let req = (json["req_0"] as? [String: Any])
+            ?? (json[key] as? [String: Any])
+        guard let req else {
+            let topCode = (json["code"] as? Int)
+                .map { "（顶层 code=\($0)）" } ?? ""
+            return (nil, "响应缺少 req_0\(topCode)")
+        }
+        let code = (req["code"] as? Int) ?? (req["ret"] as? Int)
+        if let code, code != 0 {
+            return (nil, "服务端 code=\(code)")
+        }
+        guard let reqData = req["data"] as? [String: Any] else {
+            return (nil, "响应缺少 data")
+        }
+        return (reqData, nil)
+    }
+
     /// 一次安卓 cgi 语义的调用：返回 req 对象的 data；失败时 failure 带
     /// 服务端 code 或具体原因（进诊断行，不吞）。
     private func qqCGICall(
@@ -4938,6 +5079,117 @@ enum SourceEndpoints {
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if let credential = session.credential, !credential.isEmpty {
             request.setValue(credential, forHTTPHeaderField: "Cookie")
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
+    /// v62（任务一）：QQ 写路专用 comm（安卓 QqDirectMusicClient
+    /// .androidComm 同形，smali 字段名全表复核在案）：ct=11、
+    /// cv=v=14098424、chid="10003505"、tmeAppID="qqmusic"、
+    /// QIMEI 空串、QIMEI36 用安卓写死的同值、设备字段组
+    /// （OpenUDID/udid/OpenUDID2/aid/os_ver/phonetype/
+    /// devicelevel/newdevicelevel/rom）iOS 无同源取值、一律
+    /// 空串（与安卓 QIMEI 空串同例）；uid=会话 accountID、
+    /// qq=uin、authst=musickey、tmeLoginType 与现行
+    /// qqUserDataComm 同源同门（凭证有效才带）。sid：iOS
+    /// MusicSession 无 sid 字段、credential 无独立 sid 键，
+    /// 无来源 → 整键省略（安卓 sid 来自其 AndroidSession
+    /// 登录落点，iOS 登录链未存，见 V62-NOTES）。comm 内
+    /// 无 platform 字段（安卓同）。
+    static func qqAndroidWriteComm(session: MusicSession) -> [String: Any] {
+        var comm: [String: Any] = [
+            "ct": 11,
+            "cv": 14098424,
+            "v": 14098424,
+            "chid": "10003505",
+            "tmeAppID": "qqmusic",
+            "QIMEI": "",
+            "QIMEI36": "6c9d3cd110abca9b16311cee10001e717614",
+            "OpenUDID": "",
+            "udid": "",
+            "OpenUDID2": "",
+            "aid": "",
+            "os_ver": "",
+            "phonetype": "",
+            "devicelevel": "",
+            "newdevicelevel": "",
+            "rom": "",
+            "uid": session.accountID.isEmpty ? "0" : session.accountID,
+        ]
+        // 与 qqUserDataComm 同门：凭证有效（有账号 + musickey）
+        // 才加 qq / authst / tmeLoginType，取源亦同（musickey
+        // 走 credential 反解、loginType 走会话原样值）。
+        if !session.accountID.isEmpty, session.accountID != "0",
+           let musicKey = qqMusicKey(from: session), !musicKey.isEmpty {
+            comm["qq"] = session.accountID
+            comm["authst"] = musicKey
+            if let loginType = qqLoginType(from: session) {
+                comm["tmeLoginType"] = loginType
+            }
+        }
+        return comm
+    }
+
+    /// v62（任务一）：QQ 写路专用请求（安卓 cgiAndroidWrite
+    /// 同形，仅 Add/Del 写路用，读路 qqCGIRequest 一行不动）：
+    /// POST musicu.fcg?format=json&g_tk=5381（常数 5381、
+    /// 非 skey 哈希）；body 顶层 {"comm":…, "req_0":
+    /// {"module","method","param"}}；Cookie 头只拼 uin /
+    /// qqmusic_uin / qm_keyst / qqmusic_key 四键（值取会话
+    /// credential 对应键，缺键退会话直存字段 qqUin /
+    /// qqMusicKey，再缺整键略过）；UA 用安卓写路的
+    /// "QQMusic 14090008(android 10)"。
+    static func qqAndroidWriteRequest(
+        module: String, method: String, param: [String: Any],
+        session: MusicSession
+    ) throws -> URLRequest {
+        let body: [String: Any] = [
+            "comm": qqAndroidWriteComm(session: session),
+            "req_0": [
+                "module": module,
+                "method": method,
+                "param": param,
+            ] as [String: Any],
+        ]
+        guard let url = URL(string:
+            "https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&g_tk=5381"
+        ) else {
+            throw SourceError.notConfigured("无法构造 QQ 写路请求")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        request.setValue(
+            "QQMusic 14090008(android 10)",
+            forHTTPHeaderField: "User-Agent")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        var cookiePairs: [String] = []
+        let uin = qqCookieValue("uin", from: session)
+            ?? session.qqUin
+        if let uin, !uin.isEmpty {
+            cookiePairs.append("uin=\(uin)")
+        }
+        let qqmusicUin = qqCookieValue("qqmusic_uin", from: session)
+            ?? uin
+        if let qqmusicUin, !qqmusicUin.isEmpty {
+            cookiePairs.append("qqmusic_uin=\(qqmusicUin)")
+        }
+        let qmKeyst = qqCookieValue("qm_keyst", from: session)
+            ?? session.qqMusicKey
+        if let qmKeyst, !qmKeyst.isEmpty {
+            cookiePairs.append("qm_keyst=\(qmKeyst)")
+        }
+        let qqmusicKey = qqCookieValue("qqmusic_key", from: session)
+            ?? session.qqMusicKey
+        if let qqmusicKey, !qqmusicKey.isEmpty {
+            cookiePairs.append("qqmusic_key=\(qqmusicKey)")
+        }
+        if !cookiePairs.isEmpty {
+            request.setValue(
+                cookiePairs.joined(separator: "; "),
+                forHTTPHeaderField: "Cookie")
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         return request
