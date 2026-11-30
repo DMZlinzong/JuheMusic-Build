@@ -352,8 +352,39 @@ struct QishuiPassportLoginView: View {
             do {
                 let qr = try await client.passportStartLogin()
                 guard !Task.isCancelled else { return }
-                guard let image = LoginService.makeQRCode(
-                    from: qr.content) else {
+                // v73：data.qrcode 实为 data-URI PNG 图片本体
+                // （非待编码文本，喂给 makeQRCode 必然超容）——
+                // 按形态分路取图：图片直显 / 普通文本生成 /
+                // qrcode 缺失时用回退链接文本生成。
+                let image: UIImage
+                let pngPrefix = "data:image/png;base64,"
+                if qr.content.hasPrefix(pngPrefix) {
+                    let base64 = String(
+                        qr.content.dropFirst(pngPrefix.count))
+                    guard let imageData = Data(
+                            base64Encoded: base64,
+                            options: [.ignoreUnknownCharacters]),
+                          let decoded = UIImage(data: imageData)
+                    else {
+                        phase = .failed("码图解析失败，请重试")
+                        return
+                    }
+                    image = decoded
+                } else if !qr.content.isEmpty {
+                    guard let generated = LoginService.makeQRCode(
+                        from: qr.content) else {
+                        phase = .failed("二维码生成失败，请重试")
+                        return
+                    }
+                    image = generated
+                } else if !qr.fallbackContent.isEmpty {
+                    guard let generated = LoginService.makeQRCode(
+                        from: qr.fallbackContent) else {
+                        phase = .failed("二维码生成失败，请重试")
+                        return
+                    }
+                    image = generated
+                } else {
                     phase = .failed("二维码生成失败，请重试")
                     return
                 }
