@@ -7,8 +7,9 @@ import WebKit
 /// 从 WKWebView 的 httpCookieStore 里读登录结果 cookie，
 /// 发现会话键后整批交给 QishuiClient 当场验证
 /// （acceptWebLoginCookies：拿候选 Cookie 真发一发原生拉，
-/// 信封 err==0 才保存），验证通才关页。App 不注入任何
-/// JS、不读表单、不接触用户输入的手机号/密码/验证码——
+/// 信封 err==0 才保存），验证通才关页。v75 起注入两段
+/// 辅助 JS（改写 viewport 允许缩放、自动点开登录弹窗），
+/// 但不读表单、不接触用户输入的手机号/密码/验证码——
 /// 凭证只以 cookie 形式出现。数据存储用
 /// WKWebsiteDataStore.default()（持久化），与系统 Safari
 /// 不共享，但本 App 内多次打开可复用网页登录态。
@@ -24,6 +25,10 @@ struct QishuiWebLoginView: View {
     /// 收割结果变化时才再验证，同一批未认的 Cookie 不反复
     /// 打验证请求；手动按钮强制重验。
     @State private var attemptedFingerprint = ""
+    /// v75：自动点开登录弹窗只试到成功/已开为止：
+    /// tryOpenLogin 回 clicked/already 后置位停试；
+    /// notfound 不置位，随现有 2.5 秒轮询下一拍重试。
+    @State private var loginOpenAttempted = false
 
     var body: some View {
         NavigationStack {
@@ -32,7 +37,7 @@ struct QishuiWebLoginView: View {
                     .ignoresSafeArea(edges: .bottom)
                 Divider()
                 VStack(spacing: 8) {
-                    Text("在上面的汽水官方页面里点右上角『登录/注册』，在官方弹窗里完成登录（验证码 / 密码 / 抖音扫码都可以，页面是官方的，App 不会接触你输入的内容）。登录成功后点下面的按钮，App 会当场验证并接上你的账号。")
+                    Text("页面打开后会自动帮你弹登录框；没弹出来就点『打开登录弹窗』。也可以双指捏合缩小页面，点右上角『登录/注册』。登录（验证码 / 密码 / 抖音扫码）都在官方弹窗里完成，App 不会接触你输入的内容。登录成功后点『完成登录 / 检测』，App 会当场验证并接上你的账号。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -47,6 +52,10 @@ struct QishuiWebLoginView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(validating)
+                    Button("打开登录弹窗") {
+                        Task { await manualOpenLogin() }
+                    }
+                    .buttonStyle(.bordered)
                 }
                 .padding()
             }
@@ -69,6 +78,7 @@ struct QishuiWebLoginView: View {
                     if Task.isCancelled { return }
                     await check(manual: false)
                     if handedOff { return }
+                    await autoOpenLoginIfNeeded()
                 }
             }
         }
@@ -110,6 +120,44 @@ struct QishuiWebLoginView: View {
             hint = "已检测到登录，但原生接口没认这份会话——可以先在网页里确认已登录，再点一次检测。"
         }
     }
+
+    /// v75：轮询同一拍的自动点登录——还没检测到会话、
+    /// 还没点开过时才试：clicked → 置位 + 留提示；
+    /// already → 只置位（不扰 hint）；notfound → 不置位，
+    /// 下一拍再试，hint 不动防闪烁。
+    private func autoOpenLoginIfNeeded() async {
+        guard !handedOff, !loginOpenAttempted else { return }
+        let cookies = await store.readSessionCookies()
+        let hasSession = Self.sessionKeys.contains {
+            !(cookies[$0] ?? "").isEmpty
+        }
+        guard !hasSession else { return }
+        let r = await store.tryOpenLogin()
+        switch r {
+        case "clicked":
+            loginOpenAttempted = true
+            hint = "已帮你点开登录弹窗，在弹窗里完成登录就行。"
+        case "already":
+            loginOpenAttempted = true
+        default:
+            break
+        }
+    }
+
+    /// v75：手动「打开登录弹窗」——三种结果都给一句提示。
+    private func manualOpenLogin() async {
+        let r = await store.tryOpenLogin()
+        switch r {
+        case "clicked":
+            loginOpenAttempted = true
+            hint = "已帮你点开登录弹窗，在弹窗里完成登录就行。"
+        case "already":
+            loginOpenAttempted = true
+            hint = "登录弹窗已经开着啦，在弹窗里登录就行。"
+        default:
+            hint = "没找到登录按钮——双指捏合把页面缩小一点，点右上角的『登录/注册』。"
+        }
+    }
 }
 
 /// 持有 WKWebView 实例的小盒子：representable 负责创建，
@@ -119,8 +167,57 @@ struct QishuiWebLoginView: View {
 final class QishuiWebViewStore: ObservableObject {
     var webView: WKWebView?
 
+    /// v75 JS 其一（单一来源，Coordinator 与本类共用）：
+    /// 改写 viewport——该站写死 maximum-scale=1、
+    /// user-scalable=no 禁缩放，桌面宽版式下右上角
+    /// 「登录/注册」溢出屏幕点不到；改后允许捏合缩放。
+    static let viewportFixJS = #"(function(){var m=document.querySelector('meta[name="viewport"]');if(!m){m=document.createElement('meta');m.setAttribute('name','viewport');document.head.appendChild(m);}m.setAttribute('content','width=device-width, initial-scale=1, minimum-scale=0.25, maximum-scale=5, user-scalable=yes');return 'ok';})()"#
+
+    /// v75 JS 其二（单一来源）：点开登录弹窗。先判已开
+    /// （页面上已有可见的「获取验证码 / 验证码登录」=
+    /// 弹窗在场）回 "already" 绝不点，防把弹窗点关；
+    /// 否则找文本恰为「登录/注册」或「登录」的最短可见
+    /// 元素点击回 "clicked"；找不到回 "notfound"。
+    static let openLoginJS = #"""
+        (function(){
+          function vis(e){if(!e)return false;var r=e.getBoundingClientRect();var s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden';}
+          var all=document.querySelectorAll('div,span,a,button,input');
+          for(var i=0;i<all.length;i++){var t=(all[i].innerText||all[i].value||'');if(vis(all[i])&&(t.indexOf('获取验证码')>=0||t.indexOf('验证码登录')>=0)){return 'already';}}
+          var cand=document.querySelectorAll('a,button,div,span');
+          var best=null;
+          for(var j=0;j<cand.length;j++){var e=cand[j];if(!vis(e))continue;var tx=(e.innerText||'').trim();if(tx==='登录/注册'||tx==='登录'){if(!best||tx.length<(best.innerText||'').trim().length){best=e;}}}
+          if(best){best.click();return 'clicked';}
+          return 'notfound';
+        })()
+        """#
+
     func reload() {
         webView?.reload()
+    }
+
+    /// evaluateJavaScript 的 async 包装：取 String 结果，
+    /// 出错 / 非 String 一律回 ""。
+    private func evaluateString(_ js: String) async -> String {
+        guard let webView else { return "" }
+        let value: Any? = await withCheckedContinuation { continuation in
+            webView.evaluateJavaScript(js) { result, _ in
+                continuation.resume(returning: result)
+            }
+        }
+        return (value as? String) ?? ""
+    }
+
+    /// v75：注入 viewport 改写（轮询/手动兜底用；
+    /// 主注入点在 Coordinator 的 didFinish）。
+    func applyViewportFix() async {
+        _ = await evaluateString(Self.viewportFixJS)
+    }
+
+    /// v75：试着点开登录弹窗，回 "clicked" / "already" /
+    /// "notfound"（失败与空结果按 "notfound" 处理）。
+    func tryOpenLogin() async -> String {
+        let r = await evaluateString(Self.openLoginJS)
+        return r.isEmpty ? "notfound" : r
     }
 
     func readSessionCookies() async -> [String: String] {
@@ -142,12 +239,20 @@ final class QishuiWebViewStore: ObservableObject {
 private struct QishuiWebView: UIViewRepresentable {
     let store: QishuiWebViewStore
 
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeUIView(context: Context) -> WKWebView {
-        if let existing = store.webView { return existing }
+        if let existing = store.webView {
+            existing.navigationDelegate = context.coordinator
+            return existing
+        }
         let configuration = WKWebViewConfiguration()
         // 持久化数据存储：网页登录态在本 App 内留存（收割靠的也是它）。
         configuration.websiteDataStore = .default()
         let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.navigationDelegate = context.coordinator
         // 桌面 Safari UA：让官网渲染完整的桌面网页登录 UI
         // （与网易官网登录页同串、同口径）。
         webView.customUserAgent =
@@ -162,4 +267,15 @@ private struct QishuiWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    /// v75：页面加载完成即注入 viewport 改写（与 Store
+    /// 共用同一份 JS 常量）；失败静默，不挡页面使用。
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        func webView(_ webView: WKWebView,
+                     didFinish navigation: WKNavigation!) {
+            webView.evaluateJavaScript(
+                QishuiWebViewStore.viewportFixJS,
+                completionHandler: nil)
+        }
+    }
 }
