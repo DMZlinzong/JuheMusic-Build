@@ -571,6 +571,19 @@ final class QishuiClient: ObservableObject {
     /// 键值 + 顶层键名）+ 实际发数与各类 id 发法 + 取消后的写后
     /// 复查结论（已变/未变/未知），仍不记任何 id 原值。
     var lastUncollectProbe: String = ""
+    /// v66（任务二）：喜欢歌单详情第一条 media_entity 的 id 空间
+    /// 转储——全部顶层键名 + 一切名字含 id 的字段（顶层与嵌套
+    /// 一层）的值摘要（只记尾 4 位/类型，不记全值）。定版一首
+    /// 歌在歌单上下文里到底有几种 id、取消该用哪个。likedPlay-
+    /// listSongs 首页写、likedSongs 拼「条目键[…]」（并集快照
+    /// 口径同 playlistEntryDump：主单为准）。
+    private var firstEntryIDSpace: String = ""
+    /// v66（任务四）：收藏集（/me/collection/mixed/）首页第一条
+    /// 条目的顶层键名清单（只键名）——收藏记录自身的 id 若藏
+    /// 在收藏集条目里，看键名即可定字段。collectedSongsVariant
+    /// 首页随 v56 形状抓取同轮写一次、likedSongs 拼探针尾段
+    /// 「收藏集条[…]」，只读不解析不发布。
+    private var lastMixedEntryKeys: String = ""
     /// guard 自检结论（首次登录时跑一次，登录页诊断区显示）。
     @Published private(set) var guardSelfCheckResult: String?
 
@@ -1269,6 +1282,8 @@ extension QishuiClient {
         // v56：mixed 形状探针按轮重置（第一发首页重新抓）。
         lastMixedShapeProbe = ""
         mixedShapeCaptured = false
+        // v66（任务四）：收藏集首条键名同轮重置。
+        lastMixedEntryKeys = ""
         // v59：create_time 形态探针按轮重置（详情第一页重抓）。
         firstEntryCreateTimeForm = ""
         // v60（任务二）：create_time 路径探针按轮重置。
@@ -1488,6 +1503,7 @@ extension QishuiClient {
                 detailKeys: playlistDetailKeys,
                 pageProbe: playlistPageProbe,
                 entryDump: playlistEntryDump,
+                entryIDSpace: firstEntryIDSpace,
                 duplicateTitle: playlistDuplicateTitle,
                 ctNote: createTimePathHitNote,
                 countDump: playlistSelfCountDump,
@@ -1544,6 +1560,7 @@ extension QishuiClient {
             playlistDetailKeys = snapshot.detailKeys
             playlistPageProbe = snapshot.pageProbe
             playlistEntryDump = snapshot.entryDump
+            firstEntryIDSpace = snapshot.entryIDSpace
             playlistDuplicateTitle = snapshot.duplicateTitle
             createTimePathHitNote = snapshot.ctNote
             playlistSelfCountDump = snapshot.countDump
@@ -1740,6 +1757,16 @@ extension QishuiClient {
         // 目形状）——《遇见》是被拒收还是未下发，看这一段。
         if !playlistEntryDump.isEmpty {
             lastCollectionProbe += " 逐条[\(playlistEntryDump)]"
+        }
+        // v66（任务二）：首条 id 空间段——这首歌在歌单上下文
+        // 里有几种 id、各自尾号，取消接力对着它选弹药。
+        if !firstEntryIDSpace.isEmpty {
+            lastCollectionProbe += " 条目键[\(firstEntryIDSpace)]"
+        }
+        // v66（任务四）：收藏集首条键名段（探针尾）——收藏记
+        // 录自身的 id 若在收藏集条目里，看键名定字段。
+        if !lastMixedEntryKeys.isEmpty {
+            lastCollectionProbe += " 收藏集条[\(lastMixedEntryKeys)]"
         }
         return merged
     }
@@ -2356,6 +2383,18 @@ extension QishuiClient {
                         }
                     }
                     lastMixedShapeProbe = shape
+                    // v66（任务四）：首条条目键名同轮抓一次（只
+                    // 键名、只读不解析不发布）：提取口径与本变
+                    // 体一致，纯函数对首页重算一次即可。
+                    let probeEntries = scanAll
+                        ? collectionEntriesAll(from: data)
+                        : collectionEntries(from: data).entries
+                    if let firstEntry = probeEntries.first {
+                        lastMixedEntryKeys = String(
+                            firstEntry.keys.sorted()
+                                .joined(separator: ",")
+                                .prefix(120))
+                    }
                 }
             }
             let entries = scanAll
@@ -2514,6 +2553,7 @@ extension QishuiClient {
         playlistPageProbe = ""
         playlistDuplicateTitle = ""
         playlistEntryDump = ""
+        firstEntryIDSpace = ""
         // v54：页级探针素材——每页原始条数、停因、末页
         // has_more。v53 设备实证详情顶层确有 has_more /
         // next_cursor、曲目在 media_entities（键名清单在
@@ -2581,6 +2621,12 @@ extension QishuiClient {
             if entries.isEmpty { entries = QishuiJSON.arr(data, "media_list") }
             rawTotal += entries.count
             pageCounts.append(entries.count)
+            // v66（任务二）：第一页第一条的 id 空间转储（键名
+            // + 含 id 字段值摘要，定版取消该用哪个 id）。
+            if cursor.isEmpty, firstEntryIDSpace.isEmpty,
+               let firstEntry = entries.first {
+                firstEntryIDSpace = Self.entryIDSpaceDump(firstEntry)
+            }
             // v59（任务五）：第一页第一条的 create_time 原始
             // 形态留存（只记一次/轮，likedSongs 拼进探针）。
             if cursor.isEmpty, firstEntryCreateTimeForm.isEmpty,
@@ -3007,7 +3053,77 @@ extension QishuiClient {
            let mediaID = entryMediaID(entry), mediaID != song.id {
             song.qishuiMediaID = mediaID
         }
+        // v66：条目原样收录 type 一并挂上（取消接力第 4 发用）。
+        if song.qishuiEntryType == nil {
+            song.qishuiEntryType = entryRawTypeString(entry)
+        }
         return song
+    }
+
+    /// v66：条目原样 type 字面（只认字符串原值）——条目本体、
+    /// media、track_entity 依次找 media_type / mediaType /
+    /// type（与 entryTypeTag 同序），首个非空字符串即是；全
+    /// 无或只有数字形返回 nil（数字形不冒充字面重发）。
+    private static func entryRawTypeString(
+        _ entry: [String: Any]
+    ) -> String? {
+        let media = QishuiJSON.obj(entry, "media")
+        let entity = trackEntity(from: entry)
+        for dict in [entry, media, entity] {
+            for key in ["media_type", "mediaType", "type"] {
+                if let value = dict[key] as? String,
+                   !value.isEmpty {
+                    return value
+                }
+            }
+        }
+        return nil
+    }
+
+    /// v66（任务二）：条目 id 空间转储——顶层全部键名（排序）
+    /// + 一切名字含「id」（不分大小写）的字段值摘要：顶层与
+    /// 嵌套一层子字典都扫；字符串/数字只记尾 4 位（与取消探
+    /// 针的 id 尾口径一致，不记全值）、布尔记「布」、容器记
+    /// 「容器」、空记「空」。整段 ≤300 字。
+    private static func entryIDSpaceDump(
+        _ entry: [String: Any]
+    ) -> String {
+        func valueForm(_ value: Any) -> String {
+            if let text = value as? String {
+                return text.isEmpty ? "空" : "尾\(text.suffix(4))"
+            }
+            if let number = value as? NSNumber {
+                return "数尾\(number.stringValue.suffix(4))"
+            }
+            if value is Bool { return "布" }
+            if value is [String: Any] || value is [Any] {
+                return "容器"
+            }
+            return "其他"
+        }
+        var idParts: [String] = []
+        func scan(_ dict: [String: Any], prefix: String) {
+            for key in dict.keys.sorted()
+            where key.lowercased().contains("id") {
+                guard let value = dict[key] else { continue }
+                if value is [String: Any] || value is [Any] {
+                    idParts.append("\(prefix)\(key)=容器")
+                } else {
+                    idParts.append(
+                        "\(prefix)\(key)=\(valueForm(value))")
+                }
+            }
+        }
+        scan(entry, prefix: "")
+        for key in entry.keys.sorted() {
+            if let sub = entry[key] as? [String: Any] {
+                scan(sub, prefix: "\(key).")
+            }
+        }
+        let keys = entry.keys.sorted().joined(separator: ",")
+        let text = "键[\(keys)] id["
+            + idParts.joined(separator: " ") + "]"
+        return String(text.prefix(300))
     }
 
     /// v61（任务三）：已接受条目的 media/type 类字段值——
@@ -3293,6 +3409,20 @@ extension QishuiClient {
     /// 单详情（只读判定，不触发收敛/发布），按 track id 与条
     /// 目 media_id 双键判成员，结论拼探针尾。端点/body 形状、
     /// 收藏（action=1）的发法与抛错语义不变。
+    /// v66（任务一/三）：v65 设备实证取消仍不落库，且 v64 留
+    /// 痕显示只发了 1 发（无条目 media_id 可补）、回包无错
+    /// （顶层 collected_media/playlists）却未变——取消疑似要
+    /// 的根本不是 track id，而是收藏记录自身的 id。本版把
+    /// 取消改成**多变体接力**：第 1 发 track id、第 2 发条
+    /// 目级 media_id、第 3 发 mget 规范实体 id、第 4 发条目
+    /// 原样收录型（type 字面非 "track" 时）或带 playlist_id
+    /// （我喜欢歌单 id）一发；**每发后即**静置 1.2 秒绕缓存
+    /// 现拉复查、歌消失即停，逐发记「消变N 尾… err 复查变/
+    /// 未变」进探针——哪一发删成、用的什么 id，下版据此定
+    /// 版。回包摘要扩为全文留痕（见 collectResponseSummary），
+    /// 探针整体上限放宽到 500 字。收藏（action=1）仍单发同
+    /// 形，请求体一字未改；抛错语义不变（任一发请求抛错即
+    /// 整单抛错、探针照记）。
     func setCollected(
         song: Song, collected: Bool, record: QishuiRecord
     ) async throws {
@@ -3303,24 +3433,38 @@ extension QishuiClient {
         let action = collected ? 1 : 0
         var kinds: [String] = []
         var summaries: [String] = []
+        var shotNotes: [String] = []
         var sentIDs: Set<String> = []
-        func sendOne(id: String, kind: String) async throws {
+        // 单发：body 与安卓同形（media/scene/collect_action）；
+        // 取消接力第 4 发可经 type 换条目原样收录型、或经
+        // extra 在顶层加字段（如 playlist_id）。回包摘要一律
+        // 全文留痕（任务一），成功才记已发 id 并返回 data。
+        func sendOne(
+            id: String, kind: String, type: String = "track",
+            extra: [String: Any] = [:]
+        ) async throws -> [String: Any] {
             kinds.append(kind)
+            var body: [String: Any] = [
+                "media": [["id": id, "type": type]],
+                "scene": "", "collect_action": action,
+            ]
+            for (key, value) in extra { body[key] = value }
             do {
-                let data = try await platform(path: "/media/collect/", body: [
-                    "media": [["id": id, "type": "track"]],
-                    "scene": "", "collect_action": action,
-                ], signed: true, record: record)
+                let data = try await platform(
+                    path: "/media/collect/", body: body,
+                    signed: true, record: record
+                )
                 summaries.append(Self.collectResponseSummary(data))
+                sentIDs.insert(id)
+                return data
             } catch {
                 summaries.append(
                     "回[抛错 \(String(error.localizedDescription.prefix(24)))]"
                 )
                 throw error
             }
-            sentIDs.insert(id)
         }
-        func probeText(verdict: String = "") -> String {
+        func probeText() -> String {
             let head = collected ? "上次收" : "上次取消"
             var text = "\(head)：发\(kinds.count)发"
             if !collected, !kinds.isEmpty {
@@ -3329,21 +3473,59 @@ extension QishuiClient {
             if !summaries.isEmpty {
                 text += " " + summaries.joined(separator: "·")
             }
-            if !verdict.isEmpty { text += " " + verdict }
-            return text.count > 240
-                ? String(text.prefix(240)) + "…" : text
+            if !shotNotes.isEmpty {
+                text += " " + shotNotes.joined(separator: "·")
+            }
+            // v66（任务一）：上限 240 → 500（接力多发 + 回包
+            // 全文摘要要装得下）。
+            return text.count > 500
+                ? String(text.prefix(500)) + "…" : text
+        }
+        // v66（任务三）：取消接力单发——发一发、静置 1.2 秒
+        // 等传播、绕缓存现拉喜欢单复查（只读判定），逐发记
+        // 「消变N 尾… err 复查变/未变/未知」；返回 true =
+        // 歌已消失，接力到此停。复查按 track id / 条目
+        // media_id / 本发 id 三键判成员（verifyUncollectGone）。
+        func relayShot(
+            id: String, kind: String, type: String = "track",
+            extra: [String: Any] = [:]
+        ) async throws -> Bool {
+            let data = try await sendOne(
+                id: id, kind: kind, type: type, extra: extra)
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            let verdict = await verifyUncollectGone(
+                trackID: trackID, mediaID: song.qishuiMediaID,
+                extraID: id, record: record
+            )
+            let gone = verdict == "复查 已变"
+            let verdictText = gone ? "复查变"
+                : (verdict == "复查 未变" ? "复查未变" : "复查未知")
+            shotNotes.append(
+                "消变\(kinds.count) 尾\(id.suffix(4))"
+                + " err=\(Self.collectErrText(data)) \(verdictText)")
+            return gone
         }
         do {
-            try await sendOne(id: trackID, kind: "track")
-            guard !collected else {
+            if collected {
+                // 收藏路一字不改：单发 track id、type=track。
+                _ = try await sendOne(id: trackID, kind: "track")
                 lastUncollectProbe = probeText()
                 return
             }
+            // 第 1 发：现状 track id。
+            if try await relayShot(id: trackID, kind: "track") {
+                lastUncollectProbe = probeText()
+                return
+            }
+            // 第 2 发：条目级 media_id（与 track id 不同才发）。
             if let mediaID = song.qishuiMediaID, mediaID != trackID,
                Self.isValidQishuiTrackID(mediaID) {
-                try await sendOne(id: mediaID, kind: "条目")
+                if try await relayShot(id: mediaID, kind: "条目") {
+                    lastUncollectProbe = probeText()
+                    return
+                }
             }
-            // 第三发：mget 实体 id（静默取，失败/同值跳过）。
+            // 第 3 发：mget 规范实体 id（静默取，失败/同值跳过）。
             var mgetID: String?
             if let entity = try? await trackEntity(
                 id: trackID, record: record, signed: true
@@ -3355,37 +3537,104 @@ extension QishuiClient {
                 }
             }
             if let mgetID {
-                try await sendOne(id: mgetID, kind: "mget")
+                if try await relayShot(id: mgetID, kind: "mget") {
+                    lastUncollectProbe = probeText()
+                    return
+                }
             }
-            // 写后复查：静置等传播，绕缓存现拉只读判定。
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            let verdict = await verifyUncollectGone(
-                trackID: trackID, mediaID: song.qishuiMediaID,
-                extraID: mgetID, record: record
-            )
-            lastUncollectProbe = probeText(verdict: verdict)
+            // 第 4 发：条目原样收录型优先——解析时挂的 type 字
+            // 面非 "track" 才有意义（现行条目应全是 track，届
+            // 时自动落到下一路）；否则带我喜欢歌单 id 一发。
+            if let entryType = song.qishuiEntryType,
+               !entryType.isEmpty, entryType != "track" {
+                if try await relayShot(
+                    id: trackID, kind: "原型", type: entryType
+                ) {
+                    lastUncollectProbe = probeText()
+                    return
+                }
+            } else {
+                var likedID: String?
+                if let playlists = try? await accountPlaylists(
+                    record: record
+                ), let liked = Self.pickLikedPlaylist(
+                    from: playlists
+                ) {
+                    likedID = liked.id
+                }
+                if let likedID {
+                    _ = try await relayShot(
+                        id: trackID, kind: "单id",
+                        extra: ["playlist_id": likedID])
+                } else {
+                    shotNotes.append("消变末 单id跳过(无喜欢单)")
+                }
+            }
+            lastUncollectProbe = probeText()
         } catch {
             lastUncollectProbe = probeText()
             throw error
         }
     }
 
+    /// v66（任务一）：/media/collect/ 回包 err 类键值（err/
+    /// status_code/code/err_code 中首个存在的），无则「无」。
+    private static func collectErrText(
+        _ data: [String: Any]
+    ) -> String {
+        for key in ["err", "status_code", "code", "err_code"] {
+            if data[key] != nil {
+                return QishuiJSON.str(data, key)
+            }
+        }
+        return "无"
+    }
+
+    /// v66（任务一）：回包某键的值摘要——数组记个数 + 首元素
+    /// 键名集、字典记键数 + 键名集、标量记短值、空记「空」；
+    /// 键不存在返回 nil。只记形状与键名，不记任何 id 全值。
+    private static func collectKeyValueForm(
+        _ data: [String: Any], _ key: String
+    ) -> String? {
+        guard let value = data[key] else { return nil }
+        if let array = value as? [Any] {
+            var text = "\(key):数\(array.count)"
+            if let first = array.first as? [String: Any] {
+                text += "首键[" + first.keys.sorted().prefix(8)
+                    .joined(separator: ",") + "]"
+            }
+            return text
+        }
+        if let dict = value as? [String: Any] {
+            return "\(key):典\(dict.count)键["
+                + dict.keys.sorted().prefix(8)
+                    .joined(separator: ",") + "]"
+        }
+        if value is NSNull { return "\(key):空" }
+        return "\(key):标"
+            + String(QishuiJSON.str(data, key).prefix(12))
+    }
+
     /// v64（汽水附记）：/media/collect/ 回包（platform 返回的
     /// data 对象）摘要——err/status_code/code/err_code 中首个
     /// 存在的键值 + 顶层键名前 8 个（排序后）。只记键名与码
     /// 值，不记任何 id/token。
+    /// v66（任务一）：全文留痕扩容——再加 collected_media 与
+    /// playlists 两键的值摘要（类型/个数/首元素键名集）：服
+    /// 务器无错回包却不落库时，回包里这两处到底装了什么（空
+    /// 数组？原样弹回？）是判读关键。
     private static func collectResponseSummary(
         _ data: [String: Any]
     ) -> String {
-        var errText = "无"
-        for key in ["err", "status_code", "code", "err_code"] {
-            if data[key] != nil {
-                errText = QishuiJSON.str(data, key)
-                break
+        let keys = data.keys.sorted().prefix(8).joined(separator: ",")
+        var text = "回[err=\(collectErrText(data))"
+            + " 键\(keys.isEmpty ? "空" : keys)"
+        for key in ["collected_media", "playlists"] {
+            if let form = collectKeyValueForm(data, key) {
+                text += " " + form
             }
         }
-        let keys = data.keys.sorted().prefix(8).joined(separator: ",")
-        return "回[err=\(errText) 键\(keys.isEmpty ? "空" : keys)]"
+        return text + "]"
     }
 
     /// v64（汽水附记）：取消收藏写后复查——绕缓存现拉喜欢歌
