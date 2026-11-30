@@ -5,7 +5,9 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @StateObject private var loginService = LoginService.shared
+    @StateObject private var qishuiClient = QishuiClient.shared
     @State private var showLoginSheet = false
+    @State private var showPassportLogin = false
     @State private var loginSource: MusicSource = .qq
     @State private var cacheSizeText = ""
     @State private var cacheCleared = false
@@ -16,7 +18,7 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v70")
+                        Text("iOS 版 v72")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
@@ -52,6 +54,30 @@ struct SettingsView: View {
                     // v35（ITEM F）：本区只留三平台登录/退出行——
                     // 过期重扫行与说明小字全部删除（汽水过期状态
                     // 仍在首页诊断与搜索列明示，不在本区重复）。
+                    // v72：汽水 passport 原生登录行（独立于上
+                    // 面的开放面登录：会话存 Keychain 新键，
+                    // 只为原生面取消收藏探路；退出只清原生
+                    // Cookie，绝不动开放面登录/退出与状态）。
+                    HStack {
+                        Text("汽水音乐·原生")
+                        Spacer()
+                        if qishuiClient.passportLoggedIn {
+                            Text("已登录")
+                                .foregroundStyle(.secondary)
+                            Button("退出原生登录") {
+                                qishuiClient.clearPassportLogin()
+                            }
+                            .buttonStyle(.borderless)
+                        } else {
+                            Button("扫码登录") {
+                                showPassportLogin = true
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    .sheet(isPresented: $showPassportLogin) {
+                        QishuiPassportLoginView()
+                    }
                 }
 
                 Section("播放缓存") {
