@@ -699,6 +699,11 @@ final class QishuiClient: ObservableObject {
     /// 一次，整轮复用）。
     private var passportTraceID: String = ""
 
+    /// v73：原生拉最近一轮的探针段（原生拉[…]）——粘性：
+    /// 只在真发过原生拉时更新；likedSongs 组装页脚探针时
+    /// 拼进 lastCollectionProbe 尾，随其 didSet 一起落盘。
+    private var nativeFetchProbeSegment = ""
+
     /// passport / 原生面用的本机 device_id：16 位数字串、
     /// 首次生成后持久化（与开放面 record.device 无关，更
     /// 不是 ly 库自带的默认设备号——严禁用他人设备标识）。
@@ -868,10 +873,28 @@ final class QishuiClient: ObservableObject {
         return headers
     }
 
-    /// 取码结果：轮询 token + 二维码内容串。
+    /// 取码结果：轮询 token + 二维码内容串 + 回退链接
+    /// （v73：qrcode 缺失时页面用 qrcode_index_url /
+    /// web_url 作文本生成二维码）。
     struct PassportQR {
         let token: String
         let content: String
+        let fallbackContent: String
+    }
+
+    /// v73：取码失败短摘——HTTP 状态 + error_code +
+    /// 服务端原文，整体截断约 80 字，随错误透到页面
+    /// 失败文案，不再只有一句「生成失败」。
+    private static func passportCreateExcerpt(
+        data: Data, httpStatus: Int, errorCode: Int64
+    ) -> String {
+        var parts = ["HTTP \(httpStatus)"]
+        if errorCode != 0 {
+            parts.append("error_code=\(errorCode)")
+        }
+        let message = serverMessageSummary(data: data)
+        if !message.isEmpty { parts.append(message) }
+        return String(parts.joined(separator: " · ").prefix(80))
     }
 
     /// passport 取码（GET /passport/web/get_qrcode/，
@@ -895,25 +918,49 @@ final class QishuiClient: ObservableObject {
             headers: passportHeaders(withJar: false))
         mergePassportCookies(from: response)
         guard (200..<300).contains(response.statusCode) else {
+            var failCode: Int64 = 0
+            if let json = QishuiJSON.parse(data) {
+                failCode = QishuiJSON.num(
+                    QishuiJSON.obj(json, "data"), "error_code")
+                if failCode == 0 {
+                    failCode = QishuiJSON.num(json, "error_code")
+                }
+            }
             throw QishuiError.server(
-                "汽水原生取码失败 (HTTP \(response.statusCode))："
-                + String(Self.serverMessageSummary(data: data)
-                    .prefix(60)))
+                "汽水原生取码失败："
+                + Self.passportCreateExcerpt(
+                    data: data,
+                    httpStatus: response.statusCode,
+                    errorCode: failCode))
         }
         guard let payload = QishuiJSON.parse(data) else {
             throw QishuiError.server("汽水音乐数据格式有误")
         }
         let payloadData = QishuiJSON.obj(payload, "data")
         let root = payloadData.isEmpty ? payload : payloadData
+        // error_code 判读与轮询同口径：data 层优先、顶层次之。
+        var errorCode = QishuiJSON.num(payloadData, "error_code")
+        if errorCode == 0 {
+            errorCode = QishuiJSON.num(payload, "error_code")
+        }
         let token = QishuiJSON.str(root, "token")
         let content = QishuiJSON.str(root, "qrcode")
-        guard !token.isEmpty, !content.isEmpty else {
-            throw QishuiError.server(
-                "汽水原生取码响应异常："
-                + String(Self.serverMessageSummary(data: data)
-                    .prefix(60)))
+        var fallback = QishuiJSON.str(root, "qrcode_index_url")
+        if fallback.isEmpty {
+            fallback = QishuiJSON.str(root, "web_url")
         }
-        return PassportQR(token: token, content: content)
+        guard errorCode == 0, !token.isEmpty,
+              !content.isEmpty || !fallback.isEmpty else {
+            throw QishuiError.server(
+                "汽水原生取码失败："
+                + Self.passportCreateExcerpt(
+                    data: data,
+                    httpStatus: response.statusCode,
+                    errorCode: errorCode))
+        }
+        return PassportQR(
+            token: token, content: content,
+            fallbackContent: fallback)
     }
 
     /// 轮询一轮的结论（页面据此驱动状态与节奏：间隔
@@ -1082,6 +1129,182 @@ final class QishuiClient: ObservableObject {
             throw QishuiError.server("汽水音乐数据格式有误")
         }
         return json
+    }
+
+    /// v73：原生面 URL 构造（拉列表 / 收藏 add 共用）：
+    /// pcQuery 与 nativeDeleteRequest 逐项同（21 项、
+    /// device_id/iid/fp 换本机值）。取消路仍走它自己的
+    /// v72 构造，本函数不碰。
+    private func nativePCURL(path: String) -> URL? {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "api.qishui.com"
+        components.path = path
+        let device = passportDeviceID
+        components.queryItems = [
+            URLQueryItem(name: "aid", value: "386088"),
+            URLQueryItem(name: "app_name", value: "luna_pc"),
+            URLQueryItem(name: "region", value: "cn"),
+            URLQueryItem(name: "geo_region", value: "cn"),
+            URLQueryItem(name: "os_region", value: "cn"),
+            URLQueryItem(name: "sim_region", value: ""),
+            URLQueryItem(name: "device_id", value: device),
+            URLQueryItem(name: "cdid", value: ""),
+            URLQueryItem(name: "iid", value: passportInstallID),
+            URLQueryItem(name: "version_name", value: "3.5.2"),
+            URLQueryItem(name: "version_code", value: "30050200"),
+            URLQueryItem(name: "channel", value: "official"),
+            URLQueryItem(name: "build_mode", value: "master"),
+            URLQueryItem(name: "network_carrier", value: ""),
+            URLQueryItem(name: "ac", value: "wifi"),
+            URLQueryItem(name: "tz_name", value: "Asia/Shanghai"),
+            URLQueryItem(name: "resolution", value: ""),
+            URLQueryItem(name: "device_platform", value: "windows"),
+            URLQueryItem(name: "device_type", value: "Windows"),
+            URLQueryItem(name: "os_version", value: "Windows 10"),
+            URLQueryItem(name: "fp", value: device),
+        ]
+        return components.url
+    }
+
+    /// v73：原生面收藏 add 裸请求（POST /luna/pc/me/
+    /// collection/media，body {scene:"", media:[…]}，照
+    /// ly likeTrack）：取证口径与 nativeDeleteRequest
+    /// 同——非 2xx / 解析失败先写 lastRawPeek 再抛；业
+    /// 务 err 不在此判（调用方读 collectErrText 记账、
+    /// 定回落）。
+    func nativeAddRequest(
+        id: String, cookie: String
+    ) async throws -> [String: Any] {
+        guard let url = nativePCURL(
+            path: "/luna/pc/me/collection/media") else {
+            throw QishuiError.server("汽水音乐请求地址构造失败")
+        }
+        let body: [String: Any] = [
+            "scene": "",
+            "media": [["type": "track", "id": id]],
+        ]
+        let (data, response) = try await passportRawRequest(
+            url: url, method: "POST",
+            headers: [
+                "User-Agent": "LunaPC/3.5.2(412998333)",
+                "Content-Type": "application/json; charset=utf-8",
+                "Cookie": cookie,
+            ],
+            body: try? JSONSerialization.data(withJSONObject: body))
+        guard (200..<300).contains(response.statusCode) else {
+            Self.lastRawPeek = Self.rawPeekSummary(
+                status: response.statusCode, data: data)
+            throw QishuiError.server(
+                "汽水音乐暂时无法连接 (HTTP \(response.statusCode))")
+        }
+        guard let json = QishuiJSON.parse(data) else {
+            Self.lastRawPeek = Self.rawPeekSummary(
+                status: response.statusCode, data: data)
+            throw QishuiError.server("汽水音乐数据格式有误")
+        }
+        return json
+    }
+
+    /// v73：JSON 树全扫——收集任意层字典数组（深度 ≤6、
+    /// 总量 ≤2000 条封顶），供原生拉防御解析兜底（结构化
+    /// 提取 0 首时才走，条目级过滤仍由 appendTracks 把关）。
+    private static func allDictArrays(
+        in value: Any, depth: Int, into out: inout [[String: Any]]
+    ) {
+        guard depth <= 6, out.count < 2000 else { return }
+        if let array = value as? [Any] {
+            let dicts = array.compactMap { $0 as? [String: Any] }
+            if !dicts.isEmpty { out += dicts }
+            for element in array {
+                allDictArrays(in: element, depth: depth + 1, into: &out)
+            }
+        } else if let dict = value as? [String: Any] {
+            for inner in dict.values {
+                allDictArrays(in: inner, depth: depth + 1, into: &out)
+            }
+        }
+    }
+
+    /// v73：原生面拉喜欢集（GET /luna/pc/me/collection/
+    /// mixed + pcQuery，LunaPC UA + passport Cookie）。
+    /// 防御式解析：顶层 / data 层先走 collectionEntriesAll
+    /// 结构化提取、全 0 再全树扫描找 track 实体，解析一
+    /// 律复用 appendTracks（条目级类型过滤 + 实体解析），
+    /// 末尾按 id 去重保序。≥1 首返回该集；失败 / 业务
+    /// err / 0 首返回 nil 并把本轮探针段记进
+    /// nativeFetchProbeSegment（回N / err码 / 原话前60字），
+    /// 由调用方回落开放面。
+    func nativeLikedSongs(cookie: String) async -> [Song]? {
+        guard let url = nativePCURL(
+            path: "/luna/pc/me/collection/mixed") else {
+            nativeFetchProbeSegment = "原生拉[err地址]"
+            return nil
+        }
+        let data: Data
+        let response: HTTPURLResponse
+        do {
+            (data, response) = try await passportRawRequest(
+                url: url, method: "GET",
+                headers: [
+                    "User-Agent": "LunaPC/3.5.2(412998333)",
+                    "Cookie": cookie,
+                ])
+        } catch {
+            nativeFetchProbeSegment = "原生拉[err网络]"
+            return nil
+        }
+        guard (200..<300).contains(response.statusCode) else {
+            nativeFetchProbeSegment =
+                "原生拉[err\(response.statusCode)]"
+            return nil
+        }
+        let rawHead = String(
+            (String(data: data, encoding: .utf8) ?? "")
+                .prefix(60))
+        guard let root = QishuiJSON.parse(data) else {
+            nativeFetchProbeSegment = "原生拉[原话\(rawHead)]"
+            return nil
+        }
+        // 业务 err 防御判读：顶层 / data 层的 error_code /
+        // err_no / status_code 任一非 0 即按失败回落。
+        let dataDict = QishuiJSON.obj(root, "data")
+        for key in ["error_code", "err_no", "status_code"] {
+            let code = QishuiJSON.num(root, key) != 0
+                ? QishuiJSON.num(root, key)
+                : QishuiJSON.num(dataDict, key)
+            if code != 0 {
+                nativeFetchProbeSegment = "原生拉[err\(code)]"
+                return nil
+            }
+        }
+        var songs: [Song] = []
+        var seen: Set<String> = []
+        func absorb(_ entries: [[String: Any]]) {
+            var bucket: [Song] = []
+            for entry in entries {
+                _ = appendTracks(
+                    fromCollectionEntry: entry, into: &bucket)
+            }
+            for song in bucket where seen.insert(song.id).inserted {
+                songs.append(song)
+            }
+        }
+        absorb(collectionEntriesAll(from: root))
+        if !dataDict.isEmpty {
+            absorb(collectionEntriesAll(from: dataDict))
+        }
+        if songs.isEmpty {
+            var scanned: [[String: Any]] = []
+            Self.allDictArrays(in: root, depth: 0, into: &scanned)
+            absorb(scanned)
+        }
+        guard !songs.isEmpty else {
+            nativeFetchProbeSegment = "原生拉[原话\(rawHead)]"
+            return nil
+        }
+        nativeFetchProbeSegment = "原生拉[回\(songs.count)]"
+        return songs
     }
 
     // MARK: 自检入口（登录流程开跑前调一次，结果留给诊断区）
@@ -1768,6 +1991,19 @@ extension QishuiClient {
         // v60（任务二）：create_time 路径探针按轮重置。
         firstEntryCreateTimePaths = ""
         createTimePathHitNote = ""
+        // v73：原生拉首选——有 passport Cookie 先走原生面
+        // /luna/pc/me/collection/mixed，认出 ≥1 首即以原
+        // 生集发布（本轮不再拉开放面）；失败 / 0 首自动
+        // 回落下方开放面全路（行为与 v72 逐字一致）。探
+        // 针段记 nativeFetchProbeSegment，回落路在组装尾
+        // 拼回 lastCollectionProbe。
+        if let cookie = passportCookie, !cookie.isEmpty,
+           let nativeSongs = await nativeLikedSongs(cookie: cookie) {
+            lastCollectionProbe = "探针：\(collectionProbePrefix)"
+                + " \(nativeFetchProbeSegment)"
+                + " 喜欢集 \(nativeSongs.count)（原生面发布）"
+            return nativeSongs
+        }
         let playlists = try await accountPlaylists(record: record)
         // v56：歌单普查——全部歌单的 type / 列表计数 / id 短
         // 哈希入探针。设备实证官方 App 我喜欢 5 首、聚合只读
@@ -1806,6 +2042,9 @@ extension QishuiClient {
             lastCollectionProbe = "探针：\(collectionProbePrefix)"
                 + " 歌单\(playlists.count)个 无type1喜欢歌单"
                 + censusReport
+            if !nativeFetchProbeSegment.isEmpty {
+                lastCollectionProbe += " \(nativeFetchProbeSegment)"
+            }
             throw QishuiError.server("未找到汽水音乐喜欢歌单")
         }
         // v70（任务一）：选中的喜欢单 id 原值存档，供取消
@@ -2252,6 +2491,11 @@ extension QishuiClient {
         // 录自身的 id 若在收藏集条目里，看键名定字段。
         if !lastMixedEntryKeys.isEmpty {
             lastCollectionProbe += " 收藏集条[\(lastMixedEntryKeys)]"
+        }
+        // v73：原生拉探针段拼尾（本轮真发过原生拉才有值；
+        // 无 Cookie / 未发时为空串、不拼）。
+        if !nativeFetchProbeSegment.isEmpty {
+            lastCollectionProbe += " \(nativeFetchProbeSegment)"
         }
         return merged
     }
@@ -4257,7 +4501,45 @@ extension QishuiClient {
         }
         do {
             if collected {
-                // 收藏路一字不改：单发 track id、type=track。
+                // v73：原生加 = 收藏第一发（有 passport
+                // Cookie 才发）：原生面 POST /luna/pc/me/
+                // collection/media（scene+media，照 ly
+                // likeTrack），记账口径与 sendNativeDelete
+                // 同组（kinds/summaries/lastEcho/sentIDs）。
+                // 回包 err 为无 / 0 即按受理收工——成败由
+                // 后续复查对账定（复查拉取同为原生优先，
+                // 与开放面同轨）；抛错或 err≠0 → 回落下方
+                // 开放面 add 原路（单发 track id、type=
+                // track，与 v72 逐字一致）。
+                if let cookie = passportCookie, !cookie.isEmpty {
+                    let nativeID = entityIDValue ?? trackID
+                    var nativeAccepted = false
+                    do {
+                        let data = try await nativeAddRequest(
+                            id: nativeID, cookie: cookie)
+                        summaries.append(
+                            Self.collectResponseSummary(data))
+                        if let echo = Self.collectEcho(data) {
+                            lastEcho = echo
+                        }
+                        let err = Self.collectErrText(data)
+                        if err == "无" || err == "0" {
+                            kinds.append("原生加")
+                            sentIDs.insert(nativeID)
+                            shotNotes.append("原生加[回\(err)]")
+                            nativeAccepted = true
+                        } else {
+                            shotNotes.append(
+                                "原生加[回\(err) 回落开放面]")
+                        }
+                    } catch {
+                        shotNotes.append("原生加[回抛错 回落开放面]")
+                    }
+                    if nativeAccepted {
+                        lastUncollectProbe = probeText()
+                        return
+                    }
+                }
                 _ = try await sendOne(id: trackID, kind: "track")
                 lastUncollectProbe = probeText()
                 return
