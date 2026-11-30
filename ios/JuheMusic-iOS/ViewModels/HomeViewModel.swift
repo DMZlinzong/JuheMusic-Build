@@ -232,6 +232,13 @@ final class HomeViewModel: ObservableObject {
         )
     }
 
+    /// v56：退后台停指纹快轮询转发——HomeView 的 scenePhase
+    /// 离开 .active 时调（iOS 不允许后台轮询）；回前台的重验
+    /// 收尾会重新启轮询，不经本方法。
+    func stopFavoritesFastPoll() async {
+        await recommendationsService.stopFastPolling()
+    }
+
     /// v23（工作流 D）：点开一个推荐歌单时拉它的全部歌曲（打开歌单页用）。
     /// v24：拉空不再静默——原因写进 playlistNotice 在首页可见处显示。
     func fetchPlaylistSongs(_ ref: PlaylistRef) async -> [Song] {
