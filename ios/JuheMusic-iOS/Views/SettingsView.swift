@@ -18,7 +18,7 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v73")
+                        Text("iOS 版 v74")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
@@ -69,14 +69,14 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.borderless)
                         } else {
-                            Button("扫码登录") {
+                            Button("网页登录") {
                                 showPassportLogin = true
                             }
                             .buttonStyle(.borderless)
                         }
                     }
                     .sheet(isPresented: $showPassportLogin) {
-                        QishuiPassportLoginView()
+                        QishuiWebLoginView()
                     }
                 }
 
