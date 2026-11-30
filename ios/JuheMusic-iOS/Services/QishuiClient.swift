@@ -1975,11 +1975,14 @@ extension QishuiClient {
                 // 随歌单路），失败换另一路（与取址 v37 双路同
                 // 口径）；单路被拒不再整首放弃，尝试数仍按 ID
                 // 计、100 上限不变。
-                let entity = (try? await trackEntity(
+                var entity = try? await trackEntity(
                     id: id, record: record, signed: signed
-                )) ?? (try? await trackEntity(
-                    id: id, record: record, signed: !signed
-                ))
+                )
+                if entity == nil {
+                    entity = try? await trackEntity(
+                        id: id, record: record, signed: !signed
+                    )
+                }
                 guard let entity else { continue }
                 if let song = Self.songFromCollectionEntry(entity),
                    !have.contains(song.id) {
