@@ -254,6 +254,24 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// v59：QQ 网页口最近一次服务端总数（qqLikedSongs 本体在
     /// 拿到 web 结果处写，外壳据此组装对账 authority）。
     private var lastQQAuthority: Int?
+    /// v60（任务一）：最近一次 QQ 写重试的结论——进程内静态
+    /// 存储：播放页与首页持有的是不同的 DefaultMusicSourceAPI
+    /// 实例，实例属性互相看不见（与 lastCollectionProbe 的
+    /// 单例客户端不同，这里只能走类型级）。组装层经
+    /// qqWriteProbeSuffix 拼进 QQ 喜欢诊断行尾，截图可判读
+    /// 「重试后成 / 重试仍败 code=X」。
+    private static let qqWriteProbeLock = NSLock()
+    private static var qqWriteProbeText: String?
+    static func recordQQWriteProbe(_ text: String) {
+        qqWriteProbeLock.lock()
+        qqWriteProbeText = text
+        qqWriteProbeLock.unlock()
+    }
+    static func qqWriteProbeSuffix() -> String {
+        qqWriteProbeLock.lock()
+        defer { qqWriteProbeLock.unlock() }
+        return qqWriteProbeText.map { " \($0)" } ?? ""
+    }
     /// v59：网易喜欢歌单最近一次 trackCount（neteaseLibrary
     /// 本体在拿到歌单列表处写，likelist 胜出时同样有效）。
     private var lastNEAuthority: Int?
@@ -1691,6 +1709,24 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         if let idx = qsLikedDiagIndex, diagnostics.indices.contains(idx) {
             diagnostics[idx] += Self.favoriteTimeCoverage(qsLikedList)
         }
+        // v60（任务四）：含名次估算时间的平台行尾拼「估时排序」。
+        let mergeLists = [qqLikedList, neLikedList, qsLikedList]
+        if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
+            diagnostics[idx] += Self.estimateSortMarker(
+                lists: mergeLists, index: 0)
+        }
+        if let idx = neLikedDiagIndex, diagnostics.indices.contains(idx) {
+            diagnostics[idx] += Self.estimateSortMarker(
+                lists: mergeLists, index: 1)
+        }
+        if let idx = qsLikedDiagIndex, diagnostics.indices.contains(idx) {
+            diagnostics[idx] += Self.estimateSortMarker(
+                lists: mergeLists, index: 2)
+        }
+        // v60（任务一）：最近一次 QQ 写重试结论拼 QQ 行尾。
+        if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
+            diagnostics[idx] += Self.qqWriteProbeSuffix()
+        }
         likedDiagnostics = diagnostics.filter {
             $0.hasPrefix("QQ 我喜欢") || $0.hasPrefix("网易 我喜欢")
                 || $0.hasPrefix("汽水 我喜欢")
@@ -1892,6 +1928,24 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         if let idx = qsLikedDiagIndex, diagnostics.indices.contains(idx) {
             diagnostics[idx] += Self.favoriteTimeCoverage(qsLikedList)
         }
+        // v60（任务四）：估时排序标记，口径同 homeFeed 组装路。
+        let mergeLists = [qqLikedList, neLikedList, qsLikedList]
+        if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
+            diagnostics[idx] += Self.estimateSortMarker(
+                lists: mergeLists, index: 0)
+        }
+        if let idx = neLikedDiagIndex, diagnostics.indices.contains(idx) {
+            diagnostics[idx] += Self.estimateSortMarker(
+                lists: mergeLists, index: 1)
+        }
+        if let idx = qsLikedDiagIndex, diagnostics.indices.contains(idx) {
+            diagnostics[idx] += Self.estimateSortMarker(
+                lists: mergeLists, index: 2)
+        }
+        // v60（任务一）：QQ 写重试结论，口径同 homeFeed 组装路。
+        if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
+            diagnostics[idx] += Self.qqWriteProbeSuffix()
+        }
         let section = RecommendationSection(
             title: "收藏歌曲", items: likedItems,
             allSongs: likedSongs.isEmpty ? nil : likedSongs
@@ -1940,24 +1994,70 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     }
 
     /// v28：三平台收藏按收藏时间交错合并（对标安卓 FavoriteTime 的
-    /// 用法）：favoriteTime 降序（新收藏在前）；Swift sorted 稳定，
-    /// 时间相同/同为 0（拿不到时间）的条目保持输入相对顺序——
-    /// 输入按平台成列拼接，故无时间条目以各自平台列表顺序兜底。
-    /// v35（ITEM H，用户 2026-11-29 定规矩）：无时间戳条目之间
-    /// 改按平台优先——网易云（含云盘，source 同为 netease）排在
-    /// 无时间戳的 QQ/汽水之前；有时间戳的仍按时间降序不变。
+    /// 用法）：favoriteTime 降序（新收藏在前）。
+    /// v35（ITEM H）曾定「无时间戳条目网易优先置顶」；v60（任务
+    /// 四，用户 2026-11-30 13:04 取消该规矩）：全列表统一按收藏
+    /// 时间排——有真实 favoriteTime 的按时间降序；无时间的按
+    /// 「平台内名次估算时间」参与排序：各平台喜欢列表的服务端
+    /// 顺序本身即收藏时间降序（QQ 我喜欢、汽水喜欢均已实证新
+    /// 的在前），取条目在本平台无时间子列中的名次分数
+    /// f = i / (N − 1)（N = 1 时 f = 0），估算时间 = 本次合并
+    /// 真实时间最大值 − f ×（最大值 − 最小值），即把每个平台
+    /// 的无时间子列均匀铺满真实时间区间。本次合并完全没有真
+    /// 实时间时无从估算，退回稳定拼接（保持输入平台列顺序、
+    /// 无任何平台优先）。估算只是排序键、只活在本函数局部
+    /// （(song, key) 元组、排完剥离），不写回 Song、不加字段。
+    /// 近似性：跨平台相对位置是按名次比例推断的、非真实收藏
+    /// 先后；同平台内的相对序与服务端一致。Swift sorted 稳
+    /// 定，键相同保持输入原序。
     private static func mergeFavoritesByTime(_ lists: [[Song]]) -> [Song] {
-        lists.flatMap { $0 }.sorted { a, b in
-            let ta = a.favoriteTime ?? 0
-            let tb = b.favoriteTime ?? 0
-            if ta != tb { return ta > tb }
-            if ta == 0 {
-                let aNE = a.source == .netease
-                let bNE = b.source == .netease
-                if aNE != bNE { return aNE }
-            }
-            return false
+        let realTimes = lists.flatMap { $0 }
+            .compactMap { $0.favoriteTime }
+            .filter { $0 > 0 }
+        guard let maxReal = realTimes.max(),
+              let minReal = realTimes.min() else {
+            return lists.flatMap { $0 }
         }
+        let range = Double(maxReal - minReal)
+        let maxKey = Double(maxReal)
+        var keyed: [(song: Song, key: Double)] = []
+        for list in lists {
+            let untimedCount = list.filter {
+                ($0.favoriteTime ?? 0) <= 0
+            }.count
+            var untimedIndex = 0
+            for song in list {
+                let time = song.favoriteTime ?? 0
+                if time > 0 {
+                    keyed.append((song, Double(time)))
+                } else {
+                    let fraction = untimedCount > 1
+                        ? Double(untimedIndex) / Double(untimedCount - 1)
+                        : 0
+                    untimedIndex += 1
+                    keyed.append((song, maxKey - fraction * range))
+                }
+            }
+        }
+        return keyed.sorted { $0.key > $1.key }.map { $0.song }
+    }
+
+    /// v60（任务四）：估时排序标记——本次合并有真实时间、且该
+    /// 平台列表含无时间条目（其排序位置由名次估算得出）时，
+    /// 该平台喜欢诊断行尾拼「 估时排序」；全真实时间或完全
+    /// 无真实时间（退回稳定拼接）时不拼。
+    private static func estimateSortMarker(
+        lists: [[Song]], index: Int
+    ) -> String {
+        guard lists.indices.contains(index) else { return "" }
+        let anyReal = lists.flatMap { $0 }.contains {
+            ($0.favoriteTime ?? 0) > 0
+        }
+        guard anyReal else { return "" }
+        let hasUntimed = lists[index].contains {
+            ($0.favoriteTime ?? 0) <= 0
+        }
+        return hasUntimed ? " 估时排序" : ""
     }
 
     /// v56：三槽收藏指纹——三槽并发各发一次便宜调用，与
@@ -2227,9 +2327,35 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 return code == nil || code == 0
             }
             var result = await writeAttempt(session)
-            if !writeSucceeded(result),
-               let fresh = SessionStore.shared.session(for: .qq) {
-                result = await writeAttempt(fresh)
+            if !writeSucceeded(result) {
+                // v60（任务一）：v59 设备实证 v40 重试仍不够——
+                // 用户在聚合内取消 QQ 收藏第一次必败（服务端
+                // code=2001）、手点第二次才成。v40 只重读
+                // SessionStore 快照：快照没变时两次请求的凭证
+                // 逐字相同、且几乎零间隔，等于把同一发重打。
+                // 本轮把「用户手点的第二次」做实：先刷新凭证
+                // 要素（refreshedQQSession：最新快照 + 合并
+                // API 会话 Cookie 罐里本程轮换过的 Cookie，
+                // authst/g_tk 都由 credential 现算随之更新），
+                // 再静置约 0.8 秒（对齐手点第二次已隔数秒的
+                // 成功条件）重发恰一次。重试成功整体按成功走
+                // （乐观发布不回滚、不弹失败字）；仍败才走下
+                // 方抛错、文案带最终 code。幂等口径：首试若
+                // 其实已在服务端生效，重试的 Add/Del 是对已
+                // 达目标状态的重复提交、按服务端回包判成败，
+                // 结论由写探针记录（QQ写 重试后成/重试仍败）。
+                let refreshed = Self.refreshedQQSession(from: session)
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                result = await writeAttempt(refreshed)
+                if writeSucceeded(result) {
+                    Self.recordQQWriteProbe("QQ写 重试后成")
+                } else {
+                    let finalCode = (result.data?["retCode"] as? Int)
+                        ?? (result.data?["code"] as? Int)
+                        ?? Self.qqCodeFromFailure(result.failure)
+                    Self.recordQQWriteProbe(
+                        "QQ写 重试仍败 code=\(finalCode ?? -1)")
+                }
             }
             let data = result.data
             let failure = result.failure
@@ -2258,6 +2384,72 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 record: QishuiRecord(session: session)
             )
         }
+    }
+
+    /// v60（任务一）：QQ 写重试前的凭证刷新——从入参会话出发：
+    /// ① 换成 SessionStore 最新快照（登录层可能刚刷新过）；
+    /// ② 把 API 专用会话 Cookie 罐里 qq.com 域本程累积的
+    /// Cookie 合并进 credential 串：同名键以罐为准、罐里独有
+    /// 的键按序追加、其余保持原序——服务端在读写响应里轮换
+    /// qm_keyst / qqmusic_key 等键时，罐里是新值、登录快照
+    /// 还是旧值，是首试吃 code=2001 的头号嫌疑；写路的
+    /// authst（qqUserDataComm 从 credential 反解 musickey）
+    /// 与网页口 g_tk 都由 credential 现算，合并后自动更新。
+    /// 罐里若带新 musickey，一并更新直存字段 qqMusicKey
+    /// （vkey 的 authst 来源，保持一致）。罐为空时只剩快照
+    /// 重读（与 v40 等价，重试另有静置兜底，见 setFavorite）。
+    private static func refreshedQQSession(
+        from session: MusicSession
+    ) -> MusicSession {
+        var refreshed = SessionStore.shared.session(for: .qq) ?? session
+        guard let storage = apiSession.configuration.httpCookieStorage
+        else { return refreshed }
+        var jar: [String: String] = [:]
+        var jarOrder: [String] = []
+        for host in ["https://u.y.qq.com/", "https://y.qq.com/"] {
+            guard let url = URL(string: host) else { continue }
+            for cookie in storage.cookies(for: url) ?? [] {
+                if jar[cookie.name] == nil {
+                    jarOrder.append(cookie.name)
+                }
+                jar[cookie.name] = cookie.value
+            }
+        }
+        guard !jar.isEmpty else { return refreshed }
+        let jarMusicKey = jar["qm_keyst"] ?? jar["qqmusic_key"]
+        var pairs: [(name: String, value: String)] = []
+        for part in (refreshed.credential ?? "").split(separator: ";") {
+            let trimmed = part.trimmingCharacters(in: .whitespaces)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let name = String(trimmed[..<eq])
+            let value = String(trimmed[trimmed.index(after: eq)...])
+            if let fresh = jar[name] {
+                pairs.append((name, fresh))
+                _ = jar.removeValue(forKey: name)
+            } else {
+                pairs.append((name, value))
+            }
+        }
+        for name in jarOrder {
+            if let value = jar[name] { pairs.append((name, value)) }
+        }
+        refreshed.credential = pairs
+            .map { "\($0.name)=\($0.value)" }
+            .joined(separator: "; ")
+        if let jarMusicKey, !jarMusicKey.isEmpty {
+            refreshed.qqMusicKey = jarMusicKey
+        }
+        return refreshed
+    }
+
+    /// v60（任务一）：从 qqCGICall 的失败文案里提取服务端
+    /// code（形如「服务端 code=2001」），探针记最终 code 用；
+    /// 其余失败形态（非 JSON / 缺字段等）返回 nil。
+    private static func qqCodeFromFailure(_ failure: String?) -> Int? {
+        guard let failure, failure.hasPrefix("服务端 code=") else {
+            return nil
+        }
+        return Int(failure.dropFirst("服务端 code=".count))
     }
 
     /// 网易云盘歌曲（ITEM J）：EAPI /api/v1/cloud/get（探针实证：
