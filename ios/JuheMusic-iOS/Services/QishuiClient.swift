@@ -1,6 +1,7 @@
 import CommonCrypto
 import CryptoKit
 import Foundation
+import Security
 import UIKit
 
 /// 汽水音乐（v28，第三音源）：按 V28-AUDIT + 安卓 smali
@@ -479,7 +480,13 @@ final class QishuiClient: ObservableObject {
     /// 键名与计数（uid 只记有/空），不记任何 token/uid 值。静态对照
     /// 两轮（v30/v38）已对齐安卓、设备仍拉 0，靠这条探针进首页
     /// 诊断行拿原始回话定因（见 V39-NOTES S1 的判读表）。
-    private(set) var lastCollectionProbe: String = ""
+    private(set) var lastCollectionProbe: String = "" {
+        didSet {
+            UserDefaults.standard.set(
+                lastCollectionProbe,
+                forKey: Self.lastCollectionProbeDefaultsKey)
+        }
+    }
     /// v42 探针前缀（请求事实部分，likedSongs 拼接用；
     /// 存储属性必须在类主体声明，不能放扩展）。
     private var collectionProbePrefix: String = ""
@@ -570,7 +577,13 @@ final class QishuiClient: ObservableObject {
     /// v64（汽水附记）：扩为收/取消都记——每发回包摘要（err 类
     /// 键值 + 顶层键名）+ 实际发数与各类 id 发法 + 取消后的写后
     /// 复查结论（已变/未变/未知），仍不记任何 id 原值。
-    var lastUncollectProbe: String = ""
+    var lastUncollectProbe: String = "" {
+        didSet {
+            UserDefaults.standard.set(
+                lastUncollectProbe,
+                forKey: Self.lastUncollectProbeDefaultsKey)
+        }
+    }
     /// v69（任务一）：底层 http() 在回包正文 JSON 解析失败
     /// （抛「汽水音乐数据格式有误」）时留下的原始回包摘要
     /// （HTTP 状态 + 正文字节数 + 正文前段，见 rawPeek-
@@ -622,8 +635,27 @@ final class QishuiClient: ObservableObject {
         return URLSession(configuration: configuration)
     }()
 
+    /// v71：探针落盘键——探针原本只存内存，进程重启即丢账
+    /// （v70 实测：点完取消切去官方 App 核对、进程被回收，
+    /// 回来页脚已无「上次取消」行）。两探针的 didSet 每次
+    /// 赋值同步写 UserDefaults、init 时读回一次；赋值点与
+    /// 读取点行为不变，空串赋值同样落盘。
+    private static let lastCollectionProbeDefaultsKey =
+        "juhe.qishui.lastCollectionProbe"
+    private static let lastUncollectProbeDefaultsKey =
+        "juhe.qishui.lastUncollectProbe"
+
     init(urlSession: URLSession = QishuiClient.apiSession) {
         self.urlSession = urlSession
+        // v71：探针读回（只在初始化时读一次，不覆盖运行期
+        // 新值；init 内赋值不触发 didSet，不会反写落盘值）。
+        lastCollectionProbe = UserDefaults.standard.string(
+            forKey: Self.lastCollectionProbeDefaultsKey) ?? ""
+        lastUncollectProbe = UserDefaults.standard.string(
+            forKey: Self.lastUncollectProbeDefaultsKey) ?? ""
+        // v72：原生登录状态初值 = Keychain 里有无 passport
+        // Cookie（init 内直写存储属性，不经发布通道）。
+        passportLoggedIn = Self.loadPassportCookie() != nil
     }
 
     // MARK: 设备串（record.device；无则生成并持久化，安卓同语义）
@@ -640,6 +672,416 @@ final class QishuiClient: ObservableObject {
         let device = "1" + digits
         UserDefaults.standard.set(device, forKey: Self.deviceDefaultsKey)
         return device
+    }
+
+    // MARK: - v72 passport 原生登录（独立于开放面 OAuth；配方照 ly-music-source）
+
+    /// passport 会话 Cookie 的 Keychain 坐标：新 service、
+    /// 新 account，与开放面 record 的 SessionStore 项完全
+    /// 分开——原生登录的存/退一概不碰开放面登录态。
+    private static let passportCookieService =
+        "com.example.juhemusic.ios.qishui-passport"
+    private static let passportCookieAccount = "qishuiPassportCookie"
+    private static let passportDeviceDefaultsKey = "qishui.passport.device"
+    /// passport 会话判据键（任一非空即算登录成功，照 ly
+    /// http.js 的 SESSION_COOKIE_KEYS）。
+    private static let passportSessionKeys =
+        ["sessionid", "sessionid_ss", "sid_tt", "sid_guard"]
+
+    /// 设置页汽水原生登录行据此显示状态（init 按 Keychain
+    /// 有无 Cookie 定初值，登录成功/退出时同步更新）。
+    @Published private(set) var passportLoggedIn: Bool = false
+
+    /// 本次登录流程的 Cookie 罐（取码响应起收，逐轮合并；
+    /// 手动收 Set-Cookie，不依赖系统罐）。
+    private var passportJar: [String: String] = [:]
+    /// 本次登录流程的 X-Tt-Passport-Trace-Id（取码时生成
+    /// 一次，整轮复用）。
+    private var passportTraceID: String = ""
+
+    /// passport / 原生面用的本机 device_id：16 位数字串、
+    /// 首次生成后持久化（与开放面 record.device 无关，更
+    /// 不是 ly 库自带的默认设备号——严禁用他人设备标识）。
+    var passportDeviceID: String {
+        if let stored = UserDefaults.standard.string(
+            forKey: Self.passportDeviceDefaultsKey), !stored.isEmpty {
+            return stored
+        }
+        var digits = String(Int.random(in: 1...9))
+        digits += (0..<15).map { _ in
+            String(Int.random(in: 0...9))
+        }.joined()
+        UserDefaults.standard.set(
+            digits, forKey: Self.passportDeviceDefaultsKey)
+        return digits
+    }
+
+    /// iid = device_id + 1 的字符串形态（16 位数字在
+    /// Int64 内，+1 安全）。
+    var passportInstallID: String {
+        String((Int64(passportDeviceID) ?? 0) + 1)
+    }
+
+    /// 已存的 passport 会话 Cookie 串（无则 nil）——原生删
+    /// 第一发与设置页状态都读它。
+    var passportCookie: String? { Self.loadPassportCookie() }
+
+    private static func loadPassportCookie() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: passportCookieService,
+            kSecAttrAccount as String: passportCookieAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result)
+                == errSecSuccess,
+              let data = result as? Data,
+              let cookie = String(data: data, encoding: .utf8),
+              !cookie.isEmpty else { return nil }
+        return cookie
+    }
+
+    private func savePassportCookie(_ cookie: String) {
+        let data = Data(cookie.utf8)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: passportCookieService,
+            kSecAttrAccount as String: passportCookieAccount,
+            kSecAttrAccessible as String:
+                kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        let status = SecItemUpdate(
+            query as CFDictionary,
+            [kSecValueData as String: data] as CFDictionary)
+        if status == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            SecItemAdd(addQuery as CFDictionary, nil)
+        }
+        setPassportLoggedIn(true)
+    }
+
+    /// 退出原生登录：只清 passport Cookie 键；开放面
+    /// record、SessionStore 会话一概不动。
+    func clearPassportLogin() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.passportCookieService,
+            kSecAttrAccount as String: Self.passportCookieAccount,
+        ]
+        SecItemDelete(query as CFDictionary)
+        setPassportLoggedIn(false)
+    }
+
+    private func setPassportLoggedIn(_ value: Bool) {
+        if Thread.isMainThread {
+            passportLoggedIn = value
+        } else {
+            Task { @MainActor [weak self] in
+                self?.passportLoggedIn = value
+            }
+        }
+    }
+
+    /// passport / 原生面专用裸请求：不走 http() 的 err_no
+    /// 判读（passport 的 error_code 语义完全不同——7 是限
+    /// 流、5 是码过期，绝不能套开放面的登录失效码集），返
+    /// 回原始 Data + HTTP 响应供手动收 Set-Cookie；系统
+    /// Cookie 罐关掉（httpShouldHandleCookies=false），全
+    /// 靠 passportJar 手工进出。
+    private func passportRawRequest(
+        url: URL, method: String,
+        headers: [String: String], body: Data? = nil
+    ) async throws -> (data: Data, response: HTTPURLResponse) {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.httpMethod = method
+        request.httpShouldHandleCookies = false
+        for (name, value) in headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        request.httpBody = body
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await urlSession.data(for: request)
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            throw QishuiError.server(
+                "汽水音乐网络请求失败（\(error.localizedDescription)）")
+        }
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw QishuiError.server("汽水音乐响应异常")
+        }
+        return (data, httpResponse)
+    }
+
+    /// 把一发响应的 Set-Cookie 合并进本次登录的罐（同名
+    /// 覆盖；空值不收）。
+    private func mergePassportCookies(from response: HTTPURLResponse) {
+        var fields: [String: String] = [:]
+        for (key, value) in response.allHeaderFields {
+            if let key = key as? String, let value = value as? String {
+                fields[key] = value
+            }
+        }
+        let cookies = HTTPCookie.cookies(
+            withResponseHeaderFields: fields,
+            for: response.url ?? URL(string: "https://api.qishui.com")!)
+        for cookie in cookies where !cookie.value.isEmpty {
+            passportJar[cookie.name] = cookie.value
+        }
+    }
+
+    /// 罐 → Cookie 头串（键排序拼，与 LoginService 的
+    /// cookieHeader 同口径）。
+    private func passportCookieString() -> String {
+        passportJar
+            .map { "\($0.key)=\($0.value)" }.sorted()
+            .joined(separator: "; ")
+    }
+
+    private var passportHasSession: Bool {
+        Self.passportSessionKeys.contains {
+            !(passportJar[$0] ?? "").isEmpty
+        }
+    }
+
+    /// passport 两请求的浏览器形请求头（照 ly passport.js
+    /// 的 passportHeaders：www.qishui.com 的 XHR 形态）。
+    private func passportHeaders(withJar: Bool) -> [String: String] {
+        var headers: [String: String] = [
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Origin": "https://www.qishui.com",
+            "Referer": "https://www.qishui.com/",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "X-Tt-Passport-Trace-Id": passportTraceID,
+        ]
+        if withJar, !passportJar.isEmpty {
+            headers["Cookie"] = passportCookieString()
+        }
+        return headers
+    }
+
+    /// 取码结果：轮询 token + 二维码内容串。
+    struct PassportQR {
+        let token: String
+        let content: String
+    }
+
+    /// passport 取码（GET /passport/web/get_qrcode/，
+    /// human 档最小 query、不带 a_bogus——照 ly passport
+    /// .js 默认档，作者注 signed 档对 passport 往往更差）。
+    /// 响应 Set-Cookie 先入罐，轮询带罐续话。
+    func passportStartLogin() async throws -> PassportQR {
+        passportJar = [:]
+        passportTraceID = (0..<8).map { _ in
+            String(Int.random(in: 0...15), radix: 16)
+        }.joined()
+        let urlString = "https://api.qishui.com/passport/web/get_qrcode/"
+            + "?passport_jssdk_version=2.4.13&passport_jssdk_type=normal"
+            + "&is_from_ttaccountsdk=1&aid=386088"
+            + "&next=https%3A%2F%2Fapi.qishui.com"
+        guard let url = URL(string: urlString) else {
+            throw QishuiError.server("汽水音乐请求地址构造失败")
+        }
+        let (data, response) = try await passportRawRequest(
+            url: url, method: "GET",
+            headers: passportHeaders(withJar: false))
+        mergePassportCookies(from: response)
+        guard (200..<300).contains(response.statusCode) else {
+            throw QishuiError.server(
+                "汽水原生取码失败 (HTTP \(response.statusCode))："
+                + String(Self.serverMessageSummary(data: data)
+                    .prefix(60)))
+        }
+        guard let payload = QishuiJSON.parse(data) else {
+            throw QishuiError.server("汽水音乐数据格式有误")
+        }
+        let payloadData = QishuiJSON.obj(payload, "data")
+        let root = payloadData.isEmpty ? payload : payloadData
+        let token = QishuiJSON.str(root, "token")
+        let content = QishuiJSON.str(root, "qrcode")
+        guard !token.isEmpty, !content.isEmpty else {
+            throw QishuiError.server(
+                "汽水原生取码响应异常："
+                + String(Self.serverMessageSummary(data: data)
+                    .prefix(60)))
+        }
+        return PassportQR(token: token, content: content)
+    }
+
+    /// 轮询一轮的结论（页面据此驱动状态与节奏：间隔
+    /// ≥3.5 秒、backoff 时退避约 55 秒后自动继续）。
+    enum PassportPollOutcome {
+        case waiting(String)
+        case scanned(String)
+        case backoff(String)
+        case verifyNeeded(String)
+        case expired(String)
+        case failed(String)
+        case success
+    }
+
+    /// passport 轮询一轮（POST /passport/web/check_
+    /// qrconnect/，表单 body 照 ly buildCheckQrBody）。
+    /// 每轮先合并 Set-Cookie 与 data/payload 顶层的会话
+    /// 字段进罐，罐中出现会话键即落 Keychain 并报成功。
+    func passportPollLogin(
+        token: String
+    ) async throws -> PassportPollOutcome {
+        let urlString = "https://api.qishui.com/passport/web/check_qrconnect/"
+            + "?passport_jssdk_version=2.4.13&passport_jssdk_type=normal"
+            + "&is_from_ttaccountsdk=1&aid=386088"
+        guard let url = URL(string: urlString) else {
+            throw QishuiError.server("汽水音乐请求地址构造失败")
+        }
+        let bodyText = "need_logo=false&need_short_url=false"
+            + "&is_frontier=true&token=\(Self.formEncode(token))"
+            + "&is_new_login=1&next=https%3A%2F%2Fapi.qishui.com"
+        let (data, response) = try await passportRawRequest(
+            url: url, method: "POST",
+            headers: passportHeaders(withJar: true),
+            body: Data(bodyText.utf8))
+        mergePassportCookies(from: response)
+        guard let payload = QishuiJSON.parse(data) else {
+            throw QishuiError.server("汽水音乐数据格式有误")
+        }
+        let payloadData = QishuiJSON.obj(payload, "data")
+        // data / payload 顶层若直接下发会话字段，一并入罐
+        // （照 ly auth.js 的收割口径）。
+        for container in [payloadData, payload] {
+            for key in Self.passportSessionKeys {
+                let value = QishuiJSON.str(container, key)
+                if !value.isEmpty { passportJar[key] = value }
+            }
+        }
+        if passportHasSession {
+            savePassportCookie(passportCookieString())
+            return .success
+        }
+        let status = QishuiJSON.str(payloadData, "status").lowercased()
+        var errorCode = QishuiJSON.num(payloadData, "error_code")
+        if errorCode == 0 {
+            errorCode = QishuiJSON.num(payload, "error_code")
+        }
+        let accountFlow = QishuiJSON.str(
+            payloadData, "account_flow").lowercased()
+        var desc = QishuiJSON.str(payloadData, "description")
+        if desc.isEmpty { desc = QishuiJSON.str(payload, "description") }
+        if desc.isEmpty { desc = QishuiJSON.str(payloadData, "message") }
+        if desc.isEmpty { desc = QishuiJSON.str(payload, "message") }
+        // 限流：不判死，页面退避约 55 秒后自动继续。
+        if errorCode == 7 || desc.contains("频繁")
+            || desc.contains("稍后再试")
+            || desc.lowercased().contains("rate")
+            || desc.lowercased().contains("frequent") {
+            return .backoff(desc.isEmpty ? "访问太频繁" : desc)
+        }
+        // 扫码后还要短信验证：此路暂不支持，明示停轮询。
+        if accountFlow == "verify" || errorCode == 2046 {
+            return .verifyNeeded(desc.isEmpty ? "扫码后需要短信验证" : desc)
+        }
+        if status.contains("expired") || status.contains("timeout")
+            || errorCode == 5 {
+            return .expired(desc.isEmpty ? "二维码已过期" : desc)
+        }
+        if status == "error" || status == "failed" {
+            return .failed(desc.isEmpty ? "登录失败" : desc)
+        }
+        if status.contains("confirm") {
+            // 手机已确认但罐里还没会话：data 带 redirect_
+            // url 时跟随一次（带罐）再合并判一次（照 ly）。
+            let redirect = QishuiJSON.str(payloadData, "redirect_url")
+            if redirect.hasPrefix("http"),
+               let redirectURL = URL(string: redirect),
+               let followed = try? await passportRawRequest(
+                   url: redirectURL, method: "GET",
+                   headers: passportHeaders(withJar: true)) {
+                mergePassportCookies(from: followed.response)
+                if passportHasSession {
+                    savePassportCookie(passportCookieString())
+                    return .success
+                }
+            }
+            return .scanned("手机已确认，正在等待下发登录态…")
+        }
+        if status.contains("scan") {
+            return .scanned("已扫码，请在手机上确认")
+        }
+        return .waiting(desc.isEmpty ? "等待扫码…" : desc)
+    }
+
+    /// v72：原生面删除裸请求（api.qishui.com，不走开放
+    /// 面 platform 信封）：pcQuery 照 ly constants.pcQuery
+    /// 逐项（device_id/iid/fp 换本机值）、LunaPC UA、只带
+    /// passport Cookie，body 只有 media（无 scene，照
+    /// unlikeTrack）。回包 JSON 解析成功即返回顶层对象
+    /// （业务 err 不在此判——接力探针记 err、复查定成
+    /// 败）；非 2xx / 解析失败照 http() 取证口径：先写
+    /// lastRawPeek 留原话，再抛。
+    func nativeDeleteRequest(
+        id: String, cookie: String
+    ) async throws -> [String: Any] {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "api.qishui.com"
+        components.path = "/luna/pc/me/collection/media/delete"
+        let device = passportDeviceID
+        components.queryItems = [
+            URLQueryItem(name: "aid", value: "386088"),
+            URLQueryItem(name: "app_name", value: "luna_pc"),
+            URLQueryItem(name: "region", value: "cn"),
+            URLQueryItem(name: "geo_region", value: "cn"),
+            URLQueryItem(name: "os_region", value: "cn"),
+            URLQueryItem(name: "sim_region", value: ""),
+            URLQueryItem(name: "device_id", value: device),
+            URLQueryItem(name: "cdid", value: ""),
+            URLQueryItem(name: "iid", value: passportInstallID),
+            URLQueryItem(name: "version_name", value: "3.5.2"),
+            URLQueryItem(name: "version_code", value: "30050200"),
+            URLQueryItem(name: "channel", value: "official"),
+            URLQueryItem(name: "build_mode", value: "master"),
+            URLQueryItem(name: "network_carrier", value: ""),
+            URLQueryItem(name: "ac", value: "wifi"),
+            URLQueryItem(name: "tz_name", value: "Asia/Shanghai"),
+            URLQueryItem(name: "resolution", value: ""),
+            URLQueryItem(name: "device_platform", value: "windows"),
+            URLQueryItem(name: "device_type", value: "Windows"),
+            URLQueryItem(name: "os_version", value: "Windows 10"),
+            URLQueryItem(name: "fp", value: device),
+        ]
+        guard let url = components.url else {
+            throw QishuiError.server("汽水音乐请求地址构造失败")
+        }
+        let body: [String: Any] = [
+            "media": [["type": "track", "id": id]]
+        ]
+        let (data, response) = try await passportRawRequest(
+            url: url, method: "POST",
+            headers: [
+                "User-Agent": "LunaPC/3.5.2(412998333)",
+                "Content-Type": "application/json; charset=utf-8",
+                "Cookie": cookie,
+            ],
+            body: try? JSONSerialization.data(withJSONObject: body))
+        guard (200..<300).contains(response.statusCode) else {
+            Self.lastRawPeek = Self.rawPeekSummary(
+                status: response.statusCode, data: data)
+            throw QishuiError.server(
+                "汽水音乐暂时无法连接 (HTTP \(response.statusCode))")
+        }
+        guard let json = QishuiJSON.parse(data) else {
+            Self.lastRawPeek = Self.rawPeekSummary(
+                status: response.statusCode, data: data)
+            throw QishuiError.server("汽水音乐数据格式有误")
+        }
+        return json
     }
 
     // MARK: 自检入口（登录流程开跑前调一次，结果留给诊断区）
@@ -3562,6 +4004,16 @@ extension QishuiClient {
     /// delete/、第 4 发现行 action=0 兜底；判据机械：回
     /// HTML=端点不存在、回 JSON=进入业务层。RawPeek/
     /// mget 留因/探针粘性全保留；收藏路仍单发同形一字未改。
+    /// v72：新线索（ly-music-source 逐行实读）——原生删除
+    /// 口可只带 passport 会话 Cookie 调用（无 x-helios/
+    /// x-medusa）。本版接力前面加「原生删」为第一发：App
+    /// 内 passport 扫码登录（独立 Keychain 键）拿到会话
+    /// 后，POST api.qishui.com/luna/pc/me/collection/
+    /// media/delete + pcQuery + Cookie、body 无 scene；
+    /// 取证/复查/收敛与 v5 完全同轨，探针段记「原生删
+    /// [回<err> 复查变/未变 原话[…]]」；无 Cookie 时不
+    /// 发、只记「原生删[未原生登录]」，其余行为与 v70
+    /// 逐字同。收藏路仍单发同形一字未改。
     func setCollected(
         song: Song, collected: Bool, record: QishuiRecord
     ) async throws {
@@ -3735,6 +4187,74 @@ extension QishuiClient {
             shotNotes.append(note)
             return gone
         }
+        // v72：原生删单发——记账口径与 sendOne 完全一致
+        //（kinds/summaries/lastEcho/sentIDs 同组），弹药
+        // 换成 nativeDeleteRequest（原生删除口 + passport
+        // Cookie、body 无 scene）。
+        func sendNativeDelete(
+            id: String, kind: String, cookie: String
+        ) async throws -> [String: Any] {
+            kinds.append(kind)
+            do {
+                let data = try await nativeDeleteRequest(
+                    id: id, cookie: cookie)
+                summaries.append(Self.collectResponseSummary(data))
+                if let echo = Self.collectEcho(data) {
+                    lastEcho = echo
+                }
+                sentIDs.insert(id)
+                return data
+            } catch {
+                summaries.append(
+                    "回[抛错 \(String(error.localizedDescription.prefix(24)))]"
+                )
+                throw error
+            }
+        }
+        // v72：原生删 = 取消接力第一发——取证口径与
+        // relayShotV5 完全同轨（发前清 lastRawPeek 暂存、
+        // 抛错立即取走拼原话、计数器共用 shotsFired/
+        // shotThrows/lastShotError、静置 1.2 秒复查、复查
+        // 变即停），探针段形为「原生删[回<err> 复查变/未
+        // 变/未知 原话[…]]」。仅当 Keychain 有 passport
+        // Cookie 时才发；无则不发、只记未登录、接力照旧。
+        func relayShotNative() async -> Bool {
+            guard let cookie = passportCookie, !cookie.isEmpty else {
+                shotNotes.append("原生删[未原生登录]")
+                return false
+            }
+            shotsFired += 1
+            Self.lastRawPeek = ""
+            var data: [String: Any]?
+            var peek = ""
+            do {
+                data = try await sendNativeDelete(
+                    id: mediaIDValue, kind: "原生删", cookie: cookie)
+            } catch {
+                shotThrows += 1
+                lastShotError = error
+                peek = Self.lastRawPeek
+            }
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            var ids = knownIDs
+            ids.insert(mediaIDValue)
+            let verdict = await verifyUncollectGone(
+                ids: ids, record: record
+            )
+            let gone = verdict == "复查 已变"
+            let verdictText = gone ? "复查变"
+                : (verdict == "复查 未变" ? "复查未变" : "复查未知")
+            let errText = data.map {
+                "回\(Self.collectErrText($0))"
+            } ?? "回抛错"
+            var note = "原生删[\(errText) \(verdictText)"
+            if !peek.isEmpty {
+                note += " 原话[\(peek)]"
+            }
+            note += "]"
+            shotNotes.append(note)
+            return gone
+        }
         do {
             if collected {
                 // 收藏路一字不改：单发 track id、type=track。
@@ -3795,10 +4315,12 @@ extension QishuiClient {
             playlistNote = likedID.isEmpty
                 ? "单id无"
                 : "单尾\(likedID.suffix(6))"
-            var stopped = false
+            // v72：原生删 = 第一发（passport Cookie 在才
+            // 发）；复查变即停，不再打开放面四发。
+            var stopped = await relayShotNative()
             if likedID.isEmpty {
                 shotNotes.append("消变1 跳过 单id无")
-            } else {
+            } else if !stopped {
                 stopped = await relayShotV5(
                     seq: 1, path: "/me/playlist/media/delete",
                     kind: "删单", bareBody: true,
