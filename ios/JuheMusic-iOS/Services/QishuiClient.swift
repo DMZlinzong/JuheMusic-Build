@@ -501,6 +501,11 @@ final class QishuiClient: ObservableObject {
     /// 三段探针全军覆没（计数字段与 ID 数组都没认出），先
     /// 把真实字段名打出来，下一版按名对症。
     private var playlistDetailKeys: String = ""
+    /// v54：喜欢歌单详情的页级探针（页数 / 每页原始条数 /
+    /// has_more 末值 / 停因，likedPlaylistSongs 写、likedSongs
+    /// 拼）：v53 的逐页中间探针会被最终拼装覆盖，设备只看
+    /// 得到总数，翻页过程（拉了几页、为何停）无从判读。
+    private var playlistPageProbe: String = ""
     /// v43（ITEM W1）：最近一次取消收藏实际发了什么（只记发数与
     /// 第二发的 key 类型，不记任何 id 值）。由 setCollected 写、
     /// MusicSourceAPI.qishuiLikedSongs 读后清空并拼进首页诊断行，
@@ -1273,9 +1278,13 @@ extension QishuiClient {
             keyReport += " 条目键："
                 + String(liked.keyNames.prefix(40))
         }
+        // v54：页级探针段（翻页过程：页数/每页数/has 末值/
+        // 停因）——缺的歌在下一页的话，这里直接见分晓。
+        let pageReport = playlistPageProbe.isEmpty
+            ? "" : "（\(playlistPageProbe)）"
         lastCollectionProbe = "探针：\(collectionProbePrefix)"
             + " 歌单 \(playlistSongs.count)\(selfReport)"
-            + "\(listReport)\(idReport)\(keyReport)"
+            + "\(listReport)\(idReport)\(pageReport)\(keyReport)"
             + " / 收藏集 \(collected.count)\(variantProbe)"
             + " / 合并 \(merged.count)\(collectedNote)"
         return merged
@@ -1468,8 +1477,23 @@ extension QishuiClient {
         playlistTrackIDs = []
         playlistIDCompleted = 0
         playlistDetailKeys = ""
+        playlistPageProbe = ""
+        // v54：页级探针素材——每页原始条数、停因、末页
+        // has_more。v53 设备实证详情顶层确有 has_more /
+        // next_cursor、曲目在 media_entities（键名清单在
+        // 案），现行读法层级无误；旧循环的真风险是「条目
+        // 空即 break」排在翻页判定之前：中间页空条目（服务
+        // 端明示还有）会被误停。本版翻页判定前置，空页按
+        // 游标续翻（连续空页 ≥3 才停），停因细分入探针。
+        var pageCounts: [Int] = []
+        var pageStop = "上限"
+        var lastHasMore = false
+        var emptyStreak = 0
         for _ in 0..<500 {
-            guard seenCursors.insert(cursor).inserted else { break }
+            guard seenCursors.insert(cursor).inserted else {
+                pageStop = "游标环"
+                break
+            }
             let data = try await platform(path: "/playlist/detail/", body: [
                 "playlist_id": playlistID, "owner_id": ownerID,
                 "count": 100, "cursor": cursor, "type": 1,
@@ -1483,8 +1507,9 @@ extension QishuiClient {
             }
             var entries = QishuiJSON.arr(data, "media_entities")
             if entries.isEmpty { entries = QishuiJSON.arr(data, "media_list") }
-            if entries.isEmpty { break }
             rawTotal += entries.count
+            pageCounts.append(entries.count)
+            emptyStreak = entries.isEmpty ? emptyStreak + 1 : 0
             for entry in entries {
                 if let song = Self.songFromCollectionEntry(entry) {
                     songs.append(song)
@@ -1506,10 +1531,23 @@ extension QishuiClient {
             let hasMore = ["has_more", "hasMore", "has_next",
                            "more"]
                 .contains { QishuiJSON.bool(data, $0) }
-            guard hasMore,
-                  !next.isEmpty, next != cursor else { break }
+            lastHasMore = hasMore
+            if !hasMore { pageStop = "has假"; break }
+            if next.isEmpty { pageStop = "next空"; break }
+            if next == cursor { pageStop = "next同"; break }
+            if emptyStreak >= 3 { pageStop = "空页"; break }
             cursor = next
         }
+        // v54：页级探针收尾（整段 ≤40 字）：页数、每页原始
+        // 条数（串过长截断）、has_more 末值、非常规停因。
+        var countsText = pageCounts.map(String.init)
+            .joined(separator: "/")
+        if countsText.count > 18 {
+            countsText = String(countsText.prefix(18)) + "…"
+        }
+        playlistPageProbe = "页\(pageCounts.count) \(countsText)"
+            + " has末\(lastHasMore ? "真" : "假")"
+            + (pageStop == "has假" ? "" : " \(pageStop)")
         var seen: Set<String> = []
         var result = songs.filter { seen.insert($0.id).inserted }
         // v52：ID 全集对差补全——ID 集比实拉多时，缺的多半
