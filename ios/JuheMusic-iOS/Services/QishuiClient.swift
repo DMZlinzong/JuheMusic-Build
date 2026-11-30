@@ -1477,7 +1477,7 @@ extension QishuiClient {
                     .joined(separator: ",")
                 return "单[\(String(playlist.id.suffix(4)))"
                     + " 型t\(playlist.type) 曲数\(songs.count)"
-                    + (titles.isEmpty ? "" : " \(titles)")]
+                    + (titles.isEmpty ? "]" : " \(titles)]")
             }
             var unionNotes = [playlistNote(usedLiked, playlistSongs)]
             var unionSeen = Set(playlistSongs.map { $0.id })
