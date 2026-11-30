@@ -567,6 +567,9 @@ final class QishuiClient: ObservableObject {
     /// 第二发的 key 类型，不记任何 id 值）。由 setCollected 写、
     /// MusicSourceAPI.qishuiLikedSongs 读后清空并拼进首页诊断行，
     /// 下张设备截图即可核对取消的发法。
+    /// v64（汽水附记）：扩为收/取消都记——每发回包摘要（err 类
+    /// 键值 + 顶层键名）+ 实际发数与各类 id 发法 + 取消后的写后
+    /// 复查结论（已变/未变/未知），仍不记任何 id 原值。
     var lastUncollectProbe: String = ""
     /// guard 自检结论（首次登录时跑一次，登录页诊断区显示）。
     @Published private(set) var guardSelfCheckResult: String?
@@ -3278,6 +3281,18 @@ extension QishuiClient {
     /// 行为已证），对歌单条目则命中其真实身份。另按安卓口径补
     /// 硬校验：id 非 [0-9]{1,30} 直接抛「汽水音乐歌曲标识无效」，
     /// 不再静默发坏 id 装成功。发法记进 lastUncollectProbe。
+    /// v64（汽水附记）：用户 15:09 在 v62 实测收藏可同步、取消
+    /// 仍不同步，而安卓全树写口只有 /media/collect/ 一条、iOS
+    /// 又一直把回包 `_ =` 丢弃——服务器对 action=0 到底回了什
+    /// 么从没人看过。本版三件：① 每发回包留痕（data 顶层 err/
+    /// status_code/code 类键值 + 前 8 键名，抛错记摘要），收与
+    /// 取消都记进 lastUncollectProbe；② 取消补第三发——经
+    /// trackEntity（签名）拿 track_entity 的 id，与 track id、
+    /// 条目 media_id 都不同才补发 action=0（mget 失败静默跳
+    /// 过）；③ 取消后写后复查：静置 1.2 秒，绕缓存现拉喜欢歌
+    /// 单详情（只读判定，不触发收敛/发布），按 track id 与条
+    /// 目 media_id 双键判成员，结论拼探针尾。端点/body 形状、
+    /// 收藏（action=1）的发法与抛错语义不变。
     func setCollected(
         song: Song, collected: Bool, record: QishuiRecord
     ) async throws {
@@ -3286,21 +3301,143 @@ extension QishuiClient {
             throw QishuiError.server("汽水音乐歌曲标识无效")
         }
         let action = collected ? 1 : 0
-        _ = try await platform(path: "/media/collect/", body: [
-            "media": [["id": trackID, "type": "track"]],
-            "scene": "", "collect_action": action,
-        ], signed: true, record: record)
-        guard !collected else { return }
-        if let mediaID = song.qishuiMediaID, mediaID != trackID,
-           Self.isValidQishuiTrackID(mediaID) {
-            _ = try await platform(path: "/media/collect/", body: [
-                "media": [["id": mediaID, "type": "track"]],
-                "scene": "", "collect_action": action,
-            ], signed: true, record: record)
-            lastUncollectProbe = "上次取消：发2发（track+条目media_id）"
-        } else {
-            lastUncollectProbe = "上次取消：发1发（仅track）"
+        var kinds: [String] = []
+        var summaries: [String] = []
+        var sentIDs: Set<String> = []
+        func sendOne(id: String, kind: String) async throws {
+            kinds.append(kind)
+            do {
+                let data = try await platform(path: "/media/collect/", body: [
+                    "media": [["id": id, "type": "track"]],
+                    "scene": "", "collect_action": action,
+                ], signed: true, record: record)
+                summaries.append(Self.collectResponseSummary(data))
+            } catch {
+                summaries.append(
+                    "回[抛错 \(String(error.localizedDescription.prefix(24)))]"
+                )
+                throw error
+            }
+            sentIDs.insert(id)
         }
+        func probeText(verdict: String = "") -> String {
+            let head = collected ? "上次收" : "上次取消"
+            var text = "\(head)：发\(kinds.count)发"
+            if !collected, !kinds.isEmpty {
+                text += "（\(kinds.joined(separator: "+"))）"
+            }
+            if !summaries.isEmpty {
+                text += " " + summaries.joined(separator: "·")
+            }
+            if !verdict.isEmpty { text += " " + verdict }
+            return text.count > 240
+                ? String(text.prefix(240)) + "…" : text
+        }
+        do {
+            try await sendOne(id: trackID, kind: "track")
+            guard !collected else {
+                lastUncollectProbe = probeText()
+                return
+            }
+            if let mediaID = song.qishuiMediaID, mediaID != trackID,
+               Self.isValidQishuiTrackID(mediaID) {
+                try await sendOne(id: mediaID, kind: "条目")
+            }
+            // 第三发：mget 实体 id（静默取，失败/同值跳过）。
+            var mgetID: String?
+            if let entity = try? await trackEntity(
+                id: trackID, record: record, signed: true
+            ) {
+                let entityID = QishuiJSON.str(entity, "id")
+                if Self.isValidQishuiTrackID(entityID),
+                   !sentIDs.contains(entityID) {
+                    mgetID = entityID
+                }
+            }
+            if let mgetID {
+                try await sendOne(id: mgetID, kind: "mget")
+            }
+            // 写后复查：静置等传播，绕缓存现拉只读判定。
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            let verdict = await verifyUncollectGone(
+                trackID: trackID, mediaID: song.qishuiMediaID,
+                extraID: mgetID, record: record
+            )
+            lastUncollectProbe = probeText(verdict: verdict)
+        } catch {
+            lastUncollectProbe = probeText()
+            throw error
+        }
+    }
+
+    /// v64（汽水附记）：/media/collect/ 回包（platform 返回的
+    /// data 对象）摘要——err/status_code/code/err_code 中首个
+    /// 存在的键值 + 顶层键名前 8 个（排序后）。只记键名与码
+    /// 值，不记任何 id/token。
+    private static func collectResponseSummary(
+        _ data: [String: Any]
+    ) -> String {
+        var errText = "无"
+        for key in ["err", "status_code", "code", "err_code"] {
+            if data[key] != nil {
+                errText = QishuiJSON.str(data, key)
+                break
+            }
+        }
+        let keys = data.keys.sorted().prefix(8).joined(separator: ",")
+        return "回[err=\(errText) 键\(keys.isEmpty ? "空" : keys)]"
+    }
+
+    /// v64（汽水附记）：取消收藏写后复查——绕缓存现拉喜欢歌
+    /// 单详情（签名先行、失败换公开，与 likedSongs 同口径），
+    /// 按 track id / 条目 media_id（及 mget 实体 id）判成员：
+    /// 已消失「复查 已变」、仍在「复查 未变」、拉不到或无喜
+    /// 欢歌单「复查 未知」。只读：只借 likedPlaylistSongs 的
+    /// 现拉路径，不走 likedSongs 的收敛/组装/发布。
+    private func verifyUncollectGone(
+        trackID: String, mediaID: String?, extraID: String?,
+        record: QishuiRecord
+    ) async -> String {
+        var pulled: [Song]?
+        await DefaultMusicSourceAPI.$bypassResponseCache
+            .withValue(true) {
+                do {
+                    let playlists = try await accountPlaylists(
+                        record: record
+                    )
+                    guard let liked = Self.pickLikedPlaylist(
+                        from: playlists
+                    ) else { return }
+                    do {
+                        pulled = try await likedPlaylistSongs(
+                            playlistID: liked.id,
+                            ownerID: liked.ownerID,
+                            record: record, signed: true
+                        )
+                    } catch {
+                        pulled = try await likedPlaylistSongs(
+                            playlistID: liked.id,
+                            ownerID: liked.ownerID,
+                            record: record, signed: false
+                        )
+                    }
+                } catch {
+                    pulled = nil
+                }
+            }
+        guard let songs = pulled else { return "复查 未知" }
+        let stillThere = songs.contains { candidate in
+            if candidate.id == trackID { return true }
+            if let mediaID, candidate.qishuiMediaID == mediaID {
+                return true
+            }
+            if let extraID, candidate.id == extraID
+                || candidate.qishuiMediaID == extraID {
+                return true
+            }
+            return false
+        }
+        return stillThere ? "复查 未变" : "复查 已变"
     }
 
     /// 安卓 setSongCollection 的 id 硬校验同款：1–30 位纯数字。
