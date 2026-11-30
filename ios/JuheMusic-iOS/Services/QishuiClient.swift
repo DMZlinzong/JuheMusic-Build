@@ -3042,6 +3042,20 @@ extension QishuiClient {
         return mediaID.isEmpty ? nil : mediaID
     }
 
+    /// v67（任务一）：条目 track_entity 嵌套对象自身的 id——
+    /// trackEntity(from:) 解包后先 base_info.id、再实体顶层
+    /// id，与 song(from:) 的取 id 序逐字一致（实物字段名即
+    /// 这两处，解析处现读的也只有这两处）。条目解析此前只
+    /// 取 media_id，这个实体 id 从没被捕获过；空返回 nil。
+    private static func entryTrackEntityID(
+        _ entry: [String: Any]
+    ) -> String? {
+        let entity = trackEntity(from: entry)
+        var id = QishuiJSON.str(QishuiJSON.obj(entity, "base_info"), "id")
+        if id.isEmpty { id = QishuiJSON.str(entity, "id") }
+        return id.isEmpty ? nil : id
+    }
+
     /// v43（ITEM W1）：把条目 media_id 挂到解析出的歌上（与 track
     /// id 相同则不挂——qishuiMediaID 非空即代表存在第二个、不同
     /// 命名空间的条目身份，取消收藏时据此补发，见 setCollected）。
@@ -3056,6 +3070,13 @@ extension QishuiClient {
         // v66：条目原样收录 type 一并挂上（取消接力第 4 发用）。
         if song.qishuiEntryType == nil {
             song.qishuiEntryType = entryRawTypeString(entry)
+        }
+        // v67（任务一）：track_entity 自身 id 一并挂上（取消
+        // 接力 v2 第 1 发先试它）；与 media_id 同值也照挂——
+        // 同值与否由探针与接力的跳过判定如实报，不在解析
+        // 侧吞掉事实。
+        if song.qishuiTrackID == nil {
+            song.qishuiTrackID = entryTrackEntityID(entry)
         }
         return song
     }
@@ -3085,6 +3106,10 @@ extension QishuiClient {
     /// 嵌套一层子字典都扫；字符串/数字只记尾 4 位（与取消探
     /// 针的 id 尾口径一致，不记全值）、布尔记「布」、容器记
     /// 「容器」、空记「空」。整段 ≤300 字。
+    /// v67（任务一）：键名段后加双 id 对照——media_id 尾与
+    /// track_entity 自身 id 尾并排（entryTrackEntityID，与解
+    /// 析同源），同值写明「同值」：取消接力的弹药来源一屏
+    /// 可读，也防对照段被尾部 id 清单挤出 300 字截断。
     private static func entryIDSpaceDump(
         _ entry: [String: Any]
     ) -> String {
@@ -3121,7 +3146,20 @@ extension QishuiClient {
             }
         }
         let keys = entry.keys.sorted().joined(separator: ",")
-        let text = "键[\(keys)] id["
+        // v67（任务一）：双 id 对照段（media 尾 / track 尾）。
+        let mediaTail = entryMediaID(entry).map {
+            String($0.suffix(4))
+        } ?? "无"
+        let trackTail = entryTrackEntityID(entry).map {
+            String($0.suffix(4))
+        } ?? "无"
+        var compare = " media尾\(mediaTail)/track尾\(trackTail)"
+        if let mediaID = entryMediaID(entry),
+           let trackID = entryTrackEntityID(entry),
+           mediaID == trackID {
+            compare += "(同值)"
+        }
+        let text = "键[\(keys)]\(compare) id["
             + idParts.joined(separator: " ") + "]"
         return String(text.prefix(300))
     }
@@ -3423,6 +3461,22 @@ extension QishuiClient {
     /// 探针整体上限放宽到 500 字。收藏（action=1）仍单发同
     /// 形，请求体一字未改；抛错语义不变（任一发请求抛错即
     /// 整单抛错、探针照记）。
+    /// v67（任务一/二/三/四）：v66 设备实证——media_entity
+    /// 只三键 {media_id, media_type, track_entity}，取消两发
+    /// （track 名义 id 与 media_id 实为同值）回包均 err=无、
+    /// 回包 collected_media 仍含 1 条（服务器自报仍收藏），
+    /// 复查未变。从没试过的 id 是 track_entity 嵌套对象自
+    /// 身的 id，回显 collected_media[0].id 的值也从没被捕
+    /// 获过。本版：解析双 id 并存（Song.qishuiTrackID，
+    /// attachMediaID 挂载）；取消改接力 v2——第 1 发 track
+    /// 实体 id（与 media_id 同值跳过并记明）、第 2 发
+    /// media_id（现行路对照）、第 3 发任一发回包回显的
+    /// collected_media[0].id、第 4 发 collect_action 以
+    /// JSON 布尔 false 发送（id 用 track 实体 id）；逐发记
+    /// 「消变N 用<种>尾… 回显尾… 复查变/未变」。开打前加
+    /// mget 只读探针（用 media_id 查目标歌实体，记首实体
+    /// id 尾 + 收藏类键名）。v66 的原型/单id 两发退役。收
+    /// 藏路仍单发同形、请求体一字未改；抛错语义不变。
     func setCollected(
         song: Song, collected: Bool, record: QishuiRecord
     ) async throws {
@@ -3435,19 +3489,44 @@ extension QishuiClient {
         var summaries: [String] = []
         var shotNotes: [String] = []
         var sentIDs: Set<String> = []
+        // v67（任务三）：最近一发回包回显的 collected_media[0]
+        //（服务器自报仍收藏的那条记录）；sendOne 每发更新，
+        // 取消接力第 3 发拿它当弹药。
+        var lastEcho: (id: String, type: String)?
+        // v67（任务四）：mget 只读探针结论（取消开打前查一
+        // 次），probeText 拼在尾段。
+        var mgetNote = ""
+        // v67（任务一）：条目 media_id 的实值——挂载值优先，
+        // 否则 qishuiId 本体即是它（解析口径：qishuiId 取自
+        // media_id，挂载只在不同值时另存）；track 实体 id 为
+        // 解析新捕获的 Song.qishuiTrackID。
+        let mediaIDValue = song.qishuiMediaID ?? trackID
+        let entityIDValue = song.qishuiTrackID
+        // v67（任务二）：这首歌的全部已知身份（复查判成员
+        // 用）——qishuiId 本体 + 挂载的 media_id / track 实体
+        // id（有才算），接力每发再并入本发 id。
+        let knownIDs: Set<String> = [trackID]
+        if let mediaID = song.qishuiMediaID {
+            knownIDs.insert(mediaID)
+        }
+        if let entityID = entityIDValue {
+            knownIDs.insert(entityID)
+        }
         // 单发：body 与安卓同形（media/scene/collect_action）；
-        // 取消接力第 4 发可经 type 换条目原样收录型、或经
-        // extra 在顶层加字段（如 playlist_id）。回包摘要一律
-        // 全文留痕（任务一），成功才记已发 id 并返回 data。
+        // 取消接力 v2 第 4 发可经 boolAction 把 collect_
+        // action 换成 JSON 布尔 false（v67 任务二）。回包摘
+        // 要一律全文留痕（任务一），成功才记已发 id 并返回
+        // data。
         func sendOne(
             id: String, kind: String, type: String = "track",
-            extra: [String: Any] = [:]
+            extra: [String: Any] = [:], boolAction: Bool = false
         ) async throws -> [String: Any] {
             kinds.append(kind)
             var body: [String: Any] = [
                 "media": [["id": id, "type": type]],
                 "scene": "", "collect_action": action,
             ]
+            if boolAction { body["collect_action"] = false }
             for (key, value) in extra { body[key] = value }
             do {
                 let data = try await platform(
@@ -3455,6 +3534,9 @@ extension QishuiClient {
                     signed: true, record: record
                 )
                 summaries.append(Self.collectResponseSummary(data))
+                if let echo = Self.collectEcho(data) {
+                    lastEcho = echo
+                }
                 sentIDs.insert(id)
                 return data
             } catch {
@@ -3476,32 +3558,47 @@ extension QishuiClient {
             if !shotNotes.isEmpty {
                 text += " " + shotNotes.joined(separator: "·")
             }
+            // v67（任务四）：mget 只读探针尾段。
+            if !mgetNote.isEmpty {
+                text += " " + mgetNote
+            }
             // v66（任务一）：上限 240 → 500（接力多发 + 回包
             // 全文摘要要装得下）。
-            return text.count > 500
-                ? String(text.prefix(500)) + "…" : text
+            // v67：再放宽到 700（回显段 + 消变新记法 + mget
+            // 尾段要装得下）。
+            return text.count > 700
+                ? String(text.prefix(700)) + "…" : text
         }
-        // v66（任务三）：取消接力单发——发一发、静置 1.2 秒
-        // 等传播、绕缓存现拉喜欢单复查（只读判定），逐发记
-        // 「消变N 尾… err 复查变/未变/未知」；返回 true =
-        // 歌已消失，接力到此停。复查按 track id / 条目
-        // media_id / 本发 id 三键判成员（verifyUncollectGone）。
+        // v67（任务二）：取消接力 v2 单发——发一发、静置 1.2
+        // 秒等传播、绕缓存现拉喜欢单复查（只读判定），逐发
+        // 记「消变N 用<种>尾… 回显尾… err 复查变/未变/
+        // 未知」；返回 true = 歌已消失，接力到此停。序号由
+        // 调用方按发位传入（跳过的发位也占号，笔记与任务
+        // 书的第 N 发一一对应）。复查按歌的全部已知 id 集
+        // （knownIDs ∪ 本发 id）判成员。
         func relayShot(
-            id: String, kind: String, type: String = "track",
-            extra: [String: Any] = [:]
+            seq: Int, id: String, kind: String,
+            type: String = "track",
+            extra: [String: Any] = [:], boolAction: Bool = false
         ) async throws -> Bool {
             let data = try await sendOne(
-                id: id, kind: kind, type: type, extra: extra)
+                id: id, kind: kind, type: type, extra: extra,
+                boolAction: boolAction)
             try? await Task.sleep(nanoseconds: 1_200_000_000)
+            var ids = knownIDs
+            ids.insert(id)
             let verdict = await verifyUncollectGone(
-                trackID: trackID, mediaID: song.qishuiMediaID,
-                extraID: id, record: record
+                ids: ids, record: record
             )
             let gone = verdict == "复查 已变"
             let verdictText = gone ? "复查变"
                 : (verdict == "复查 未变" ? "复查未变" : "复查未知")
+            let echoText = lastEcho.map {
+                "回显尾\($0.id.suffix(6))"
+            } ?? "回显无"
             shotNotes.append(
-                "消变\(kinds.count) 尾\(id.suffix(4))"
+                "消变\(seq) 用\(kind)尾\(id.suffix(4))"
+                + " \(echoText)"
                 + " err=\(Self.collectErrText(data)) \(verdictText)")
             return gone
         }
@@ -3512,62 +3609,88 @@ extension QishuiClient {
                 lastUncollectProbe = probeText()
                 return
             }
-            // 第 1 发：现状 track id。
-            if try await relayShot(id: trackID, kind: "track") {
-                lastUncollectProbe = probeText()
-                return
-            }
-            // 第 2 发：条目级 media_id（与 track id 不同才发）。
-            if let mediaID = song.qishuiMediaID, mediaID != trackID,
-               Self.isValidQishuiTrackID(mediaID) {
-                if try await relayShot(id: mediaID, kind: "条目") {
-                    lastUncollectProbe = probeText()
-                    return
-                }
-            }
-            // 第 3 发：mget 规范实体 id（静默取，失败/同值跳过）。
-            var mgetID: String?
+            // v67（任务四）：mget 只读探针——开打前用
+            // media_id 查一次目标歌实体，记首实体 id 尾 +
+            // 实体/base_info 两层含 collect 的键名（is_
+            // collected 类字段在不在、叫什么）；失败只记
+            // 「mget[败]」，不拦接力。只读不写。
             if let entity = try? await trackEntity(
-                id: trackID, record: record, signed: true
+                id: mediaIDValue, record: record, signed: true
             ) {
-                let entityID = QishuiJSON.str(entity, "id")
-                if Self.isValidQishuiTrackID(entityID),
-                   !sentIDs.contains(entityID) {
-                    mgetID = entityID
+                var firstID = QishuiJSON.str(
+                    QishuiJSON.obj(entity, "base_info"), "id")
+                if firstID.isEmpty {
+                    firstID = QishuiJSON.str(entity, "id")
                 }
-            }
-            if let mgetID {
-                if try await relayShot(id: mgetID, kind: "mget") {
-                    lastUncollectProbe = probeText()
-                    return
+                var collectKeys: [String] = []
+                for dict in [entity,
+                             QishuiJSON.obj(entity, "base_info")] {
+                    for key in dict.keys.sorted()
+                    where key.lowercased().contains("collect")
+                        && !collectKeys.contains(key) {
+                        collectKeys.append(key)
+                    }
                 }
+                mgetNote = "mget[尾"
+                    + (firstID.isEmpty
+                        ? "无" : String(firstID.suffix(6)))
+                    + " 收藏键"
+                    + (collectKeys.isEmpty
+                        ? "无" : collectKeys.joined(separator: ","))
+                    + "]"
+            } else {
+                mgetNote = "mget[败]"
             }
-            // 第 4 发：条目原样收录型优先——解析时挂的 type 字
-            // 面非 "track" 才有意义（现行条目应全是 track，届
-            // 时自动落到下一路）；否则带我喜欢歌单 id 一发。
-            if let entryType = song.qishuiEntryType,
-               !entryType.isEmpty, entryType != "track" {
-                if try await relayShot(
-                    id: trackID, kind: "原型", type: entryType
-                ) {
-                    lastUncollectProbe = probeText()
-                    return
+            // 第 1 发：track_entity 自身 id（从没试过的那个）；
+            // 与 media_id 同值跳过并记明——同值本身就是结论
+            // （实体 id 与条目 id 本是一值，弹药不在这）。
+            var stopped = false
+            if let entityID = entityIDValue,
+               Self.isValidQishuiTrackID(entityID) {
+                if entityID == mediaIDValue {
+                    shotNotes.append("消变1 同值跳过(track实体=media)")
+                } else {
+                    stopped = try await relayShot(
+                        seq: 1, id: entityID, kind: "track实体")
                 }
             } else {
-                var likedID: String?
-                if let playlists = try? await accountPlaylists(
-                    record: record
-                ), let liked = Self.pickLikedPlaylist(
-                    from: playlists
-                ) {
-                    likedID = liked.id
+                shotNotes.append("消变1 track实体不可用跳过")
+            }
+            // 第 2 发：media_id（现行路，对照）。
+            if !stopped {
+                if sentIDs.contains(mediaIDValue) {
+                    shotNotes.append("消变2 同值跳过(已发media)")
+                } else if try await relayShot(
+                    seq: 2, id: mediaIDValue, kind: "media") {
+                    stopped = true
                 }
-                if let likedID {
-                    _ = try await relayShot(
-                        id: trackID, kind: "单id",
-                        extra: ["playlist_id": likedID])
+            }
+            // 第 3 发：任一发回包回显的 collected_media[0].id
+            //（服务器自报仍收藏的那条记录自身的 id）；与已
+            // 发过的都不同才发。
+            if !stopped {
+                if let echo = lastEcho,
+                   !sentIDs.contains(echo.id),
+                   Self.isValidQishuiTrackID(echo.id) {
+                    if try await relayShot(
+                        seq: 3, id: echo.id, kind: "回显") {
+                        stopped = true
+                    }
                 } else {
-                    shotNotes.append("消变末 单id跳过(无喜欢单)")
+                    shotNotes.append("消变3 无新回显跳过")
+                }
+            }
+            // 第 4 发：collect_action 换 JSON 布尔 false（服务
+            // 器对整型 0 与布尔 false 的处理未必同路），id 用
+            // track 实体 id、缺失退 media_id。
+            if !stopped {
+                let boolID = entityIDValue ?? mediaIDValue
+                if Self.isValidQishuiTrackID(boolID) {
+                    _ = try await relayShot(
+                        seq: 4, id: boolID, kind: "布尔",
+                        boolAction: true)
+                } else {
+                    shotNotes.append("消变4 无可用id跳过")
                 }
             }
             lastUncollectProbe = probeText()
@@ -3615,6 +3738,23 @@ extension QishuiClient {
             + String(QishuiJSON.str(data, key).prefix(12))
     }
 
+    /// v67（任务三）：/media/collect/ 回包 collected_media[0]
+    /// 的 id/type 原值——服务器取消后回包 err=无、自报「仍
+    /// 收藏」时，回显的正是这条记录，它的 id 此前从没被捕
+    /// 获过（摘要只记了个数与键名）。取消接力第 3 发就打
+    /// 它；探针里只记尾 6 位。
+    private static func collectEcho(
+        _ data: [String: Any]
+    ) -> (id: String, type: String)? {
+        guard let list = data["collected_media"] as? [Any],
+              let first = list.first as? [String: Any] else {
+            return nil
+        }
+        let id = QishuiJSON.str(first, "id")
+        guard !id.isEmpty else { return nil }
+        return (id, QishuiJSON.str(first, "type"))
+    }
+
     /// v64（汽水附记）：/media/collect/ 回包（platform 返回的
     /// data 对象）摘要——err/status_code/code/err_code 中首个
     /// 存在的键值 + 顶层键名前 8 个（排序后）。只记键名与码
@@ -3623,6 +3763,9 @@ extension QishuiClient {
     /// playlists 两键的值摘要（类型/个数/首元素键名集）：服
     /// 务器无错回包却不落库时，回包里这两处到底装了什么（空
     /// 数组？原样弹回？）是判读关键。
+    /// v67（任务三）：再加回显段——collected_media[0] 的 id
+    /// 尾 6 位与 type 原值（collectEcho），收/取消每发回包
+    /// 都留，取消接力上下文另从原 data 取全值用。
     private static func collectResponseSummary(
         _ data: [String: Any]
     ) -> String {
@@ -3634,6 +3777,10 @@ extension QishuiClient {
                 text += " " + form
             }
         }
+        if let echo = collectEcho(data) {
+            text += " 显尾\(echo.id.suffix(6))"
+                + (echo.type.isEmpty ? "" : "/\(echo.type)")
+        }
         return text + "]"
     }
 
@@ -3643,8 +3790,13 @@ extension QishuiClient {
     /// 已消失「复查 已变」、仍在「复查 未变」、拉不到或无喜
     /// 欢歌单「复查 未知」。只读：只借 likedPlaylistSongs 的
     /// 现拉路径，不走 likedSongs 的收敛/组装/发布。
+    /// v67（任务二）：判成员改 id 集——候选歌的 id /
+    /// qishuiMediaID / qishuiTrackID 任一落进集合即算仍在
+    /// （接力打的 id 空间扩到 track 实体 id 与回显 id，旧的
+    /// 三键签名装不下；集合由 setCollected 按歌的全部已知
+    /// 身份 + 已发 id 组装）。
     private func verifyUncollectGone(
-        trackID: String, mediaID: String?, extraID: String?,
+        ids: Set<String>,
         record: QishuiRecord
     ) async -> String {
         var pulled: [Song]?
@@ -3676,14 +3828,11 @@ extension QishuiClient {
             }
         guard let songs = pulled else { return "复查 未知" }
         let stillThere = songs.contains { candidate in
-            if candidate.id == trackID { return true }
-            if let mediaID, candidate.qishuiMediaID == mediaID {
-                return true
-            }
-            if let extraID, candidate.id == extraID
-                || candidate.qishuiMediaID == extraID {
-                return true
-            }
+            if ids.contains(candidate.id) { return true }
+            if let mediaID = candidate.qishuiMediaID,
+               ids.contains(mediaID) { return true }
+            if let trackID = candidate.qishuiTrackID,
+               ids.contains(trackID) { return true }
             return false
         }
         return stillThere ? "复查 未变" : "复查 已变"
