@@ -496,6 +496,9 @@ final class QishuiClient: ObservableObject {
     /// playlistIDCompleted = 对差后经 /media/mget/ 补回的数。
     private var playlistTrackIDs: [String] = []
     private var playlistIDCompleted: Int = 0
+    /// v57：ID 全集的来源（容器.键名，泛扫命中带「(泛扫)」）
+    /// ——探针 ID 集段以「@来源」拼出，抓到/抓错都可判读。
+    private var playlistTrackIDSource: String = ""
     /// v53：喜欢歌单详情首页响应的顶层键名清单（只键名、
     /// likedPlaylistSongs 首页抓）：v52 的自报/ID集/列表报
     /// 三段探针全军覆没（计数字段与 ID 数组都没认出），先
@@ -1238,6 +1241,7 @@ extension QishuiClient {
                 selfCount: playlistSelfCount,
                 selfUpdated: playlistSelfUpdated,
                 trackIDs: playlistTrackIDs,
+                trackIDSource: playlistTrackIDSource,
                 idCompleted: playlistIDCompleted,
                 detailKeys: playlistDetailKeys,
                 pageProbe: playlistPageProbe
@@ -1272,6 +1276,7 @@ extension QishuiClient {
                 playlistSelfCount = snapshot.selfCount
                 playlistSelfUpdated = snapshot.selfUpdated
                 playlistTrackIDs = snapshot.trackIDs
+                playlistTrackIDSource = snapshot.trackIDSource
                 playlistIDCompleted = snapshot.idCompleted
                 playlistDetailKeys = snapshot.detailKeys
                 playlistPageProbe = snapshot.pageProbe
@@ -1381,6 +1386,8 @@ extension QishuiClient {
         if !playlistTrackIDs.isEmpty {
             let tracks = playlistSongs.count - playlistIDCompleted
             idReport = "（ID集 \(playlistTrackIDs.count)"
+                + (playlistTrackIDSource.isEmpty
+                    ? "" : "@\(playlistTrackIDSource)")
                 + "/tracks \(tracks)"
             if playlistIDCompleted > 0 {
                 idReport += " ID补全 +\(playlistIDCompleted)"
@@ -1389,8 +1396,10 @@ extension QishuiClient {
         }
         var keyReport = ""
         if !playlistDetailKeys.isEmpty {
+            // v57：截断放宽 40 → 160（顶层键全名 + pl 子键要
+            // 看得全，"play…"式截断不再发生）。
             keyReport += " 详情键："
-                + String(playlistDetailKeys.prefix(40))
+                + String(playlistDetailKeys.prefix(160))
         }
         if !usedLiked.keyNames.isEmpty {
             keyReport += " 条目键："
@@ -1426,32 +1435,110 @@ extension QishuiClient {
             + hex
     }
 
-    /// v56：《我怀念的》单曲核查——按歌名搜索（优先标题含
-    /// 「我怀念的」且歌手含「孙燕姿」者）定位曲目，拉其实体
-    /// 详情（signed 路，带账号上下文），扫描实体顶层及一层
-    /// 子字典里键名含 collect / like / fav 的字段，把字段名
-    /// 与值（布尔/数字/短串）拼进探针。任一标记值为真
-    /// （true / 非 0）→ 账号侧认这首的红心：返回搜索命中的
-    /// Song 供调用方补入合并，note 标「单曲补入 +1」。
+    /// v57：《我怀念的》单曲核查（加强版）——v56 只试「搜索
+    /// 命中 Song.id（track 形）× signed mget」一条路且 try?
+    /// 吞掉原因，设备只回「实体拉取失败」五字无从判读。本版：
+    /// 原始搜索条目取候选（标题含「我怀念的」、孙燕姿优先、
+    /// 上限 4 个），每候选两种 ID 形（track 形 = Song.id；
+    /// media 形 = 条目级 media_id，与 track 形同值/缺失则
+    /// 跳过）× 两条路（/media/mget/ 的 signed 登录路 /
+    /// unsigned 公开路——本客户端实体端点只有 mget 一条，
+    /// 签名与否是两条真实数据路，v37 取址已实证行为不同）
+    /// 逐个试，失败原因逐路凝缩记录。任一路实体可得：扫
+    /// collect/like/fav 标记入探针，实体能解析成 Song 即
+    /// 补入合并（探针标明来源路），不只等标记为真。全灭
+    /// 则留失败矩阵（候选 × 路线 × 原因），不再只写「失败」。
     private func missingSongProbe(
         record: QishuiRecord
     ) async -> (note: String, appendSong: Song?) {
-        guard let results = try? await search(
+        let rawItems = await searchRawTracks(
             keyword: "我怀念的", record: record
-        ), let hit = results.first(where: {
-            $0.title.contains("我怀念的")
-                && $0.artist.contains("孙燕姿")
-        }) ?? results.first(where: {
-            $0.title.contains("我怀念的")
-        }) else {
-            return (" 单曲核查：搜索无《我怀念的》", nil)
+        )
+        struct Candidate {
+            var song: Song
+            var mediaID: String?
         }
-        let hash = Self.shortHash(hit.id)
-        guard let entity = try? await trackEntity(
-            id: hit.id, record: record, signed: true
-        ) else {
-            return (" 单曲核查：#\(hash) 实体拉取失败", nil)
+        var candidates: [Candidate] = []
+        for item in rawItems {
+            let entity = QishuiJSON.obj(item, "entity")
+            let parsed = entity.isEmpty ? item : entity
+            guard let song = Self.song(from: parsed),
+                  song.title.contains("我怀念的") else { continue }
+            let mediaID = Self.entryMediaID(item)
+                ?? (entity.isEmpty ? nil : Self.entryMediaID(entity))
+            candidates.append(Candidate(song: song, mediaID: mediaID))
         }
+        candidates.sort { a, b in
+            let aHit = a.song.artist.contains("孙燕姿")
+            let bHit = b.song.artist.contains("孙燕姿")
+            if aHit != bHit { return aHit }
+            return false
+        }
+        if candidates.isEmpty {
+            return (" 单曲核查：搜索无《我怀念的》候选", nil)
+        }
+        var matrix: [String] = []
+        for candidate in candidates.prefix(4) {
+            let hash = Self.shortHash(candidate.song.id)
+            var routes: [(id: String, form: String, signed: Bool)] = [
+                (candidate.song.id, "t", true),
+                (candidate.song.id, "t", false),
+            ]
+            if let mediaID = candidate.mediaID,
+               mediaID != candidate.song.id {
+                routes.append((mediaID, "m", true))
+                routes.append((mediaID, "m", false))
+            }
+            var routeNotes: [String] = []
+            for route in routes {
+                let label = "\(route.form)\(route.signed ? "签" : "公")"
+                do {
+                    let entity = try await trackEntity(
+                        id: route.id, record: record,
+                        signed: route.signed
+                    )
+                    guard let song = Self.songFromCollectionEntry(
+                        entity
+                    ) else {
+                        routeNotes.append("\(label):实体不可解析")
+                        continue
+                    }
+                    let scan = Self.collectFlags(in: entity)
+                    var note = " 单曲核查：#\(hash) 命中[\(label)]"
+                    if scan.flags.isEmpty {
+                        note += " 无红心标记字段"
+                    } else {
+                        note += " " + scan.flags
+                            .joined(separator: " ")
+                    }
+                    note += scan.anyTrue
+                        ? " 标记为真" : " 实体可得"
+                    if note.count > 200 {
+                        note = String(note.prefix(200)) + "…"
+                    }
+                    return (note + " 单曲补入 +1", song)
+                } catch {
+                    routeNotes.append(
+                        "\(label):\(Self.shortReason(error))"
+                    )
+                }
+            }
+            matrix.append("#\(hash)[\(routeNotes.joined(separator: " "))]")
+        }
+        var note = " 单曲核查全灭："
+            + matrix.joined(separator: " ")
+        if note.count > 200 {
+            note = String(note.prefix(200)) + "…"
+        }
+        return (note, nil)
+    }
+
+    /// v57：单曲核查的标记扫描（自 v56 missingSongProbe 提
+    /// 出）：扫实体顶层及一层子字典里键名含 collect / like /
+    /// fav 的字段，返回「字段=值」清单与任一为真。
+    private static func collectFlags(
+        in entity: [String: Any]
+    ) -> (flags: [String], anyTrue: Bool) {
         var flags: [String] = []
         var anyTrue = false
         func scan(_ dict: [String: Any], prefix: String) {
@@ -1486,18 +1573,49 @@ extension QishuiClient {
                 scan(sub, prefix: key + ".")
             }
         }
-        if flags.isEmpty {
-            return (" 单曲核查：#\(hash) 无红心标记字段", nil)
+        return (flags, anyTrue)
+    }
+
+    /// v57：失败原因凝缩（失败矩阵用，≤8 字）：已知形状归类
+    /// （登录失效/空/网络/取消），其余截断原文——矩阵里要的
+    /// 是可判读的类别，不是整段错误文。
+    private static func shortReason(_ error: Error) -> String {
+        let message = error.localizedDescription
+        if message.contains("登录失效") || message.contains("登录已过期") {
+            return "登录失效"
         }
-        var note = " 单曲核查：#\(hash) "
-            + flags.joined(separator: " ")
-        if note.count > 110 {
-            note = String(note.prefix(110)) + "…"
+        if message.contains("没有返回歌曲信息") { return "空" }
+        if message.contains("已取消") || message.contains("cancel") {
+            return "取消"
         }
-        if anyTrue {
-            return (note + " 单曲补入 +1", hit)
+        if message.contains("网络") || message.contains("连接")
+            || message.contains("超时") || message.contains("timed out") {
+            return "网络"
         }
-        return (note, nil)
+        return String(message.prefix(8))
+    }
+
+    /// v57：原始搜索条目（单曲核查专用）——与 search() 同
+    /// 请求形状只拉第一页 tracks 组原始条目：search() 的
+    /// [Song] 出口会丢条目级 media_id（media 形 ID 的唯一
+    /// 来源），核查需要原始字典。失败返回空数组（核查降级
+    /// 为「无候选」，不拖垮整槽）。
+    private func searchRawTracks(
+        keyword: String, record: QishuiRecord?
+    ) async -> [[String: Any]] {
+        let searchID = String(Int(Date().timeIntervalSince1970 * 1000))
+        guard let data = try? await platform(path: "/search/", body: [
+            "q": keyword, "cursor": "0",
+            "search_id": searchID, "from_search_id": searchID,
+            "search_method": "input", "search_type": "track",
+            "search_scene": "normal", "scene_name": "search",
+            "ab_param": "", "last_viewed_media": [String: Any](),
+        ], signed: false, record: record) else { return [] }
+        let groups = QishuiJSON.arr(data, "result_groups")
+        guard let group = groups.first(where: {
+            QishuiJSON.str($0, "id") == "tracks"
+        }) ?? groups.first else { return [] }
+        return QishuiJSON.arr(group, "data")
     }
 
     /// v56：我喜欢指纹（前台快轮询专用）——只拉喜欢歌单详情
@@ -1749,6 +1867,7 @@ extension QishuiClient {
         playlistSelfCount = nil
         playlistSelfUpdated = nil
         playlistTrackIDs = []
+        playlistTrackIDSource = ""
         playlistIDCompleted = 0
         playlistDetailKeys = ""
         playlistPageProbe = ""
@@ -1776,8 +1895,18 @@ extension QishuiClient {
                 capturePlaylistSelfReport(data)
                 capturePlaylistTrackIDs(data)
                 // v53：详情顶层键名清单（只键名）入探针素材。
-                playlistDetailKeys = data.keys.sorted()
+                // v57：不再截断（v56 设备实证 "play…" 即死于
+                // 40 字截断、真键名永远看不全）——顶层键全名
+                // + data.playlist 子对象键名（pl: 前缀），存储
+                // 上限 220 字防异常响应灌爆探针。
+                var keysText = data.keys.sorted()
                     .joined(separator: ",")
+                let playlistObject = QishuiJSON.obj(data, "playlist")
+                if !playlistObject.isEmpty {
+                    keysText += "|pl:" + playlistObject.keys
+                        .sorted().joined(separator: ",")
+                }
+                playlistDetailKeys = String(keysText.prefix(220))
             }
             var entries = QishuiJSON.arr(data, "media_entities")
             if entries.isEmpty { entries = QishuiJSON.arr(data, "media_list") }
@@ -1842,9 +1971,16 @@ extension QishuiClient {
             for id in playlistTrackIDs where !have.contains(id) {
                 if attempts >= 100 { break }
                 attempts += 1
-                guard let entity = try? await trackEntity(
+                // v57：补全改双路——先本歌单同路（signed 与否
+                // 随歌单路），失败换另一路（与取址 v37 双路同
+                // 口径）；单路被拒不再整首放弃，尝试数仍按 ID
+                // 计、100 上限不变。
+                let entity = (try? await trackEntity(
                     id: id, record: record, signed: signed
-                ) else { continue }
+                )) ?? (try? await trackEntity(
+                    id: id, record: record, signed: !signed
+                ))
+                guard let entity else { continue }
                 if let song = Self.songFromCollectionEntry(entity),
                    !have.contains(song.id) {
                     have.insert(song.id)
@@ -1916,46 +2052,77 @@ extension QishuiClient {
     /// 过 isValidQishuiTrackID（1–30 位纯数字）校验、保序
     /// 去重；第一个能提出非空集的（容器×键）组合胜出。
     /// 抓不到留空——v53 起探针恒拼 ID 集段（未见也明写）。
+    /// v57：命中记来源（容器.键）入 playlistTrackIDSource；
+    /// 命名键全灭时加泛扫兜底——扫各容器除条目数组外任意
+    /// 键的数组值，能提出 ≥2 个合法 ID 的取最大集（来源带
+    /// 「(泛扫)」）：ID 全集若藏在没预料到的键名下靠这层
+    /// 捞出，来源入探针供下版按名对症。
     private func capturePlaylistTrackIDs(_ data: [String: Any]) {
-        var containers: [[String: Any]] = [data]
         let playlist = QishuiJSON.obj(data, "playlist")
+        let playlistBase = QishuiJSON.obj(playlist, "base_info")
+        let dataBase = QishuiJSON.obj(data, "base_info")
+        var containers: [(name: String, dict: [String: Any])] = [
+            ("顶层", data)
+        ]
         if !playlist.isEmpty {
-            containers.append(playlist)
-            let base = QishuiJSON.obj(playlist, "base_info")
-            if !base.isEmpty { containers.append(base) }
+            containers.append(("pl", playlist))
+            if !playlistBase.isEmpty {
+                containers.append(("pl.base", playlistBase))
+            }
         }
-        let base = QishuiJSON.obj(data, "base_info")
-        if !base.isEmpty { containers.append(base) }
+        if !dataBase.isEmpty {
+            containers.append(("base", dataBase))
+        }
+        func extractIDs(_ raw: [Any]) -> [String] {
+            var out: [String] = []
+            var seen: Set<String> = []
+            for element in raw {
+                let value: String?
+                if let number = element as? NSNumber {
+                    value = number.stringValue
+                } else if let text = element as? String {
+                    value = text
+                } else if let object = element as? [String: Any] {
+                    let idText = QishuiJSON.str(object, "id")
+                    value = idText.isEmpty ? nil : idText
+                } else { value = nil }
+                if let value,
+                   Self.isValidQishuiTrackID(value),
+                   seen.insert(value).inserted {
+                    out.append(value)
+                }
+            }
+            return out
+        }
         let keys = ["track_ids", "trackIds", "track_id_list",
                     "media_ids", "mediaIds", "song_ids", "ids"]
         for container in containers {
             for key in keys {
-                guard let raw = container[key] as? [Any]
+                guard let raw = container.dict[key] as? [Any]
                 else { continue }
-                var out: [String] = []
-                var seen: Set<String> = []
-                for element in raw {
-                    let value: String?
-                    if let number = element as? NSNumber {
-                        value = number.stringValue
-                    } else if let text = element as? String {
-                        value = text
-                    } else if let object = element
-                        as? [String: Any] {
-                        let idText = QishuiJSON.str(object, "id")
-                        value = idText.isEmpty ? nil : idText
-                    } else { value = nil }
-                    if let value,
-                       Self.isValidQishuiTrackID(value),
-                       seen.insert(value).inserted {
-                        out.append(value)
-                    }
-                }
+                let out = extractIDs(raw)
                 if !out.isEmpty {
                     playlistTrackIDs = out
+                    playlistTrackIDSource = "\(container.name).\(key)"
                     return
                 }
             }
+        }
+        var best: (ids: [String], source: String) = ([], "")
+        for container in containers {
+            for key in container.dict.keys.sorted()
+            where key != "media_entities" && key != "media_list" {
+                guard let raw = container.dict[key] as? [Any],
+                      raw.count >= 2 else { continue }
+                let out = extractIDs(raw)
+                if out.count >= 2, out.count > best.ids.count {
+                    best = (out, "\(container.name).\(key)(泛扫)")
+                }
+            }
+        }
+        if !best.ids.isEmpty {
+            playlistTrackIDs = best.ids
+            playlistTrackIDSource = best.source
         }
     }
 
