@@ -238,6 +238,21 @@ final class RecommendationsService: ObservableObject {
     /// 「手动未达」段。v56 时丢弃无痕：同步戳冻结、探针逐字
     /// 不变，看起来像平台没更新，实为自家发布被静默吞掉。
     private var loadDiscardCount = 0
+    /// v58：手动强制刷新在途标志——forceManualRefresh 置位、
+    /// 手动 load 收尾（发布/丢弃两路）清除。在途期间 load()
+    /// 对非手动调用直接让路返回：自动路（.task 初拉、
+    /// scenePhase 重验 fallback 的全量 load）不再领代次顶掉
+    /// 手动（用户定：手动刷新 = 强制刷新，最高优先级必达）。
+    private var manualRefreshInFlight = false
+    /// v58：手动强制刷新的非托管任务句柄——下拉的
+    /// .refreshable 闭包跑在 SwiftUI 托管任务里，视图重建/
+    /// 再次下拉/场景切换都会把它取消，连带把 load 的整条
+    /// 取数链协作式取消（v57 设备实证「手动未达 任务取消」）。
+    /// 手动 load 改跑在服务持有的非结构化 Task 里，下拉方
+    /// 只 await 其 value：托管任务被取消不传染非托管任务，
+    /// load 内 Task.isCancelled 恒 false、必跑到发布关。
+    /// 并发再下拉合并到同一句柄，不叠跑、不互顶。
+    private var manualRefreshTask: Task<Void, Never>?
 
     init() {
         // 启动即渲染缓存：用当前会话算账号键，键对得上就把落盘的
@@ -352,6 +367,48 @@ final class RecommendationsService: ObservableObject {
         }
     }
 
+    /// v58：手动强制刷新入口（下拉专用，用户定：手动刷新 =
+    /// 强制刷新列表）——把 load(force: true, syncSource: "手动")
+    /// 包进服务持有的非托管 Task 里跑（见 manualRefreshTask
+    /// 的定因注释）：抢占（在途标志挡住一切自动路的代次领取）
+    /// + 不被 .refreshable 的托管取消传染，全深度拉取后必达
+    /// 发布关。已有手动在途时合并到同一任务（连拉两下不叠
+    /// 跑）；任务收尾清句柄，标志由 load 收尾清、本方法 await
+    /// 后再兜底清一次（防任何早退路径把标志留死、挡住此后
+    /// 所有自动刷新）。
+    func forceManualRefresh(
+        api: MusicSourceAPI, qqSession: MusicSession?,
+        neteaseSession: MusicSession?, qishuiSession: MusicSession?
+    ) async {
+        let task = await MainActor.run { () -> Task<Void, Never> in
+            if let existing = manualRefreshTask {
+                return existing
+            }
+            manualRefreshInFlight = true
+            let created = Task { [weak self] in
+                guard let self else { return }
+                await self.load(
+                    api: api, qqSession: qqSession,
+                    neteaseSession: neteaseSession,
+                    qishuiSession: qishuiSession,
+                    force: true, syncSource: "手动"
+                )
+            }
+            manualRefreshTask = created
+            return created
+        }
+        await task.value
+        // 只清自己这一程的句柄与标志：并发等待者（连拉两下
+        // 合并到同一任务）的收尾、以及其后新一程手动的标志，
+        // 都不许被本程的兜底清误伤。
+        await MainActor.run {
+            if manualRefreshTask == task {
+                manualRefreshTask = nil
+                manualRefreshInFlight = false
+            }
+        }
+    }
+
     /// v23（工作流 D）：首页改双平台聚合——每日推荐 + 推荐歌单（上部）与
     /// 收藏歌曲（下部）都把 QQ 与网易的真实内容合并展示、逐项标来源；
     /// 某平台的内容需登录而未登录时给占位行，不造假。两平台都拿不到
@@ -365,6 +422,16 @@ final class RecommendationsService: ObservableObject {
         let key = Self.accountKey(
             qq: qqSession, netease: neteaseSession, qishui: qishuiSession
         )
+        // v58：手动强制刷新在途 → 非手动调用一律让路返回
+        // （手动自己的丢弃补跑以 syncSource == "手动" 再入，
+        // 不在此挡）：自动路不再领代次顶掉手动的发布资格，
+        // 手动必达（见 forceManualRefresh）。
+        if syncSource != "手动" {
+            let manualBusy = await MainActor.run {
+                manualRefreshInFlight
+            }
+            if manualBusy { return }
+        }
         // 1. 内存无内容 → 先读盘渲染（init 已灌过一次，这里兜底
         //    会话在 init 后才就绪的情况）。
         let memoryEmpty = await MainActor.run { sections.isEmpty }
@@ -403,6 +470,16 @@ final class RecommendationsService: ObservableObject {
             await drainPendingSlotRefresh()
             return
         }
+        // v58：压丢弃 churn——非 force 的全量 load 已有在途时
+        // 直接返回（.task 初拉与 scenePhase 触发的重复全量
+        // 不再互领代次、互把对方打成「弃N」；在途那份发布
+        // 的就是同一份数据）。force 路（手动/重验 fallback）
+        // 不受此挡：手动靠非托管+抢占必达，重验 fallback
+        // 入口已自查 loadInFlight。
+        if !force {
+            let alreadyLoading = await MainActor.run { loadInFlight }
+            if alreadyLoading { return }
+        }
         // 3. 静默刷新：只有完全没内容时才亮整页加载态。
         if !state.hasContent {
             await MainActor.run { isLoading = true }
@@ -420,6 +497,16 @@ final class RecommendationsService: ObservableObject {
             // v46：全量 load 一发即作废在跑的短促连验整轮——
             // 它本就含收藏同步，是连验的超集。
             favoritesBurstSeries += 1
+            // v58：手动领代次即抢占——置手动在途标志（直接以
+            // syncSource=手动 调入时兜底；forceManualRefresh
+            // 已先置位），并掐掉快轮询任务：tick 不再与手动
+            // 抢跑、更不会在手动取数期间触发槽刷新叠加；轮询
+            // 由本 load 收尾的 beginFastPolling 重启。
+            if syncSource == "手动" {
+                manualRefreshInFlight = true
+                favoritesPollTask?.cancel()
+                favoritesPollTask = nil
+            }
             return loadGeneration
         }
         // v57：收藏先行——homeFeed 的喜欢槽先齐时经 onLiked
@@ -497,6 +584,12 @@ final class RecommendationsService: ObservableObject {
                 if loadGeneration == generation {
                     loadInFlight = false
                 }
+                // v58：手动这一程已收场（被取代/被取消），
+                // 手动在途标志随之清——不留死标志挡住此后的
+                // 自动刷新；若走补跑，递归 load 领代次时再置位。
+                if syncSource == "手动" {
+                    manualRefreshInFlight = false
+                }
                 return syncSource == "手动" && superseded
                     && !retrying && !loadInFlight
             }
@@ -562,6 +655,12 @@ final class RecommendationsService: ObservableObject {
             // 才清，防与刚启动的下一代交错时误清它的标记）。
             if self.loadGeneration == generation {
                 self.loadInFlight = false
+                // v58：手动在途标志同条件清（手动这一程已
+                // 发布/保留旧内容收尾）；万一本代已被顶替，
+                // forceManualRefresh 收尾有按句柄兜底清。
+                if syncSource == "手动" {
+                    self.manualRefreshInFlight = false
+                }
             }
         }
         // v56：全量 load 收尾启前台快轮询（发布成功与保留旧
@@ -698,7 +797,10 @@ final class RecommendationsService: ObservableObject {
         // （2026-11-30 11:35 实证手动下拉无戳、探针逐字不变）。
         // 现原子核对：在途就让路收尾、不领代次、不置在途标记。
         let generation = await MainActor.run { () -> Int? in
-            guard !loadInFlight, !favoritesRevalidationInFlight
+            // v58：手动强制刷新在途 → 不领代次（手动标志先于
+            // 其 loadInFlight 置位，堵住快照后的窗口）。
+            guard !loadInFlight, !favoritesRevalidationInFlight,
+                  !manualRefreshInFlight
             else { return nil }
             favoritesRevalidationInFlight = true
             loadGeneration += 1
@@ -880,8 +982,12 @@ final class RecommendationsService: ObservableObject {
         }
         // 领代次与在途核对同一临界区（同全量重验的 v57 原子
         // 领代次）：在途就收尾，绝不顶掉手动 load 的代次。
+        // v58：手动强制刷新在途同样让路——手动标志在手动
+        // load 领代次之前就已置位，快照里的 loadInFlight 还
+        // 没来得及变，靠 claim 临界区里再核手动标志堵窗口。
         let generation = await MainActor.run { () -> Int? in
-            guard !loadInFlight, !favoritesRevalidationInFlight
+            guard !loadInFlight, !favoritesRevalidationInFlight,
+                  !manualRefreshInFlight
             else { return nil }
             favoritesRevalidationInFlight = true
             favoritesBurstSeries += 1
