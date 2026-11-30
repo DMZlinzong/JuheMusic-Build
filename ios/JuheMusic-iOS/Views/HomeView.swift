@@ -38,6 +38,12 @@ struct HomeView: View {
     @State private var favoriteLocateHint: String?
     /// v17：搜索框聚焦状态——聚焦中（或有关键词）时在搜索框右侧显示“取消”。
     @FocusState private var searchFocused: Bool
+    /// v65（任务二）：「全部喜欢」板块内过滤状态——英雄区
+    /// 「搜索」钮激活、过滤框输入；只过滤已喜欢列表（本地
+    /// 计算），与顶部全网搜索栏互不相干。
+    @State private var favoritesFilterActive = false
+    @State private var favoritesFilterText = ""
+    @FocusState private var favoritesFilterFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -329,10 +335,24 @@ struct HomeView: View {
                     .padding(.top, 40)
             }
             if let favoritesSection {
-                favoritesHero(songs: favorites)
+                // v65（任务二）：过滤激活时英雄区计数与下方
+                // 列表同吃过滤后的列表（本地过滤、无网络）。
+                let visibleFavorites = filteredFavorites(favorites)
+                favoritesHero(songs: visibleFavorites)
+                if favoritesFilterActive {
+                    favoritesFilterField
+                }
+                // v65（任务一）：后台对账失败提示（如 QQ 待定
+                // 删除超时回滚）在英雄区下方同样展示一处。
+                if let failureNotice = favoritesState.failureNotice {
+                    Text(failureNotice)
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
                 cloudDriveEntry
                 favoritesListBlock(
-                    section: favoritesSection, songs: favorites, proxy: proxy
+                    section: favoritesSection,
+                    songs: visibleFavorites, proxy: proxy
                 )
             } else {
                 ForEach(service.sections) { section in
@@ -434,9 +454,14 @@ struct HomeView: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(songs.isEmpty)
 
-                // 「搜索」：聚焦既有搜索框（键盘弹起、进入搜索态）。
+                // 「搜索」：v65（任务二，用户定版）改板块内
+                // 过滤——全部喜欢里的搜索只过滤已喜欢歌曲，
+                // 搜全网只有最顶上的搜索栏。此前点它只是聚
+                // 焦顶部全网搜索框（searchFocused = true），
+                // 与用户口径相反，已废止。
                 Button {
-                    searchFocused = true
+                    favoritesFilterActive = true
+                    favoritesFilterFocused = true
                 } label: {
                     Label("搜索", systemImage: "magnifyingglass")
                 }
@@ -453,6 +478,58 @@ struct HomeView: View {
                 .buttonStyle(.bordered)
             }
             .padding(.top, 4)
+        }
+    }
+
+    /// v65（任务二）：全部喜欢的板块内过滤输入框——样式沿
+    /// 用顶部搜索框（圆角灰底 + 放大镜 + × 清字 + 「取
+    /// 消」收起），输入即过滤下方合并喜欢列表（本地计算、
+    /// 不发网络请求）；「取消」清空并恢复全列表。
+    private var favoritesFilterField: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("在全部喜欢中搜索", text: $favoritesFilterText)
+                    .focused($favoritesFilterFocused)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                if !favoritesFilterText.isEmpty {
+                    Button {
+                        favoritesFilterText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color.secondary.opacity(0.12))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            Button("取消") {
+                favoritesFilterText = ""
+                favoritesFilterActive = false
+                favoritesFilterFocused = false
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.accentColor)
+        }
+    }
+
+    /// v65（任务二）：全部喜欢的本地过滤——标题 / 歌手包
+    /// 含关键词（不区分大小写）即命中；未激活或关键词为
+    /// 空时返回原列表。
+    private func filteredFavorites(_ songs: [Song]) -> [Song] {
+        guard favoritesFilterActive else { return songs }
+        let query = favoritesFilterText
+            .trimmingCharacters(in: .whitespaces)
+        guard !query.isEmpty else { return songs }
+        return songs.filter {
+            $0.title.localizedCaseInsensitiveContains(query)
+                || $0.artist.localizedCaseInsensitiveContains(query)
         }
     }
 
