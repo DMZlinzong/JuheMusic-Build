@@ -2558,10 +2558,13 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     private func qishuiLikedSongs(
         session: MusicSession
     ) async -> (songs: [Song], diagnostic: String) {
-        // v43（ITEM W1）：上次取消收藏的发法探针读后清空、拼进本行，
+        // v43（ITEM W1）：上次取消收藏的发法探针拼进本行，
         // 设备截图可核对取消到底发了几发。
+        // v68（任务二）：探针改粘性——不再读后清，一直显示
+        // 到下一次收/取消尝试覆写为止（v67 实测：读后清被中
+        // 间一次自动同步消费掉、尝试账没截到）。收与取消共
+        // 用同一探针变量，一并粘性。
         let uncollectProbe = QishuiClient.shared.lastUncollectProbe
-        QishuiClient.shared.lastUncollectProbe = ""
         let uncollectSuffix = uncollectProbe.isEmpty
             ? "" : "；\(uncollectProbe)"
         do {
