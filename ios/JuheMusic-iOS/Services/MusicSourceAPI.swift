@@ -2425,12 +2425,48 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 网易 likelist 同构；仓内无已实证的 QQ 按 ID 详情口，
     /// 不新造，考据见 V51-NOTES）。采纳门槛：对齐数 ≥ 回退
     /// 数的 90%，防 ID 命名空间对不上时误伤整表。
+    /// v54：网页口单发有上限且 sin 似被忽略（v53 设备：原始
+    /// 1100/服务端 1125、第二窗重吐）——发布集（补全/对齐）
+    /// 之外再按同序前段从 DissInfo 补尾（尾补 +M，见函数内
+    /// tailAppend），最早的一批喜欢靠这条回来。
     private func qqLikedSongs(
         session: MusicSession
     ) async -> (songs: [Song], diagnostic: String) {
         let web = await qqLikedSongsViaWebAsset(session: session)
         if let result = web.result {
             return result
+        }
+        // v54：尾补——网页口 sin 被忽略、恒返首段时，尾巴
+        // （最早的一批喜欢）永远拉不到：把网页口原始覆盖视
+        // 为与 DissInfo 歌单列表同序的前段，歌单列表丢弃前
+        // rawCovered 条，其余不在发布集内的按序追加。发布
+        // 集按 Song.id + 数字 id 双键判（含追加中的自去重）。
+        func tailAppend(
+            published: [Song], diss: [Song]
+        ) -> [Song] {
+            guard let total = web.serverTotal,
+                  web.rawCovered > 0,
+                  web.rawCovered < total,
+                  diss.count > web.rawCovered else { return [] }
+            var keys: Set<String> = []
+            for song in published {
+                keys.insert(song.id)
+                if let numeric = song.qqNumericId {
+                    keys.insert(String(numeric))
+                }
+            }
+            var tail: [Song] = []
+            for song in diss.dropFirst(web.rawCovered) {
+                if keys.contains(song.id) { continue }
+                if let numeric = song.qqNumericId,
+                   keys.contains(String(numeric)) { continue }
+                keys.insert(song.id)
+                if let numeric = song.qqNumericId {
+                    keys.insert(String(numeric))
+                }
+                tail.append(song)
+            }
+            return tail
         }
         // v51 补全第一路：网页口 ID 全集 → CgiGetTrackInfo 按
         // mid 批量补全（安卓 songDetail 实证口，见 V51-NOTES）。
@@ -2439,9 +2475,25 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             let completed = await qqSongsByMids(web.ids, session: session)
             if completed.count >= 10,
                completed.count * 10 >= web.ids.count * 9 {
-                return (completed, "我喜欢成功：\(completed.count) 首"
-                    + "（网页口ID补全 \(completed.count)；网页口："
-                    + "\(web.probe)）")
+                var final = completed
+                var tailNote = ""
+                // v54：已知短缺时才为尾补多拉一次 DissInfo。
+                if let total = web.serverTotal,
+                   web.rawCovered > 0, web.rawCovered < total {
+                    let diss = await qqLikedSongsViaDiss(
+                        session: session
+                    )
+                    let tail = tailAppend(
+                        published: completed, diss: diss.songs
+                    )
+                    if !tail.isEmpty {
+                        final += tail
+                        tailNote = "；尾补 +\(tail.count)"
+                    }
+                }
+                return (final, "我喜欢成功：\(final.count) 首"
+                    + "（网页口ID补全 \(completed.count)\(tailNote)"
+                    + "；网页口：\(web.probe)）")
             }
         }
         let fallback = await qqLikedSongsViaDiss(session: session)
@@ -2464,9 +2516,16 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
             if ordered.count >= 10,
                ordered.count * 10 >= fallback.songs.count * 9 {
-                return (ordered, "我喜欢成功：\(ordered.count) 首"
-                    + "（网页口ID对齐 \(ordered.count)；网页口："
-                    + "\(web.probe)）")
+                // v54：对齐路复用已拉的 fallback 直接补尾。
+                let tail = tailAppend(
+                    published: ordered, diss: fallback.songs
+                )
+                let final = ordered + tail
+                let tailNote = tail.isEmpty
+                    ? "" : "；尾补 +\(tail.count)"
+                return (final, "我喜欢成功：\(final.count) 首"
+                    + "（网页口ID对齐 \(ordered.count)\(tailNote)"
+                    + "；网页口：\(web.probe)）")
             }
         }
         var diagnostic = fallback.diagnostic
@@ -2546,14 +2605,19 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     private func qqLikedSongsViaWebAsset(
         session: MusicSession
     ) async -> (result: (songs: [Song], diagnostic: String)?,
-                ids: [String], probe: String) {
+                ids: [String], probe: String,
+                rawCovered: Int, serverTotal: Int?) {
         let uin = (session.qqUin ?? session.accountID)
             .filter { $0 >= "0" && $0 <= "9" }
         guard !uin.isEmpty else {
-            return (nil, [], "缺 uin，未发请求")
+            return (nil, [], "缺 uin，未发请求", 0, nil)
         }
         var probeParts: [String] = []
         var bestIDs: [String] = []
+        // v54：与 bestIDs 同档的原始覆盖数 / 服务端总数，
+        // 供分发层判短缺、按同序前段做尾补。
+        var bestRaw = 0
+        var bestTotal: Int?
         for reqtype in [0, 1] {
             let attempt = await qqWebAssetAttempt(
                 reqtype: reqtype, session: session
@@ -2561,14 +2625,18 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             probeParts.append(attempt.probe)
             if attempt.ids.count > bestIDs.count {
                 bestIDs = attempt.ids
+                bestRaw = attempt.rawCovered
+                bestTotal = attempt.serverTotal
             }
             if let songs = attempt.songs {
                 return ((songs, "我喜欢成功：\(songs.count) 首"
                     + "（网页口 \(songs.count)；\(attempt.probe)）"),
-                    attempt.ids, attempt.probe)
+                    attempt.ids, attempt.probe,
+                    attempt.rawCovered, attempt.serverTotal)
             }
         }
-        return (nil, bestIDs, probeParts.joined(separator: "；"))
+        return (nil, bestIDs, probeParts.joined(separator: "；"),
+                bestRaw, bestTotal)
     }
 
     /// 网页口单档探测：先单发大窗（sin=0、ein=2000）一口
@@ -2593,7 +2661,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 仍 0 时把第一条条目的键名清单写进探针定形。
     private func qqWebAssetAttempt(
         reqtype: Int, session: MusicSession
-    ) async -> (songs: [Song]?, ids: [String], probe: String) {
+    ) async -> (songs: [Song]?, ids: [String], probe: String,
+                rawCovered: Int, serverTotal: Int?) {
         let pageSize = 100
         let bigWindow = 2000
         var collected: [Song] = []
@@ -2601,6 +2670,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         var seenIDs: Set<String> = []
         var rawTotal = 0
         var idOnlyTotal = 0
+        // v54：既解析不成歌、又提不出任何 ID 的条目（v53
+        // 设备数 = 原始 1100 − 提出 ID 1000 = 100 条）——
+        // 计数 + 第一条顶层键名入探针，判它是什么资产。
+        var opaqueCount = 0
+        var firstOpaqueKeys: String?
         var serverTotal: Int?
         var seenIdentities: Set<String> = []
         var windowNews: [Int] = []
@@ -2618,7 +2692,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                     ein: sin + span, session: session
                 )
             } catch {
-                return (nil, ids, "reqtype=\(reqtype) 请求构造失败")
+                return (nil, ids, "reqtype=\(reqtype) 请求构造失败",
+                        rawTotal, serverTotal)
             }
             let data: Data
             do {
@@ -2632,13 +2707,16 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             guard let json = try? JSONSerialization.jsonObject(
                 with: data
             ) as? [String: Any] else {
-                return (nil, ids, "reqtype=\(reqtype) 响应不是 JSON")
+                return (nil, ids, "reqtype=\(reqtype) 响应不是 JSON",
+                        rawTotal, serverTotal)
             }
             if let code = json["code"] as? Int, code != 0 {
-                return (nil, ids, "reqtype=\(reqtype) code=\(code)")
+                return (nil, ids, "reqtype=\(reqtype) code=\(code)",
+                        rawTotal, serverTotal)
             }
             guard let payload = json["data"] as? [String: Any] else {
-                return (nil, ids, "reqtype=\(reqtype) 响应缺少 data")
+                return (nil, ids, "reqtype=\(reqtype) 响应缺少 data",
+                        rawTotal, serverTotal)
             }
             guard let pageEntries = Self.qqAssetEntries(in: payload)
             else {
@@ -2646,7 +2724,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                     let keys = payload.keys.sorted()
                         .joined(separator: "/")
                     return (nil, ids, "reqtype=\(reqtype) 无歌曲容器"
-                        + "（data 键：\(keys)）")
+                        + "（data 键：\(keys)）",
+                        rawTotal, serverTotal)
                 }
                 break
             }
@@ -2693,6 +2772,13 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                         windowNew += 1
                     }
                 } else {
+                    // v54：解析不成歌、ID 也提不出——计数并
+                    // 留第一条的顶层键名，判它是什么资产。
+                    opaqueCount += 1
+                    if firstOpaqueKeys == nil {
+                        firstOpaqueKeys = entry.keys.sorted()
+                            .joined(separator: ",")
+                    }
                     windowNew += 1
                 }
             }
@@ -2722,19 +2808,26 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         probe += " 窗 " + (newsText.isEmpty ? "0" : newsText)
         if repeatedWindow { probe += " 重吐" }
         if cutShort { probe += " 断网" }
+        // v54：未提 ID 条目（解析不成歌且无 ID）的第一条键
+        // 名——判那批条目到底是什么资产（键名截断 30 字）。
+        if opaqueCount > 0, let firstOpaqueKeys {
+            probe += " 未提\(opaqueCount)首键："
+                + String(firstOpaqueKeys.prefix(30))
+        }
         if collected.isEmpty {
             if let firstEntryKeys {
                 probe += " 首条键："
                     + String(firstEntryKeys.prefix(30))
             }
-            return (nil, ids, probe)
+            return (nil, ids, probe, rawTotal, serverTotal)
         }
         // v53：已知总数未拉满——不整档作废、也不拿截断列
         // 表冒充成功：songs=nil + 全量 ids 交分发层补全。
         if let serverTotal, rawTotal < serverTotal {
-            return (nil, ids, probe + " 未拉满")
+            return (nil, ids, probe + " 未拉满",
+                    rawTotal, serverTotal)
         }
-        return (collected, ids, probe)
+        return (collected, ids, probe, rawTotal, serverTotal)
     }
 
     /// v51：网页口条目容器多候选下钻——已知键先在 data 层
