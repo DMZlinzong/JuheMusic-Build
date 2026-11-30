@@ -1209,7 +1209,8 @@ final class RecommendationsService: ObservableObject {
                 return next
             }
             let task = Task { [weak self] in
-                await self?.convergenceLoop(
+                guard let self else { return }
+                await self.convergenceLoop(
                     slot: start.slot, token: token, api: api,
                     qqSession: qqSession,
                     neteaseSession: neteaseSession,
