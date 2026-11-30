@@ -325,6 +325,270 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         recordQQWriteParamProbe(text)
         recordQQVerifyProbe(text)
     }
+
+    // MARK: - v65（任务一）：QQ 删除待定态 + 同歌写门闩
+
+    /// 同歌一笔在途写的「完成票」——异目标的后到写等它落
+    /// 定再重判（见 setFavorite 门闩），同目标直接合并。
+    private final class QQWriteTurn {
+        private let lock = NSLock()
+        private var finished = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func wait() async {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                if finished {
+                    lock.unlock()
+                    continuation.resume()
+                } else {
+                    waiters.append(continuation)
+                    lock.unlock()
+                }
+            }
+        }
+
+        func finish() {
+            lock.lock()
+            finished = true
+            let pending = waiters
+            waiters = []
+            lock.unlock()
+            pending.forEach { $0.resume() }
+        }
+    }
+
+    /// 待定条目（删除 / 收藏共用形状）：token 防竞态——
+    /// 用户反悔摘除条目后，对账循环动手前按 token 复核、
+    /// 条目已摘一律跳过，绝不回滚用户的新决定。
+    private struct QQPendingEntry {
+        let song: Song
+        let title: String
+        let startedAt: Date
+        let token: Int
+    }
+
+    private static let qqWriteGateLock = NSLock()
+    private static var qqInFlightWrites:
+        [String: (target: Bool, turn: QQWriteTurn)] = [:]
+    private static var qqPendingDeletes: [String: QQPendingEntry] = [:]
+    private static var qqPendingAdds: [String: QQPendingEntry] = [:]
+    private static var qqPendingTokenCounter = 0
+    private static var qqPendingLoopTask: Task<Void, Never>?
+
+    /// 待定总数（诊断行「待定N」用）。
+    static func qqPendingCount() -> Int {
+        qqWriteGateLock.lock()
+        defer { qqWriteGateLock.unlock() }
+        return qqPendingDeletes.count + qqPendingAdds.count
+    }
+
+    /// 落库用时文案：快拍用 0.1s 粒度、慢收敛用整秒。
+    static func qqElapsedText(_ elapsed: TimeInterval?) -> String {
+        guard let elapsed else { return "≈?" }
+        if elapsed < 10 {
+            return "≈" + String(format: "%.1f", elapsed) + "s"
+        }
+        return "≈" + String(format: "%.0f", elapsed) + "s"
+    }
+
+    /// 门闩与待定注册表共用键：与 FavoritesState 同口径
+    /// （source|id）。
+    private static func qqWriteKey(_ song: Song) -> String {
+        "\(song.source.rawValue)|\(song.id)"
+    }
+
+    /// FavoritesState 发布过滤用：该歌是否处于 QQ 待定删
+    /// 除（待定期内服务端列表仍有它，发布不得把爱心复活）。
+    static func isQQPendingDelete(_ song: Song) -> Bool {
+        guard song.source == .qq else { return false }
+        qqWriteGateLock.lock()
+        defer { qqWriteGateLock.unlock() }
+        return qqPendingDeletes[qqWriteKey(song)] != nil
+    }
+
+    /// Del 三级皆回包可接受、即时复查却未变时登记待定删
+    /// 除并启对账循环（登记点在 setFavoriteBody 的
+    /// .unchanged 终局）。v63 设备实证：删除其实会落库、
+    /// 只是分钟级延迟，即时窗口内判失败纯属误判——待定
+    /// 期内爱心保持取消态、不报错，后台对账收尾。
+    /// 对账循环启停（须在 qqWriteGateLock 内调用）：无任
+    /// 务才启，循环在注册表全空时自清句柄退出。
+    private static func ensureQQPendingLoopLocked() {
+        if qqPendingLoopTask == nil {
+            qqPendingLoopTask = Task {
+                await qqPendingReconcileLoop()
+            }
+        }
+    }
+
+    private static func registerQQPendingDelete(song: Song) {
+        let key = qqWriteKey(song)
+        qqWriteGateLock.lock()
+        qqPendingTokenCounter += 1
+        qqPendingDeletes[key] = QQPendingEntry(
+            song: song, title: String(song.title.prefix(6)),
+            startedAt: Date(), token: qqPendingTokenCounter)
+        ensureQQPendingLoopLocked()
+        qqWriteGateLock.unlock()
+        recordQQWriteParamProbe(
+            "删待定 \(String(song.title.prefix(6)))")
+    }
+
+    /// v65（任务一追加②）：Add 写被接受即登记待定收藏——
+    /// 快拍确认后摘除；三拍未中保持在列（发布漏斗并回、
+    /// 见 applyQQPendingFilter），交慢收敛确认或超时收尾。
+    private static func registerQQPendingAdd(song: Song) {
+        let key = qqWriteKey(song)
+        qqWriteGateLock.lock()
+        qqPendingTokenCounter += 1
+        qqPendingAdds[key] = QQPendingEntry(
+            song: song, title: String(song.title.prefix(6)),
+            startedAt: Date(), token: qqPendingTokenCounter)
+        ensureQQPendingLoopLocked()
+        qqWriteGateLock.unlock()
+        recordQQWriteParamProbe(
+            "待定收藏 \(String(song.title.prefix(6)))")
+    }
+
+    private static func unregisterQQPendingAdd(song: Song) {
+        qqWriteGateLock.lock()
+        qqPendingAdds[qqWriteKey(song)] = nil
+        qqWriteGateLock.unlock()
+    }
+
+    /// v65（任务一追加①）：发布漏斗的待定过滤——两处喜
+    /// 欢组装（assembleLikedSection / likedOnlyFeed）在合
+    /// 并后、成区前调用：待定删除的真收藏行滤掉（任何一
+    /// 路拉取仍含它也不许刷回来）；待定收藏缺失的并回头
+    /// 部保持在列（新收藏在前口径）。
+    static func applyQQPendingFilter(to songs: [Song]) -> [Song] {
+        qqWriteGateLock.lock()
+        let deletes = qqPendingDeletes
+        let adds = qqPendingAdds
+        qqWriteGateLock.unlock()
+        guard !deletes.isEmpty || !adds.isEmpty else { return songs }
+        var result = songs.filter { song in
+            !(song.sourceLabel == nil
+                && deletes[qqWriteKey(song)] != nil)
+        }
+        if !adds.isEmpty {
+            let present = Set(result.map { qqWriteKey($0) })
+            let missing = adds.values
+                .sorted { $0.startedAt > $1.startedAt }
+                .map { $0.song }
+                .filter { !present.contains(qqWriteKey($0)) }
+            if !missing.isEmpty {
+                result = missing + result
+            }
+        }
+        return result
+    }
+
+    /// 待定对账循环（删除 / 收藏共用）：约每 15 秒一轮，
+    /// 每轮只现拉一次 DissInfo 快照判全部待定条目（复用
+    /// 写后复查的绕缓存现拉原语）：
+    /// - 待定删除：歌消失 = 落库（摘条目、记「待定落库
+    ///   + 落库用时」）；约 2 分钟确定仍在、或 4 分钟始
+    ///   终无确定值 = 超时回滚（恢复爱心 + 失败提示）。
+    /// - 待定收藏：歌出现 = 落库（摘条目、记「待定收藏
+    ///   落库 + 落库用时」）；约 2 分钟确定仍不在、或 4
+    ///   分钟无确定值 = 超时收尾（撤下在列保持 + 提示）。
+    /// 两表全空时自清任务句柄退出——与登记同锁互斥，无
+    /// 孤儿窗口。
+    private static func qqPendingReconcileLoop() async {
+        let checker = DefaultMusicSourceAPI()
+        while true {
+            qqWriteGateLock.lock()
+            if qqPendingDeletes.isEmpty && qqPendingAdds.isEmpty {
+                qqPendingLoopTask = nil
+                qqWriteGateLock.unlock()
+                return
+            }
+            let deleteEntries = Array(qqPendingDeletes.values)
+            let addEntries = Array(qqPendingAdds.values)
+            qqWriteGateLock.unlock()
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard let session = SessionStore.shared.session(for: .qq),
+                  SessionStore.shared.isLoggedIn(.qq) else { continue }
+            let snapshot = await checker.qqFreshDissSongs(
+                session: session)
+            for entry in deleteEntries {
+                let key = qqWriteKey(entry.song)
+                let membership = snapshot.map {
+                    checker.qqIsMember(entry.song, in: $0)
+                }
+                let elapsed = Date().timeIntervalSince(entry.startedAt)
+                if membership == false {
+                    qqWriteGateLock.lock()
+                    var removed = false
+                    if qqPendingDeletes[key]?.token == entry.token {
+                        qqPendingDeletes[key] = nil
+                        removed = true
+                    }
+                    qqWriteGateLock.unlock()
+                    guard removed else { continue }
+                    recordQQWriteParamProbe(
+                        "待定落库 \(entry.title)"
+                        + " 落库用时\(qqElapsedText(elapsed))")
+                } else if (membership == true && elapsed > 120)
+                    || elapsed > 240 {
+                    qqWriteGateLock.lock()
+                    var removed = false
+                    if qqPendingDeletes[key]?.token == entry.token {
+                        qqPendingDeletes[key] = nil
+                        removed = true
+                    }
+                    qqWriteGateLock.unlock()
+                    guard removed else { continue }
+                    recordQQWriteParamProbe(
+                        "待定超时回滚 \(entry.title)")
+                    FavoritesState.shared.set(
+                        entry.song, collected: true)
+                    FavoritesState.shared.noteFailureNotice(
+                        "QQ音乐取消收藏未成功：《\(entry.song.title)》"
+                        + "服务端长时间未确认删除，已恢复为收藏")
+                }
+            }
+            for entry in addEntries {
+                let key = qqWriteKey(entry.song)
+                let membership = snapshot.map {
+                    checker.qqIsMember(entry.song, in: $0)
+                }
+                let elapsed = Date().timeIntervalSince(entry.startedAt)
+                if membership == true {
+                    qqWriteGateLock.lock()
+                    var removed = false
+                    if qqPendingAdds[key]?.token == entry.token {
+                        qqPendingAdds[key] = nil
+                        removed = true
+                    }
+                    qqWriteGateLock.unlock()
+                    guard removed else { continue }
+                    recordQQWriteParamProbe(
+                        "待定收藏落库 \(entry.title)"
+                        + " 落库用时\(qqElapsedText(elapsed))")
+                } else if (membership == false && elapsed > 120)
+                    || elapsed > 240 {
+                    qqWriteGateLock.lock()
+                    var removed = false
+                    if qqPendingAdds[key]?.token == entry.token {
+                        qqPendingAdds[key] = nil
+                        removed = true
+                    }
+                    qqWriteGateLock.unlock()
+                    guard removed else { continue }
+                    recordQQWriteParamProbe(
+                        "待定收藏超时 \(entry.title)")
+                    FavoritesState.shared.set(
+                        entry.song, collected: false)
+                    FavoritesState.shared.noteFailureNotice(
+                        "QQ音乐收藏未成功：《\(entry.song.title)》"
+                        + "服务端长时间未确认收藏，已取消收藏显示")
+                }
+            }
+        }
+    }
     /// v59：网易喜欢歌单最近一次 trackCount（neteaseLibrary
     /// 本体在拿到歌单列表处写，likelist 胜出时同样有效）。
     private var lastNEAuthority: Int?
@@ -1745,9 +2009,16 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         if qishuiSession == nil {
             likedItems.append(Self.loginPlaceholder(source: .qishui, area: "收藏歌曲"))
         }
-        let likedSongs = Self.mergeFavoritesByTime(
+        let mergedLikedSongs = Self.mergeFavoritesByTime(
             [qqLikedList, neLikedList, qsLikedList]
         )
+        // v65（任务一追加①）：待定过滤发布——本组装与
+        // likedOnlyFeed 组装是所有发布路（全量 / 先行 /
+        // 重验 / 分槽 / 收敛）的共同漏斗：待定删除的歌
+        // 即使本拉仍含它也滤掉（手动刷新绝不刷回），待
+        // 定收藏的歌即使本拉还没有也并回头部保持在列。
+        let likedSongs = Self.applyQQPendingFilter(
+            to: mergedLikedSongs)
         likedItems += likedSongs.prefix(60).map {
             RecommendationItem(title: $0.title, subtitle: $0.artist, song: $0, keyword: nil)
         }
@@ -1761,6 +2032,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             diagnostics[idx] += Self.qqVerifyProbeSuffix()
             diagnostics[idx] += Self.qqWriteProbeSuffix()
             diagnostics[idx] += Self.qqWriteParamProbeSuffix()
+        }
+        // v65（任务一追加③）：待定计数在诊断行可见。
+        if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx),
+           Self.qqPendingCount() > 0 {
+            diagnostics[idx] += " 待定\(Self.qqPendingCount())"
         }
         // v40（ITEM Q2）：第三段计数——合并分区里 QQ 歌的实际
         // 条数，追加到先前记下的 QQ 我喜欢诊断条（原地改写）。
@@ -1974,9 +2250,13 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         if qishuiSession == nil {
             likedItems.append(Self.loginPlaceholder(source: .qishui, area: "收藏歌曲"))
         }
-        let likedSongs = Self.mergeFavoritesByTime(
+        let mergedLikedSongs = Self.mergeFavoritesByTime(
             [qqLikedList, neLikedList, qsLikedList]
         )
+        // v65（任务一追加①）：待定过滤发布（口径同
+        // homeFeed 组装路）：待定删除滤掉、待定收藏并回。
+        let likedSongs = Self.applyQQPendingFilter(
+            to: mergedLikedSongs)
         likedItems += likedSongs.prefix(60).map {
             RecommendationItem(title: $0.title, subtitle: $0.artist, song: $0, keyword: nil)
         }
@@ -1987,6 +2267,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             diagnostics[idx] += Self.qqVerifyProbeSuffix()
             diagnostics[idx] += Self.qqWriteProbeSuffix()
             diagnostics[idx] += Self.qqWriteParamProbeSuffix()
+        }
+        // v65（任务一追加③）：待定计数在诊断行可见。
+        if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx),
+           Self.qqPendingCount() > 0 {
+            diagnostics[idx] += " 待定\(Self.qqPendingCount())"
         }
         if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
             let inSection = likedSongs.filter { $0.source == .qq }.count
@@ -2316,7 +2601,83 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 汽水 /media/collect/ collect_action 1/0（platform 的 err
     /// 判错即成败）。任一失败抛 SourceError 带真实原因，调用方
     /// （播放页爱心）据此回滚乐观状态并提示。
+    /// v65（任务一）：QQ 写门闩（本体见 setFavoriteBody；
+    /// 网易/汽水不经门闩、行为不变）：
+    /// - 同歌同目标在途 → 合并，直接返回不再发写（连点
+    ///   不再叠 -1/2001 噪音请求）；
+    /// - 同歌异目标在途 → 等前一笔的完成票落定再重判；
+    /// - 待定删除中重复取消 → 合并返回；待定删除中点成
+    ///   收藏（反悔）→ 摘待定、照常走 Add。
+    /// - 待定收藏同理对称：重复收藏合并、改口取消摘待定
+    ///   走 Del。
     func setFavorite(song: Song, collected: Bool) async throws {
+        guard song.source == .qq else {
+            try await setFavoriteBody(song: song, collected: collected)
+            return
+        }
+        let key = Self.qqWriteKey(song)
+        var myTurn: QQWriteTurn?
+        // 领票（须在 qqWriteGateLock 内调用）：登记本笔为
+        // 该歌的在途写，收尾时凭票号摘除（见下方收尾段）。
+        func claimTurn(_ target: Bool) {
+            let turn = QQWriteTurn()
+            Self.qqInFlightWrites[key] = (target: target, turn: turn)
+            myTurn = turn
+        }
+        while myTurn == nil {
+            var waitTurn: QQWriteTurn?
+            var merged = false
+            Self.qqWriteGateLock.lock()
+            if collected, Self.qqPendingAdds[key] != nil {
+                // 待定收藏中又点收藏 → 合并（已在确认路上）。
+                merged = true
+            } else if !collected, Self.qqPendingDeletes[key] != nil {
+                // 待定删除中又点取消 → 合并。
+                merged = true
+            } else if collected, Self.qqPendingDeletes[key] != nil {
+                // 待定删除中反悔重收藏 → 摘待定、走 Add。
+                Self.qqPendingDeletes[key] = nil
+                claimTurn(true)
+            } else if !collected, Self.qqPendingAdds[key] != nil {
+                // 待定收藏中改口取消 → 摘待定、走 Del。
+                Self.qqPendingAdds[key] = nil
+                claimTurn(false)
+            } else if let inFlight = Self.qqInFlightWrites[key] {
+                if inFlight.target == collected {
+                    merged = true
+                } else {
+                    waitTurn = inFlight.turn
+                }
+            } else {
+                claimTurn(collected)
+            }
+            Self.qqWriteGateLock.unlock()
+            if merged { return }
+            if let waitTurn { await waitTurn.wait() }
+        }
+        guard let turn = myTurn else { return }
+        do {
+            try await setFavoriteBody(song: song, collected: collected)
+        } catch {
+            Self.qqWriteGateLock.lock()
+            if Self.qqInFlightWrites[key]?.turn === turn {
+                Self.qqInFlightWrites[key] = nil
+            }
+            Self.qqWriteGateLock.unlock()
+            turn.finish()
+            throw error
+        }
+        Self.qqWriteGateLock.lock()
+        if Self.qqInFlightWrites[key]?.turn === turn {
+            Self.qqInFlightWrites[key] = nil
+        }
+        Self.qqWriteGateLock.unlock()
+        turn.finish()
+    }
+
+    private func setFavoriteBody(
+        song: Song, collected: Bool
+    ) async throws {
         switch song.source {
         case .netease:
             guard let session = SessionStore.shared.session(for: .netease),
@@ -2489,6 +2850,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             // 话留存——Del 换 type 再试沿用同一会话，不另起
             // 凭证状态。
             var acceptedSession = session
+            // v65（任务一追加②）：落库用时从首发写起算。
+            let writeStartedAt = Date()
             var result = await writeAttempt(
                 session, param: writeParam, typeText: writeTypeText,
                 route: "歌单存值")
@@ -2538,6 +2901,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                             ?? "服务端 retCode=\(retCode ?? -1)")]
                 ))
             }
+            // v65（任务一追加②）：Add 写被接受即登记待定收
+            // 藏——快拍复查确认后摘除（见复查段）；三拍未中
+            // 保持登记、保持在列，交慢收敛确认或超时收尾。
+            if collected {
+                Self.registerQQPendingAdd(song: song)
+            }
             // v64（任务一）：Del 第三级兜底（仅取消收藏用，
             // 下方 .unchanged 分支在歌单路两试尽后调用）——
             // 改走收藏库自己的写模块 music.musicasset
@@ -2570,11 +2939,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                     method: "CancelFavSong"
                 )
                 if writeAccepted(first) {
-                    let outcome = await qqVerifyFavoriteOutcome(
+                    let outcome = (await qqVerifyFavoriteOutcome(
                         session: session, song: song,
                         target: collected,
                         delays: [1_200_000_000]
-                    )
+                    )).outcome
                     if outcome == .flipped {
                         Self.recordQQVerifyConclusion("SongFav①后成")
                         return true
@@ -2593,11 +2962,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                     method: "CancelFavSong"
                 )
                 guard writeAccepted(second) else { return false }
-                let outcome2 = await qqVerifyFavoriteOutcome(
+                let outcome2 = (await qqVerifyFavoriteOutcome(
                     session: session, song: song,
                     target: collected,
                     delays: [1_200_000_000]
-                )
+                )).outcome
                 if outcome2 == .flipped {
                     Self.recordQQVerifyConclusion("SongFav②后成")
                     return true
@@ -2621,14 +2990,30 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             // 限 Del、只此一次、仍须复查翻转才判成（回包码
             // 照旧不作数）；Add 路不做（收藏无既有记录要配
             // 对，v60 起实证可成）。
-            let verifyOutcome = await qqVerifyFavoriteOutcome(
+            // v65（任务一追加②）：写后复查改快节律三拍
+            // （累计 ≈0.6s / 1.2s / 2s）——增减动作的确认
+            // 压进 2 秒内，翻转记「落库用时≈Xs」（自首发
+            // 写起算）。iOS 无 SongFavRead 式单曲状态读
+            // （v62 定版），三拍仍走绕缓存 DissInfo 现拉
+            // 判成员；三拍未中 Del 转待定删除、Add 转待
+            // 定收藏，慢收敛兜底（见对账循环）。
+            let verify = await qqVerifyFavoriteOutcome(
                 session: session, song: song, target: collected,
-                delays: [1_200_000_000, 3_000_000_000]
+                delays: [600_000_000, 600_000_000, 800_000_000],
+                startedAt: writeStartedAt
             )
-            switch verifyOutcome {
+            switch verify.outcome {
             case .flipped:
-                Self.recordQQVerifyConclusion("写后复查 已变")
+                if collected {
+                    Self.unregisterQQPendingAdd(song: song)
+                }
+                Self.recordQQVerifyConclusion(
+                    "写后复查 已变 落库用时"
+                    + Self.qqElapsedText(verify.elapsed))
             case .unknown:
+                if collected {
+                    Self.unregisterQQPendingAdd(song: song)
+                }
                 Self.recordQQVerifyConclusion("写后复查 未知")
             case .unchanged:
                 var resolvedBySwap = false
@@ -2641,12 +3026,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                         route: "歌单换type\(altType)"
                     )
                     if writeAccepted(swapResult) {
-                        let swapOutcome =
-                            await qqVerifyFavoriteOutcome(
-                                session: session, song: song,
-                                target: collected,
-                                delays: [1_200_000_000]
-                            )
+                        let swapOutcome = (await qqVerifyFavoriteOutcome(
+                            session: session, song: song,
+                            target: collected,
+                            delays: [1_200_000_000]
+                        )).outcome
                         if swapOutcome == .flipped {
                             Self.recordQQVerifyConclusion(
                                 "换type\(altType)后成")
@@ -2669,12 +3053,23 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 }
                 if !resolvedBySwap {
                     Self.recordQQVerifyConclusion("写后复查 未变")
-                    throw SourceError.network(NSError(
-                        domain: "JuheMusic.qqLike", code: -4,
-                        userInfo: [NSLocalizedDescriptionKey:
-                            "QQ音乐\(collected ? "收藏" : "取消收藏")未成功："
-                            + "服务端回包已接受，但复查收藏状态未变化"]
-                    ))
+                    if !collected {
+                        // v65（任务一）：Del 转待定——v63
+                        // 设备实证删除是分钟级延迟落库，即时
+                        // 复查未变是窗口太短、不是失败。此处
+                        // 不抛错：调用方不回滚爱心、不弹错误
+                        // 提示，登记待定删除交后台对账循环
+                        // （qqPendingReconcileLoop）在约 2 分
+                        // 钟内复查收尾：落库摘待定，超时才
+                        // 回滚 + 提示。
+                        Self.registerQQPendingDelete(song: song)
+                        return
+                    }
+                    // v65（任务一追加②）：Add 三拍未中同
+                    // 样转待定——不抛错、不回滚：待定收藏
+                    // 已在写被接受时登记，保持在列交慢收
+                    // 敛确认或超时收尾。
+                    return
                 }
             }
         case .qishui:
@@ -2707,14 +3102,32 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     private func qqFavoriteMembership(
         session: MusicSession, song: Song
     ) async -> Bool? {
+        guard let songs = await qqFreshDissSongs(session: session)
+        else { return nil }
+        return qqIsMember(song, in: songs)
+    }
+
+    /// v65（任务一）：绕缓存 DissInfo 现拉快照——
+    /// qqFavoriteMembership 与待定删除对账循环共用（循环
+    /// 每轮只拉一次、判全部待定条目）。拉不到 / 空集 /
+    /// 缺 encryptUin → nil（未知）。
+    private func qqFreshDissSongs(
+        session: MusicSession
+    ) async -> [Song]? {
         guard let encryptUin = session.qqEncryptUin,
               !encryptUin.isEmpty else { return nil }
         let fresh = await Self.$bypassResponseCache.withValue(true) {
             await qqLikedSongsViaDissFresh(session: session)
         }
         guard !fresh.songs.isEmpty else { return nil }
+        return fresh.songs
+    }
+
+    /// 双键成员判定：Song.id（mid）或数字 id 任一命中即
+    /// 在收藏内（与 qqFavoriteMembership 原口径一致）。
+    private func qqIsMember(_ song: Song, in songs: [Song]) -> Bool {
         let numericText = song.qqNumericId.map(String.init)
-        return fresh.songs.contains { candidate in
+        return songs.contains { candidate in
             if candidate.id == song.id { return true }
             if let numericText,
                candidate.qqNumericId.map(String.init) == numericText {
@@ -2734,10 +3147,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         case flipped, unchanged, unknown
     }
 
+    /// v65（任务一追加②）：startedAt 非空时，翻转回带自
+    /// 该时刻起的落库用时（「落库用时≈Xs」探针用）。
     private func qqVerifyFavoriteOutcome(
         session: MusicSession, song: Song, target: Bool,
-        delays: [UInt64]
-    ) async -> QQVerifyOutcome {
+        delays: [UInt64], startedAt: Date? = nil
+    ) async -> (outcome: QQVerifyOutcome, elapsed: TimeInterval?) {
         var sawDefinite = false
         for delay in delays {
             try? await Task.sleep(nanoseconds: delay)
@@ -2745,9 +3160,13 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 session: session, song: song
             ) else { continue }
             sawDefinite = true
-            if membership == target { return .flipped }
+            if membership == target {
+                return (.flipped, startedAt.map {
+                    Date().timeIntervalSince($0)
+                })
+            }
         }
-        return sawDefinite ? .unchanged : .unknown
+        return (sawDefinite ? .unchanged : .unknown, nil)
     }
 
     /// v60（任务一）：QQ 写重试前的凭证刷新——从入参会话出发：
