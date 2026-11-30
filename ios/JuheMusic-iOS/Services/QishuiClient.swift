@@ -489,6 +489,21 @@ final class QishuiClient: ObservableObject {
     /// 而与官方 App 不一致 = 缺的歌不在歌单系统里。
     private var playlistSelfCount: Int?
     private var playlistSelfUpdated: String?
+    /// v63（任务一）：喜欢歌单详情首页响应里服务端自报计数
+    /// 的全量转储——playlist 的 base_info / stats /
+    /// resource_cnt 与详情顶层、playlist 顶层的数值型键逐个
+    /// 「k=v」记下（整段截 120 字）。v51 起的自报只认一张候
+    /// 选键表、首中即停（track_count 类），真实计数字段名若
+    /// 不在表里就整段缺席；本转储不认表、见数值就记，官方
+    /// 8 首与详情 7 条之间到底哪边在撒谎，看自报总数定论。
+    private var playlistSelfCountDump: String = ""
+    /// v63（任务一）：喜欢详情逐页转储——每页一段「页N[数
+    /// M 标题…]」（实体数 + 本页解析出曲目的前 5 标题各截
+    /// 6 字），has_more 说谎（假却给了游标、实际翻到后页）
+    /// 时段尾注「has假但有页2」。likedPlaylistSongs 写、
+    /// likedSongs 拼（口径同 playlistPageProbe：主单/胜出
+    /// 者为准，快照恢复覆盖候选与并集调用的值）。
+    private var playlistPagesDetail: String = ""
     /// v52：喜欢歌单详情首页响应里的 ID 全集数组（track_ids
     /// 类，likedPlaylistSongs 首页抓）：不可用曲目会被服务端
     /// 从 media_entities 里剔除但 ID 常留在全集里——ID 集与
@@ -1342,7 +1357,9 @@ extension QishuiClient {
                 trackIDSource: playlistTrackIDSource,
                 idCompleted: playlistIDCompleted,
                 detailKeys: playlistDetailKeys,
-                pageProbe: playlistPageProbe
+                pageProbe: playlistPageProbe,
+                countDump: playlistSelfCountDump,
+                pagesDetail: playlistPagesDetail
             )
             var winner: (playlist: QishuiPlaylist, songs: [Song],
                          ctHits: Int, ctTotal: Int)?
@@ -1384,6 +1401,8 @@ extension QishuiClient {
                 playlistIDCompleted = snapshot.idCompleted
                 playlistDetailKeys = snapshot.detailKeys
                 playlistPageProbe = snapshot.pageProbe
+                playlistSelfCountDump = snapshot.countDump
+                playlistPagesDetail = snapshot.pagesDetail
                 if !alternates.isEmpty {
                     alternateNote = " 候选试\(min(2, alternates.count))无胜"
                 }
@@ -1467,7 +1486,9 @@ extension QishuiClient {
                 pageProbe: playlistPageProbe,
                 entryDump: playlistEntryDump,
                 duplicateTitle: playlistDuplicateTitle,
-                ctNote: createTimePathHitNote
+                ctNote: createTimePathHitNote,
+                countDump: playlistSelfCountDump,
+                pagesDetail: playlistPagesDetail
             )
             func playlistNote(
                 _ playlist: QishuiPlaylist, _ songs: [Song]
@@ -1522,6 +1543,8 @@ extension QishuiClient {
             playlistEntryDump = snapshot.entryDump
             playlistDuplicateTitle = snapshot.duplicateTitle
             createTimePathHitNote = snapshot.ctNote
+            playlistSelfCountDump = snapshot.countDump
+            playlistPagesDetail = snapshot.pagesDetail
             unionReport = " " + unionNotes.joined(separator: " ")
                 + " 并集\(playlistSongs.count)"
         }
@@ -1616,6 +1639,12 @@ extension QishuiClient {
             }
             selfReport += "）"
         }
+        // v63（任务一）：自报计数全量转储段（抓到才拼）——
+        // 与上方候选键表版「自报 N」并读：那边是认出的计数、
+        // 这边是服务端在 base_info/stats/resource_cnt/顶层
+        // 实际给了的全部数值，对照定自报总数到底是多少。
+        let countDumpReport = playlistSelfCountDump.isEmpty
+            ? "" : " 自报[\(playlistSelfCountDump)]"
         // v52：列表级自报（账号歌单条目自带计数）与 ID 全集
         // 对差结果——tracks 按补全前的实拉数计（总数减补回
         // 数），缺口与补回数一眼可读。
@@ -1654,6 +1683,11 @@ extension QishuiClient {
         // 停因）——缺的歌在下一页的话，这里直接见分晓。
         let pageReport = playlistPageProbe.isEmpty
             ? "" : "（\(playlistPageProbe)）"
+        // v63（任务一）：逐页转储段（每页实体数 + 标题，
+        // 整段截 260 字）——游标驱动翻页后每页拉到什么，
+        // 与页探针的计数串并读。
+        let pagesDetailReport = playlistPagesDetail.isEmpty
+            ? "" : " " + String(playlistPagesDetail.prefix(260))
         // v56：mixed 形状段（顶层键 + total 类原值，抓到才拼）。
         let mixedReport = lastMixedShapeProbe.isEmpty
             ? "" : " mixed[\(lastMixedShapeProbe)]"
@@ -1676,7 +1710,9 @@ extension QishuiClient {
         }
         lastCollectionProbe = "探针：\(collectionProbePrefix)"
             + " 歌单 \(playlistSongs.count)\(selfReport)"
-            + "\(listReport)\(idReport)\(pageReport)\(keyReport)"
+            + "\(countDumpReport)"
+            + "\(listReport)\(idReport)\(pageReport)"
+            + "\(pagesDetailReport)\(keyReport)"
             + "\(createTimeReport)"
             + "\(censusReport)\(alternateNote)\(doubleFetchNote)"
             + "\(unionReport)"
@@ -2466,6 +2502,8 @@ extension QishuiClient {
         var unpackFailed = 0
         playlistSelfCount = nil
         playlistSelfUpdated = nil
+        playlistSelfCountDump = ""
+        playlistPagesDetail = ""
         playlistTrackIDs = []
         playlistTrackIDSource = ""
         playlistIDCompleted = 0
@@ -2502,7 +2540,13 @@ extension QishuiClient {
         var entryDumpRejected: [String] = []
         var pageStop = "上限"
         var lastHasMore = false
-        var emptyStreak = 0
+        // v63（任务一）：逐页转储素材 + has_more 说谎标记——
+        // has 假但响应给了非空游标、实际续翻到后页时置位，
+        // 逐页段尾注「has假但有页2」。旧「连续空页 ≥3 停」
+        // 随本版 5 页硬上限退役（游标驱动后空页也计页数、
+        // 烧不到 5 页之外）。
+        var pageSegments: [String] = []
+        var hasFalseButMore = false
         for _ in 0..<500 {
             guard seenCursors.insert(cursor).inserted else {
                 pageStop = "游标环"
@@ -2514,6 +2558,7 @@ extension QishuiClient {
             ], signed: signed, record: record)
             if cursor.isEmpty {
                 capturePlaylistSelfReport(data)
+                capturePlaylistCountDump(data)
                 capturePlaylistTrackIDs(data)
                 // v53：详情顶层键名清单（只键名）入探针素材。
                 // v57：不再截断（v56 设备实证 "play…" 即死于
@@ -2533,7 +2578,6 @@ extension QishuiClient {
             if entries.isEmpty { entries = QishuiJSON.arr(data, "media_list") }
             rawTotal += entries.count
             pageCounts.append(entries.count)
-            emptyStreak = entries.isEmpty ? emptyStreak + 1 : 0
             // v59（任务五）：第一页第一条的 create_time 原始
             // 形态留存（只记一次/轮，likedSongs 拼进探针）。
             if cursor.isEmpty, firstEntryCreateTimeForm.isEmpty,
@@ -2588,6 +2632,9 @@ extension QishuiClient {
                     ctAnyHits += 1
                 }
             }
+            // v63（任务一）：本页解析出的曲目切片（逐页段
+            // 标题用，进解析循环前记基线）。
+            let songsBeforePage = songs.count
             for entry in entries {
                 if let song = Self.songFromCollectionEntry(entry) {
                     songs.append(song)
@@ -2608,6 +2655,16 @@ extension QishuiClient {
                     }
                 }
             }
+            // v63（任务一）：逐页段收尾——实体数用本页原始
+            // 条数、标题用本页解析出曲目的前 5（各截 6 字）。
+            let pageTitles = songs[songsBeforePage...]
+                .prefix(5)
+                .map { String($0.title.prefix(6)) }
+                .joined(separator: ",")
+            pageSegments.append(
+                "页\(pageCounts.count)[数\(entries.count)"
+                + (pageTitles.isEmpty ? "" : " \(pageTitles)")
+                + "]")
             lastCollectionProbe = "探针：\(collectionProbePrefix)"
                 + " 喜欢歌单命中 原始\(rawTotal) 解析\(songs.count)"
                 + (unpackFailed > 0 ? " 解包失败\(unpackFailed)" : "")
@@ -2623,10 +2680,21 @@ extension QishuiClient {
                            "more"]
                 .contains { QishuiJSON.bool(data, $0) }
             lastHasMore = hasMore
-            if !hasMore { pageStop = "has假"; break }
-            if next.isEmpty { pageStop = "next空"; break }
+            // v63（任务一）：翻页改口径——不再只信 has_more：
+            // 只要响应给了非空新游标就续翻，硬上限 5 页。
+            // has 假且无游标仍是正常收尾（停因记 has假、页探
+            // 针不加注）；has 假却有游标 = 服务端自相矛盾，
+            // 照翻并在逐页段尾留「has假但有页2」的注。
+            if next.isEmpty {
+                pageStop = hasMore ? "next空" : "has假"
+                break
+            }
             if next == cursor { pageStop = "next同"; break }
-            if emptyStreak >= 3 { pageStop = "空页"; break }
+            if !hasMore { hasFalseButMore = true }
+            if pageCounts.count >= 5 {
+                pageStop = "页上限"
+                break
+            }
             cursor = next
         }
         // v54：页级探针收尾（整段 ≤40 字）：页数、每页原始
@@ -2639,6 +2707,12 @@ extension QishuiClient {
         playlistPageProbe = "页\(pageCounts.count) \(countsText)"
             + " has末\(lastHasMore ? "真" : "假")"
             + (pageStop == "has假" ? "" : " \(pageStop)")
+        // v63（任务一）：逐页转储收尾——has_more 说了谎（假
+        // 却续翻到后页）时段尾留注，与页探针的 has末 并读：
+        // has末 看最后一页的自报、本注看途中有没有被骗停。
+        playlistPagesDetail = pageSegments.joined(separator: " ")
+            + (hasFalseButMore && pageCounts.count >= 2
+                ? " has假但有页2" : "")
         // v60（任务二）：create_time 路径命中收尾——主路径在
         // 实体层时如实报「ct仅实体层·不用」（那是歌曲创建
         // 时间、非收藏时间）；条目侧报路径与命中数，提取覆
@@ -2724,6 +2798,57 @@ extension QishuiClient {
             }
         }
         return result
+    }
+
+    /// v63（任务一）：服务端自报计数全量转储——不认候选键
+    /// 表（v51 的自报只认 track_count 类键名、首中即停，真
+    /// 字段名不在表里就整段缺席）：遍历详情顶层 / playlist
+    /// 顶层 / 其 base_info / 其 stats / 其 resource_cnt 五
+    /// 处，标量数值（NSNumber 非 Bool，或可解析为整数的串）
+    /// 逐个记「<容器>:<键>=<值>」；resource_cnt 是字典则展
+    /// 开其数值条目、是标量则记 rc=<值>。最多 14 对、整段
+    /// 截 120 字，防异常响应灌爆探针。
+    private func capturePlaylistCountDump(_ data: [String: Any]) {
+        var pairs: [String] = []
+        func numericText(_ value: Any) -> String? {
+            if value is Bool { return nil }
+            if let number = value as? NSNumber {
+                return number.stringValue
+            }
+            if let string = value as? String,
+               Int64(string) != nil {
+                return string
+            }
+            return nil
+        }
+        func collect(_ dict: [String: Any], tag: String) {
+            for key in dict.keys.sorted() {
+                guard pairs.count < 14,
+                      let value = dict[key] else { continue }
+                if let text = numericText(value) {
+                    pairs.append("\(tag):\(key)=\(text)")
+                }
+            }
+        }
+        collect(data, tag: "顶")
+        let playlist = QishuiJSON.obj(data, "playlist")
+        if !playlist.isEmpty {
+            collect(playlist, tag: "pl")
+            let base = QishuiJSON.obj(playlist, "base_info")
+            if !base.isEmpty { collect(base, tag: "bi") }
+            let stats = QishuiJSON.obj(playlist, "stats")
+            if !stats.isEmpty { collect(stats, tag: "st") }
+            if let rc = playlist["resource_cnt"] {
+                if let rcDict = rc as? [String: Any] {
+                    collect(rcDict, tag: "rc")
+                } else if let text = numericText(rc),
+                          pairs.count < 14 {
+                    pairs.append("rc=\(text)")
+                }
+            }
+        }
+        playlistSelfCountDump = String(
+            pairs.joined(separator: ",").prefix(120))
     }
 
     /// v51：从歌单详情首页响应里抓服务端自报——容器按
