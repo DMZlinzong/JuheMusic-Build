@@ -79,6 +79,12 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
     /// 取消收藏时除 track id 外再按它补发一发（见 QishuiClient
     /// .setCollected）。非歌单来源为 nil；旧数据解码为 nil。
     var qishuiMediaID: String? = nil
+    /// v66：汽水歌单条目原样收录的 type 字面（条目/media/track_entity
+    /// 里 media_type/mediaType/type 的字符串原值；解析喜欢歌单时顺
+    /// 手留下）。现行值应为 "track"；若某条目不是这个字面，取消收藏
+    /// 第 4 发按它原样重发（见 QishuiClient.setCollected 接力）。
+    /// 非歌单来源 / 旧数据解码为 nil。
+    var qishuiEntryType: String? = nil
     /// v35（ITEM K）：显示用来源覆盖标签（如「网易云盘」）——云盘歌
     /// 本体仍是网易源（取址走网易正路），只在合并列表里把来源标成
     /// 网易云盘。nil 时按 source.displayName 显示。
