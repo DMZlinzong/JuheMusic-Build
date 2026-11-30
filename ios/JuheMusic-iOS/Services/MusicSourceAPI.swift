@@ -96,6 +96,21 @@ struct SourceConfiguration {
     )
 }
 
+/// v59：单槽喜欢取数的收敛对账信息——homeFeed / likedOnlyFeed
+/// 回带给 RecommendationsService 驱动收敛重试（任务一）：
+/// fetched = 本次该槽实拉条数（网易为 liked 本体、不含云盘）；
+/// authority = 权威计数（QQ 网页口服务端总数 totalsong / 网易
+/// 喜欢歌单 trackCount；汽水列表计数会滞后于官方 App、不可靠，
+/// 恒 nil，汽水收敛改看 idHash 连续两次相同）；idHash = 该槽
+/// ID 集短哈希（序无关，排序后拼接再哈希）；at = 取数完成时刻
+/// （调用方按取数起点过滤，只认本程写下的状态）。
+struct LikedSlotStatus {
+    var fetched: Int
+    var authority: Int?
+    var idHash: String
+    var at: Date
+}
+
 /// 音源协议：搜索、取播放地址、取歌词、取推荐。
 /// 实现（DefaultMusicSourceAPI）只依赖 URLSession，不依赖任何私有 SDK。
 protocol MusicSourceAPI {
@@ -125,7 +140,8 @@ protocol MusicSourceAPI {
         qqSession: MusicSession?, neteaseSession: MusicSession?,
         qishuiSession: MusicSession?,
         onLiked: ((RecommendationSection, [String]) -> Void)?
-    ) async -> (sections: [RecommendationSection], diagnostic: String)
+    ) async -> (sections: [RecommendationSection], diagnostic: String,
+                slotStatus: [String: LikedSlotStatus])
     /// v43（ITEM W2）：前台重验专用——只拉三平台喜欢槽，组装新的
     /// 「收藏歌曲」分区（云盘不重拉，调用方传上次快照并入网易列）；
     /// 任一已登录槽失败且无上次好数据时 anySuccess=false。
@@ -138,7 +154,8 @@ protocol MusicSourceAPI {
         qishuiSession: MusicSession?, cloudSongs: [Song],
         onlySlot: String?, carried: [String: [Song]]
     ) async -> (section: RecommendationSection,
-                likedDiagnostics: [String], anySuccess: Bool)
+                likedDiagnostics: [String], anySuccess: Bool,
+                slotStatus: [String: LikedSlotStatus])
     /// v56：三槽收藏指纹（前台快轮询专用）——每槽一次便宜调用，
     /// 指纹串只判等/不等（QQ 网页口第一窗的总数+头部 ID 序 /
     /// 网易我喜欢歌单 trackCount+updateTime / 汽水喜欢歌单详情
@@ -171,7 +188,8 @@ extension MusicSourceAPI {
     func homeFeed(
         qqSession: MusicSession?, neteaseSession: MusicSession?,
         qishuiSession: MusicSession?
-    ) async -> (sections: [RecommendationSection], diagnostic: String) {
+    ) async -> (sections: [RecommendationSection], diagnostic: String,
+                slotStatus: [String: LikedSlotStatus]) {
         await homeFeed(
             qqSession: qqSession, neteaseSession: neteaseSession,
             qishuiSession: qishuiSession, onLiked: nil
@@ -183,7 +201,8 @@ extension MusicSourceAPI {
         qqSession: MusicSession?, neteaseSession: MusicSession?,
         qishuiSession: MusicSession?, cloudSongs: [Song]
     ) async -> (section: RecommendationSection,
-                likedDiagnostics: [String], anySuccess: Bool) {
+                likedDiagnostics: [String], anySuccess: Bool,
+                slotStatus: [String: LikedSlotStatus]) {
         await likedOnlyFeed(
             qqSession: qqSession, neteaseSession: neteaseSession,
             qishuiSession: qishuiSession, cloudSongs: cloudSongs,
@@ -226,6 +245,55 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         songs: [Song], diagnostic: String
     )?
     private static let qqDissCacheTTL: TimeInterval = 60
+
+    /// v59：收敛对账状态——三喜欢槽函数各自只写自己槽键（与
+    /// qqCompletionCache / QishuiClient.lastCollectionProbe 同
+    /// 模式），homeFeed / likedOnlyFeed 在本程取数完成后按
+    /// at >= 本程起点过滤回带（见 slotStatusSnapshot）。
+    private var lastLikedSlotStatus: [String: LikedSlotStatus] = [:]
+    /// v59：QQ 网页口最近一次服务端总数（qqLikedSongs 本体在
+    /// 拿到 web 结果处写，外壳据此组装对账 authority）。
+    private var lastQQAuthority: Int?
+    /// v59：网易喜欢歌单最近一次 trackCount（neteaseLibrary
+    /// 本体在拿到歌单列表处写，likelist 胜出时同样有效）。
+    private var lastNEAuthority: Int?
+    /// v59：DissInfo 最近一次现拉的 ID 全集快照（交集裁剪用，
+    /// qqLikedSongsViaDissFresh 收尾写）：complete = 实拉条数
+    /// == 服务端自报 total（拉齐才有资格当裁剪基准）；total
+    /// 一并留存供诊断判读。缓存外壳回缓存份时不写本快照——
+    /// 快照的 fetchedAt 始终是真实现拉时刻，裁剪新鲜度按它算。
+    private var lastDissSet: (
+        ids: Set<String>, total: Int?, complete: Bool, fetchedAt: Date
+    )?
+    /// v59（任务五）：DissInfo 最近一次现拉的第一条条目顶层
+    /// 键名（只键名）——QQ 两口键名全表与网页口首键对照，
+    /// 定论 Diss 条目有没有收藏时间字段。
+    private var lastDissFirstKeys: String = ""
+
+    /// v59：ID 集短哈希（序无关）——收敛对账与汽水「ID 集连
+    /// 续两次相同」判据用；排序后拼接再走 FNV 短哈希，条数
+    /// 一并入串防空集与单集撞哈希。
+    static func idSetHash(_ songs: [Song]) -> String {
+        let joined = songs.map { $0.id }.sorted()
+            .joined(separator: ",")
+        return QishuiClient.shortHash(joined) + "·\(songs.count)"
+    }
+
+    /// v59：按取数起点过滤收敛状态——只回带本程（since 之后）
+    /// 真正写下的槽，防 onlySlot 单槽刷新把上程他槽的旧状态
+    /// 误报成本程对账。
+    private func slotStatusSnapshot(
+        since start: Date, slots: [String]
+    ) -> [String: LikedSlotStatus] {
+        var out: [String: LikedSlotStatus] = [:]
+        for slot in slots {
+            if let status = lastLikedSlotStatus[slot],
+               status.at >= start {
+                out[slot] = status
+            }
+        }
+        return out
+    }
 
     /// v36（ITEM P2/P3）：API 专用会话——此前用 URLSession.shared，
     /// 其 timeoutIntervalForResource 是默认 7 天，单个请求只有
@@ -271,6 +339,14 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 绑）+ homeFeed 三喜欢槽（仅绑本开关，全量加载的喜欢取
     /// 数同样要破缓存；bypass 的绑定范围维持 v46 不动）。
     @TaskLocal static var bustServerCache = false
+
+    /// v59：手动强制刷新绑定期 DissInfo 禁用 60 秒短缓存的
+    /// 开关（TaskLocal）——RecommendationsService.load 在
+    /// syncSource == "手动" 时把 homeFeed 调用包在本绑定里：
+    /// 交集裁剪（任务四）的基准集必须是本程现拉的，手动路
+    /// 绝不许拿一分钟前的 Diss 快照裁人。自动路不绑、缓存
+    /// 照旧（裁剪另有 <15 秒新鲜度闸兜底）。
+    @TaskLocal static var forceFreshDiss = false
 
     /// v47：破缓存参数值——每发请求构造时现算，逐发不同。
     static var juheBustTimestamp: String {
@@ -1175,7 +1251,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         qqSession: MusicSession?, neteaseSession: MusicSession?,
         qishuiSession: MusicSession?,
         onLiked: ((RecommendationSection, [String]) -> Void)? = nil
-    ) async -> (sections: [RecommendationSection], diagnostic: String) {
+    ) async -> (sections: [RecommendationSection], diagnostic: String,
+                slotStatus: [String: LikedSlotStatus]) {
+        // v59：本程起点——收尾按它过滤收敛状态（slotStatusSnapshot）。
+        let fetchStart = Date()
         // v36（ITEM P2）：编排重做。旧版 8 个请求全串行（总时长 =
         // 各项之和）且整链挂在同一个任务里：触发方（.task /
         // .refreshable / sessions 变更通知）一取消，链上每一发后续
@@ -1225,9 +1304,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 }
                 group.addTask {
                     let r = await Self.homeAttempt(
-                        { let x = await Self.$bustServerCache
+                        { let x = await Self.$bypassResponseCache
                               .withValue(true) {
-                                  await self.qqLikedSongs(session: qqSession)
+                                  await Self.$bustServerCache
+                                      .withValue(true) {
+                                          await self.qqLikedSongs(session: qqSession)
+                                      }
                               }
                           return (x.songs, x.diagnostic) },
                         isFailed: { songs, diag in
@@ -1263,9 +1345,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 }
                 group.addTask {
                     let r = await Self.homeAttempt(
-                        { let x = await Self.$bustServerCache
+                        { let x = await Self.$bypassResponseCache
                               .withValue(true) {
-                                  await self.neteaseLibrary(session: neteaseSession)
+                                  await Self.$bustServerCache
+                                      .withValue(true) {
+                                          await self.neteaseLibrary(session: neteaseSession)
+                                      }
                               }
                           return ((x.likedSongs, x.likedDiagnostic,
                                    x.collectedItems, x.collectedDiagnostic),
@@ -1294,9 +1379,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             if let qishuiSession {
                 group.addTask {
                     let r = await Self.homeAttempt(
-                        { let x = await Self.$bustServerCache
+                        { let x = await Self.$bypassResponseCache
                               .withValue(true) {
-                                  await self.qishuiLikedSongs(session: qishuiSession)
+                                  await Self.$bustServerCache
+                                      .withValue(true) {
+                                          await self.qishuiLikedSongs(session: qishuiSession)
+                                      }
                               }
                           return (x.songs, x.diagnostic) },
                         isFailed: { songs, diag in
@@ -1468,7 +1556,13 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             RecommendationSection(title: "推荐歌单", items: playlistItems),
             likedAssembled.section,
         ]
-        return (sections, diagnostics.joined(separator: "；"))
+        // v59：回带本程三喜欢槽的收敛对账（没会话的槽不入表）。
+        var statusSlots: [String] = []
+        if qqSession != nil { statusSlots.append("qq") }
+        if neteaseSession != nil { statusSlots.append("ne") }
+        if qishuiSession != nil { statusSlots.append("qs") }
+        return (sections, diagnostics.joined(separator: "；"),
+                slotStatusSnapshot(since: fetchStart, slots: statusSlots))
     }
 
     /// v57：收藏分区组装（homeFeed 先行回调与最终组装共用）——
@@ -1592,7 +1686,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             diagnostics[idx] += Self.favoriteTimeCoverage(qqLikedList)
         }
         if let idx = neLikedDiagIndex, diagnostics.indices.contains(idx) {
-            diagnostics[idx] += Self.favoriteTimeCoverage(neLikedList)
+            diagnostics[idx] += Self.neteaseTimeCoverage(neLikedList)
         }
         if let idx = qsLikedDiagIndex, diagnostics.indices.contains(idx) {
             diagnostics[idx] += Self.favoriteTimeCoverage(qsLikedList)
@@ -1624,7 +1718,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         qishuiSession: MusicSession?, cloudSongs: [Song],
         onlySlot: String? = nil, carried: [String: [Song]] = [:]
     ) async -> (section: RecommendationSection,
-                likedDiagnostics: [String], anySuccess: Bool) {
+                likedDiagnostics: [String], anySuccess: Bool,
+                slotStatus: [String: LikedSlotStatus]) {
+        // v59：本程起点——收尾按它过滤收敛状态（只认本程真拉
+        // 过的槽；carried 槽不入表）。
+        let fetchStart = Date()
         let accountKey = RecommendationsService.accountKey(
             qq: qqSession, netease: neteaseSession, qishui: qishuiSession
         )
@@ -1789,7 +1887,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             diagnostics[idx] += Self.favoriteTimeCoverage(qqLikedList)
         }
         if let idx = neLikedDiagIndex, diagnostics.indices.contains(idx) {
-            diagnostics[idx] += Self.favoriteTimeCoverage(neLikedList)
+            diagnostics[idx] += Self.neteaseTimeCoverage(neLikedList)
         }
         if let idx = qsLikedDiagIndex, diagnostics.indices.contains(idx) {
             diagnostics[idx] += Self.favoriteTimeCoverage(qsLikedList)
@@ -1800,7 +1898,18 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         )
         let anySession = qqSession != nil || neteaseSession != nil
             || qishuiSession != nil
-        return (section, diagnostics, anySession && !anyHole)
+        // v59：回带本程收敛对账——全量模式三槽都拉过、按会话
+        // 入表；单槽模式只入被拉的那一槽。
+        var statusSlots: [String] = []
+        if let onlySlot {
+            statusSlots = [onlySlot]
+        } else {
+            if qqSession != nil { statusSlots.append("qq") }
+            if neteaseSession != nil { statusSlots.append("ne") }
+            if qishuiSession != nil { statusSlots.append("qs") }
+        }
+        return (section, diagnostics, anySession && !anyHole,
+                slotStatusSnapshot(since: fetchStart, slots: statusSlots))
     }
 
     /// v58（任务二审计）：「 时戳x/y」——该平台列表里带合法
@@ -1810,6 +1919,24 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         guard !list.isEmpty else { return "" }
         let timed = list.filter { ($0.favoriteTime ?? 0) > 0 }.count
         return " 时戳\(timed)/\(list.count)"
+    }
+
+    /// v59（任务五）：网易覆盖率拆开写——喜欢与云盘是两个时间
+    /// 来源（喜欢靠歌单详情 trackIds.at 回填、云盘靠 addTime），
+    /// 混成一个 x/979 读不出喜欢到底填上没有。拆分口径 =
+    /// sourceLabel：云盘行带「网易云盘」标签、喜欢行无标签。
+    private static func neteaseTimeCoverage(_ combined: [Song]) -> String {
+        guard !combined.isEmpty else { return "" }
+        let liked = combined.filter { $0.sourceLabel == nil }
+        let cloud = combined.filter { $0.sourceLabel != nil }
+        let likedTimed = liked.filter {
+            ($0.favoriteTime ?? 0) > 0
+        }.count
+        let cloudTimed = cloud.filter {
+            ($0.favoriteTime ?? 0) > 0
+        }.count
+        return " 时戳 喜欢\(likedTimed)/\(liked.count)"
+            + " 云盘\(cloudTimed)/\(cloud.count)"
     }
 
     /// v28：三平台收藏按收藏时间交错合并（对标安卓 FavoriteTime 的
@@ -1984,10 +2111,19 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             let songs = try await QishuiClient.shared.likedSongs(
                 record: QishuiRecord(session: session)
             )
+            // v59：汽水收敛对账——authority 恒 nil（列表计数
+            // 滞后于官方 App、不可靠，12:31 设备实证），收敛
+            // 只看 idHash 连续两次相同（见 Recommendations
+            // Service 的汽水长收敛）。
+            lastLikedSlotStatus["qs"] = LikedSlotStatus(
+                fetched: songs.count, authority: nil,
+                idHash: Self.idSetHash(songs), at: Date()
+            )
             let probe = QishuiClient.shared.lastCollectionProbe
             return (songs, "我喜欢成功：\(songs.count) 首"
                 + (probe.isEmpty ? "" : "（\(probe)）")
-                + uncollectSuffix)
+                + uncollectSuffix
+                + (Self.bypassResponseCache ? " 绕缓存✓" : ""))
         } catch {
             let probe = QishuiClient.shared.lastCollectionProbe
             return ([], Self.qishuiFailureDiagnostic(error, area: "我喜欢")
@@ -2179,7 +2315,24 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     }
 
     /// 拉一个推荐歌单的全部歌曲（点开推荐歌单时调用）。
+    /// v59（任务二）：整个详情取数包进绕缓存绑定——QQ（perform）
+    /// / 网易（neteaseEAPIJSON）/ 汽水（QishuiClient.http）三路
+    /// 执行点都认 bypassResponseCache，一处绑定三路生效；与
+    /// 喜欢槽同口径，歌单详情不再吃本地/远端缓存的旧响应。
     func playlistSongs(
+        ref: PlaylistRef, qqSession: MusicSession?, neteaseSession: MusicSession?,
+        qishuiSession: MusicSession?
+    ) async -> [Song] {
+        await Self.$bypassResponseCache.withValue(true) {
+            await playlistSongsImpl(
+                ref: ref, qqSession: qqSession,
+                neteaseSession: neteaseSession,
+                qishuiSession: qishuiSession
+            )
+        }
+    }
+
+    private func playlistSongsImpl(
         ref: PlaylistRef, qqSession: MusicSession?, neteaseSession: MusicSession?,
         qishuiSession: MusicSession?
     ) async -> [Song] {
@@ -2260,6 +2413,19 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     private func neteaseEAPIPlaylistSongs(
         id: String, session: MusicSession?
     ) async -> [Song]? {
+        await neteaseEAPIPlaylistDetail(id: id, session: session)?.songs
+    }
+
+    /// v59（任务五）：歌单详情连 trackIds 一起拿——v6 详情响应
+    /// 的 playlist.trackIds 是 [{id, at}] 全量入单清单（at =
+    /// 该曲被加入歌单的时刻、毫秒），tracks 曲目对象本身不带
+    /// 逐曲时间，此前整份丢弃、网易喜欢时间恒空。回带
+    /// trackTimes（id → at 原值）与 note（无 trackIds / 无 at
+    /// 时如实记因，供 neteaseLibrary 拼进诊断定论）。
+    private func neteaseEAPIPlaylistDetail(
+        id: String, session: MusicSession?
+    ) async -> (songs: [Song], trackTimes: [String: Int64],
+                note: String)? {
         guard let json = await neteaseEAPIJSON(
             apiPath: "/api/v6/playlist/detail",
             payload: ["id": id, "n": 100000, "s": 8],
@@ -2269,7 +2435,50 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
            let tracks = playlist["tracks"] as? [[String: Any]] else {
             return nil
         }
-        return tracks.compactMap { Song(from: $0, source: .netease) }
+        let songs = tracks.compactMap {
+            Song(from: $0, source: .netease)
+        }
+        guard let trackIds = playlist["trackIds"] as? [[String: Any]],
+              !trackIds.isEmpty else {
+            return (songs, [:], "trackIds无at")
+        }
+        var times: [String: Int64] = [:]
+        for element in trackIds {
+            var idText: String?
+            if let number = element["id"] as? NSNumber {
+                idText = number.stringValue
+            } else if let text = element["id"] as? String {
+                idText = text
+            }
+            guard let idText,
+                  let validated = Self.validatedFavoriteMillis(
+                      element["at"]
+                  ) else { continue }
+            times[idText] = validated
+        }
+        return (songs, times,
+                times.isEmpty ? "trackIds无at" : "")
+    }
+
+    /// v59：收藏时间原值合法性校验（毫秒口径）——NSNumber /
+    /// 数字字符串都认，秒级自动 ×1000，合法窗口
+    /// [2000-01-01, 明天]（与 Song.extractFavoriteTime 同窗）；
+    /// 不合法返回 nil。Int64 转换全程走 Double 中转防溢出。
+    static func validatedFavoriteMillis(_ raw: Any?) -> Int64? {
+        guard let raw else { return nil }
+        let value: Double?
+        if let number = raw as? NSNumber {
+            value = number.doubleValue
+        } else if let text = raw as? String {
+            value = Double(text)
+        } else { value = nil }
+        guard var v = value, v > 0 else { return nil }
+        if v >= 946_684_800, v < 4_102_444_801 { v *= 1000 }
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        guard v >= 946_684_800_000, v <= nowMs + 86_400_000 else {
+            return nil
+        }
+        return Int64(v)
     }
 
     /// QQ 推荐歌单（安卓 recommendedPlaylists 原样）：cgi
@@ -2620,13 +2829,44 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 成功即用它并在诊断标注「likelist N」；失败/空才回退歌单
     /// 路（标注「歌单回退 N」）。likelist 独立于歌单列表请求——
     /// 歌单列表挂了而 likelist 通时，我喜欢仍可发布。
+    /// v59：neteaseLibrary 外壳——本体收尾后记收敛对账（实拉
+    /// liked 条数 / 歌单列表 trackCount 权威 / ID 集哈希），并
+    /// 给喜欢诊断行拼「绕缓存✓」（本程绑了绕缓存 TaskLocal
+    /// 才拼，设备截图可证喜欢请求确实没走缓存）。
     private func neteaseLibrary(
+        session: MusicSession
+    ) async -> (likedSongs: [Song], likedDiagnostic: String,
+                collectedItems: [RecommendationItem], collectedDiagnostic: String) {
+        let result = await neteaseLibraryImpl(session: session)
+        lastLikedSlotStatus["ne"] = LikedSlotStatus(
+            fetched: result.likedSongs.count,
+            authority: lastNEAuthority,
+            idHash: Self.idSetHash(result.likedSongs),
+            at: Date()
+        )
+        var diagnostic = result.likedDiagnostic
+        if Self.bypassResponseCache {
+            diagnostic += " 绕缓存✓"
+        }
+        return (result.likedSongs, diagnostic,
+                result.collectedItems, result.collectedDiagnostic)
+    }
+
+    private func neteaseLibraryImpl(
         session: MusicSession
     ) async -> (likedSongs: [Song], likedDiagnostic: String,
                 collectedItems: [RecommendationItem], collectedDiagnostic: String) {
         let likelist = await neteaseLikedViaLikelist(session: session)
         let likelistSongs = likelist.songs
         let (playlists, listFailure) = await neteaseUserPlaylists(session: session)
+        // v59：喜欢歌单 trackCount = 网易收敛权威计数（与指纹
+        // 同源）；列表没拿到即置 nil——别让上一程的旧权威配
+        // 本程的实拉数误判未收敛。
+        if let playlists {
+            lastNEAuthority = (playlists.first?["trackCount"] as? Int)
+        } else {
+            lastNEAuthority = nil
+        }
         guard let playlists else {
             if let likelistSongs {
                 return (likelistSongs,
@@ -2667,15 +2907,39 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             return ([], "我喜欢失败：未取到用户歌单（会话可能已失效）",
                     collected, collectedDiagnostic)
         }
-        guard let songs = await neteaseEAPIPlaylistSongs(
+        guard let detail = await neteaseEAPIPlaylistDetail(
             id: playlistID, session: session
         ) else {
             return ([], "我喜欢失败：歌单详情未返回数据"
                     + "；likelist \(likelist.reason)",
                     collected, collectedDiagnostic)
         }
+        // v59（任务五）：trackIds.at 回填逐曲收藏时间——只填
+        // 本身没时间的（曲目对象若自带合法时间以它为准）；
+        // 回填数与无 at 的如实结论都进诊断，配合组装层拆分
+        // 覆盖率「时戳 喜欢a/957 云盘b/22」定论。
+        var songs = detail.songs
+        var filled = 0
+        if !detail.trackTimes.isEmpty {
+            songs = songs.map { song in
+                guard song.favoriteTime == nil,
+                      let at = detail.trackTimes[song.id]
+                else { return song }
+                var timed = song
+                timed.favoriteTime = at
+                filled += 1
+                return timed
+            }
+        }
+        var note = ""
+        if !detail.note.isEmpty {
+            note = "；" + detail.note
+        } else if filled > 0 {
+            note = "；trackIds回填 \(filled)"
+        }
         return (songs, "我喜欢成功：\(songs.count) 首（歌单回退 "
-                + "\(songs.count)；likelist \(likelist.reason)）",
+                + "\(songs.count)；likelist \(likelist.reason)）"
+                + note,
                 collected, collectedDiagnostic)
     }
 
@@ -2711,6 +2975,62 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return (songs, "每日推荐成功：\(songs.count) 首（歌单 \(dissid)）")
     }
 
+    /// v59：qqLikedSongs 外壳——本体（qqLikedSongsImpl）之上
+    /// 做三件事：① 交集裁剪（任务四，删除加速）；② 收敛对账
+    /// 记账（任务一）；③ 诊断拼「绕缓存✓」与 Diss 首条键名
+    /// 探针（任务二/五）。
+    private func qqLikedSongs(
+        session: MusicSession
+    ) async -> (songs: [Song], diagnostic: String) {
+        let result = await qqLikedSongsImpl(session: session)
+        var songs = result.songs
+        var diagnostic = result.diagnostic
+        // ① 交集裁剪：DissInfo 本程全量拉齐（实拉条数 == 其
+        // 自报 total）才有资格当基准集；新鲜度——手动路靠
+        // forceFreshDiss 保现拉、自动路只认 15 秒内拉的快照。
+        // 剔除带一道保护：上次已发布里没有的歌不裁（刚在原
+        // 平台新增、Diss 尚未物化的新歌，保住「新增约 3 秒
+        // 到达」）；只裁「上次在册、本次 Diss 已无」的——
+        // 正是取消后在网页口残留、拖住对齐的那批（权衡见
+        // V59-NOTES）。
+        if let diss = lastDissSet, diss.complete,
+           Self.forceFreshDiss
+               || Date().timeIntervalSince(diss.fetchedAt) < 15 {
+            let previous = Set(
+                (homeLastGood.qqLiked ?? []).map { $0.id }
+            )
+            let before = songs.count
+            songs = songs.filter { song in
+                if diss.ids.contains(song.id) { return true }
+                if let numeric = song.qqNumericId,
+                   diss.ids.contains(String(numeric)) {
+                    return true
+                }
+                return !previous.contains(song.id)
+            }
+            let removed = before - songs.count
+            if removed > 0 || before > 0 {
+                diagnostic += " 交集剔\(removed)"
+            }
+        }
+        // ② 收敛对账（authority = 网页口服务端总数）。
+        lastLikedSlotStatus["qq"] = LikedSlotStatus(
+            fetched: songs.count,
+            authority: lastQQAuthority,
+            idHash: Self.idSetHash(songs),
+            at: Date()
+        )
+        // ③ 探针：绕缓存标记 + Diss 首条条目键名（任务五）。
+        if Self.bypassResponseCache {
+            diagnostic += " 绕缓存✓"
+        }
+        if !lastDissFirstKeys.isEmpty {
+            diagnostic += " Diss首键："
+                + String(lastDissFirstKeys.prefix(120))
+        }
+        return (songs, diagnostic)
+    }
+
     /// 我喜欢（v49 分发）：先走网页端 fav 资产口强一致源
     /// （qqLikedSongsViaWebAsset），成功即用它并在诊断标注
     /// 「网页口 K」；失败/空才整条回退 DissInfo 歌单路
@@ -2733,10 +3053,13 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 字样；v56 不再假设同序：DissInfo 全量与发布集做差集
     /// 追加，尾补探针每个出口恒打（补入数/差集空/未触发
     /// 原因）。验收：手动刷新后发布总数 == 服务端总数。
-    private func qqLikedSongs(
+    private func qqLikedSongsImpl(
         session: MusicSession
     ) async -> (songs: [Song], diagnostic: String) {
         let web = await qqLikedSongsViaWebAsset(session: session)
+        // v59：网页口服务端总数 = QQ 收敛权威（外壳记账用；
+        // 拿不到即 nil，本程不对账）。
+        lastQQAuthority = web.serverTotal
         // v56：尾补（差集版，取代 v54 的按序丢前段——v54 在
         // 设备上未生效且页脚无「尾补」字样：触发条件苛刻、
         // 未触发时不留任何字样，无从判读）：拉全 DissInfo
@@ -3272,11 +3595,14 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         if let firstTimeKeys {
             probe += " 时键：" + String(firstTimeKeys.prefix(24))
         }
+        // v59（任务五）：首条条目全部顶层键名恒打（截断 160）
+        // ——QQ 网页口有没有收藏时间字段，看键名全表定论
+        //（v58 只在解析 0 时打 30 字，定不了论）。
+        if let firstEntryKeys {
+            probe += " 首键："
+                + String(firstEntryKeys.prefix(160))
+        }
         if collected.isEmpty {
-            if let firstEntryKeys {
-                probe += " 首条键："
-                    + String(firstEntryKeys.prefix(30))
-            }
             return (nil, ids, probe, rawTotal, serverTotal, times)
         }
         // v53：已知总数未拉满——不整档作废、也不拿截断列
@@ -3390,6 +3716,29 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 if time != 0 { return time }
             }
         }
+        // v59（任务五）：全表语义扫描——候选键表之外，任何键
+        // 名含 time/date/collect/add/fav 的字段也试提取（命中
+        // 值同样过合法窗口校验）；刻意排除含 creat 的键（曲
+        // 目创建时间不是用户收藏时间，同 v58 口径）。网页口
+        // 与 DissInfo 两路共用本函数，一并覆盖。
+        for dict in qqAssetCandidates(entry) {
+            for key in dict.keys {
+                let lowered = key.lowercased()
+                guard lowered.contains("time")
+                    || lowered.contains("date")
+                    || lowered.contains("collect")
+                    || lowered.contains("add")
+                    || lowered.contains("fav"),
+                      !lowered.contains("creat"),
+                      !qqTimeCandidateKeys.contains(key),
+                      let raw = dict[key]
+                else { continue }
+                let time = Song.extractFavoriteTime(
+                    from: [["collect_time": raw]]
+                )
+                if time != 0 { return time }
+            }
+        }
         return 0
     }
 
@@ -3457,7 +3806,9 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     private func qqLikedSongsViaDiss(
         session: MusicSession
     ) async -> (songs: [Song], diagnostic: String) {
-        if let cache = qqDissCache,
+        // v59（任务四）：手动强制刷新绑定期禁读缓存——交集
+        // 裁剪的基准必须是本程现拉（拉完照常回写缓存）。
+        if !Self.forceFreshDiss, let cache = qqDissCache,
            cache.accountID == session.accountID,
            !cache.songs.isEmpty,
            Date().timeIntervalSince(cache.fetchedAt)
@@ -3526,6 +3877,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 session: session
             )
             guard let data = result.data else {
+                // v59：本程 Diss 没拉齐——交集裁剪基准作废
+                //（complete=false），别让上一程的完整快照冒充
+                // 本程基准（外壳另有 15 秒新鲜度闸，此为双保险）。
+                lastDissSet = (ids: [], total: nil, complete: false,
+                               fetchedAt: Date())
                 if collected.isEmpty {
                     return ([], "我喜欢失败：\(result.failure ?? "未知原因")")
                 }
@@ -3547,6 +3903,14 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             // 语义，与安卓一致，不按实收递增）；续页看服务端
             // hasmore，不拿解析后条数比页长。
             let rawCount = (data["songlist"] as? [[String: Any]])?.count ?? 0
+            // v59（任务五）：第一页第一条条目的顶层键名留存
+            //（外壳拼进诊断，与网页口首键对照定论时间字段）。
+            if begin == 0,
+               let firstEntry = (data["songlist"]
+                   as? [[String: Any]])?.first {
+                lastDissFirstKeys = firstEntry.keys.sorted()
+                    .joined(separator: ",")
+            }
             let page = Self.qqSongs(fromDissData: data)
             parsedTotal += page.count
             // v39（ITEM S2）：成段重叠裁剪——最长连续对齐的重叠 k。
@@ -3589,6 +3953,20 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         // v40（ITEM Q2）：扩为三段计数——原始 R（分页收集）→ 解析 P
         //（成 Song、裁剪前）→ 裁剪 T，出口 N = P − T；第三段
         //「分区 S 首」由 homeFeed 组装后追加到本条诊断。
+        // v59（任务四）：交集裁剪基准快照——complete 只认实拉
+        // 条数与服务端自报 total 恰好相等（v38 注：计数器可与
+        // 实数差 1，差 1 即判未拉齐、不裁，宁漏裁不误裁）。
+        var dissIDs = Set(collected.map { $0.id })
+        for song in collected {
+            if let numeric = song.qqNumericId {
+                dissIDs.insert(String(numeric))
+            }
+        }
+        lastDissSet = (
+            ids: dissIDs, total: total,
+            complete: total != nil && collected.count == total,
+            fetchedAt: Date()
+        )
         if let total {
             return (collected, "我喜欢成功：已拉 \(collected.count)"
                 + "（原始 \(rawCollected) 条，解析 \(parsedTotal) 首，"
