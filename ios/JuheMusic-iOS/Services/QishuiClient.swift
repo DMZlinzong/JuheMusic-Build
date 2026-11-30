@@ -489,6 +489,13 @@ final class QishuiClient: ObservableObject {
     /// 而与官方 App 不一致 = 缺的歌不在歌单系统里。
     private var playlistSelfCount: Int?
     private var playlistSelfUpdated: String?
+    /// v52：喜欢歌单详情首页响应里的 ID 全集数组（track_ids
+    /// 类，likedPlaylistSongs 首页抓）：不可用曲目会被服务端
+    /// 从 media_entities 里剔除但 ID 常留在全集里——ID 集与
+    /// 实拉 tracks 对差即可定位「歌在册、条目被剔」型缺歌。
+    /// playlistIDCompleted = 对差后经 /media/mget/ 补回的数。
+    private var playlistTrackIDs: [String] = []
+    private var playlistIDCompleted: Int = 0
     /// v43（ITEM W1）：最近一次取消收藏实际发了什么（只记发数与
     /// 第二发的 key 类型，不记任何 id 值）。由 setCollected 写、
     /// MusicSourceAPI.qishuiLikedSongs 读后清空并拼进首页诊断行，
@@ -1231,8 +1238,26 @@ extension QishuiClient {
             }
             selfReport += "）"
         }
+        // v52：列表级自报（账号歌单条目自带计数）与 ID 全集
+        // 对差结果——tracks 按补全前的实拉数计（总数减补回
+        // 数），缺口与补回数一眼可读。
+        var listReport = ""
+        if liked.trackCount > 0 {
+            listReport = "（列表报 \(liked.trackCount)）"
+        }
+        var idReport = ""
+        if !playlistTrackIDs.isEmpty {
+            let tracks = playlistSongs.count - playlistIDCompleted
+            idReport = "（ID集 \(playlistTrackIDs.count)"
+                + "/tracks \(tracks)"
+            if playlistIDCompleted > 0 {
+                idReport += " ID补全 +\(playlistIDCompleted)"
+            }
+            idReport += "）"
+        }
         lastCollectionProbe = "探针：\(collectionProbePrefix)"
             + " 歌单 \(playlistSongs.count)\(selfReport)"
+            + "\(listReport)\(idReport)"
             + " / 收藏集 \(collected.count)\(variantProbe)"
             + " / 合并 \(merged.count)\(collectedNote)"
         return merged
@@ -1422,13 +1447,18 @@ extension QishuiClient {
         var unpackFailed = 0
         playlistSelfCount = nil
         playlistSelfUpdated = nil
+        playlistTrackIDs = []
+        playlistIDCompleted = 0
         for _ in 0..<500 {
             guard seenCursors.insert(cursor).inserted else { break }
             let data = try await platform(path: "/playlist/detail/", body: [
                 "playlist_id": playlistID, "owner_id": ownerID,
                 "count": 100, "cursor": cursor, "type": 1,
             ], signed: signed, record: record)
-            if cursor.isEmpty { capturePlaylistSelfReport(data) }
+            if cursor.isEmpty {
+                capturePlaylistSelfReport(data)
+                capturePlaylistTrackIDs(data)
+            }
             var entries = QishuiJSON.arr(data, "media_entities")
             if entries.isEmpty { entries = QishuiJSON.arr(data, "media_list") }
             if entries.isEmpty { break }
@@ -1449,7 +1479,37 @@ extension QishuiClient {
             cursor = next
         }
         var seen: Set<String> = []
-        return songs.filter { seen.insert($0.id).inserted }
+        var result = songs.filter { seen.insert($0.id).inserted }
+        // v52：ID 全集对差补全——ID 集比实拉多时，缺的多半
+        // 是被服务端从条目里剔掉的不可用曲目（ID 还在册）：
+        // 缺失 ID 逐个走既有曲目详情路（trackEntity，
+        // /media/mget/，与本歌单同 signed 路）解析补回，
+        // 追加到歌单结果尾部；补不到只少补、不抛错（上限
+        // 100 发，防 ID 集命名空间对不上时空转）。
+        if playlistTrackIDs.count > result.count {
+            var have: Set<String> = []
+            for song in result {
+                have.insert(song.id)
+                if let mediaID = song.qishuiMediaID {
+                    have.insert(mediaID)
+                }
+            }
+            var attempts = 0
+            for id in playlistTrackIDs where !have.contains(id) {
+                if attempts >= 100 { break }
+                attempts += 1
+                guard let entity = try? await trackEntity(
+                    id: id, record: record, signed: signed
+                ) else { continue }
+                if let song = Self.songFromCollectionEntry(entity),
+                   !have.contains(song.id) {
+                    have.insert(song.id)
+                    result.append(song)
+                    playlistIDCompleted += 1
+                }
+            }
+        }
+        return result
     }
 
     /// v51：从歌单详情首页响应里抓服务端自报——容器按
@@ -1499,6 +1559,57 @@ extension QishuiClient {
                 if !text.isEmpty {
                     playlistSelfUpdated = text
                     break updateSearch
+                }
+            }
+        }
+    }
+
+    /// v52：从歌单详情首页响应里抓 ID 全集数组——容器同
+    /// capturePlaylistSelfReport 的四处（data / data.playlist
+    /// / 其 base_info / data.base_info），按键 [track_ids/
+    /// trackIds/track_id_list/media_ids/mediaIds/song_ids/
+    /// ids] 找数组：元素认 NSNumber / 数字串 / 对象取 id，
+    /// 过 isValidQishuiTrackID（1–30 位纯数字）校验、保序
+    /// 去重；第一个能提出非空集的（容器×键）组合胜出。
+    /// 抓不到留空，探针不拼 ID 集段。
+    private func capturePlaylistTrackIDs(_ data: [String: Any]) {
+        var containers: [[String: Any]] = [data]
+        let playlist = QishuiJSON.obj(data, "playlist")
+        if !playlist.isEmpty {
+            containers.append(playlist)
+            let base = QishuiJSON.obj(playlist, "base_info")
+            if !base.isEmpty { containers.append(base) }
+        }
+        let base = QishuiJSON.obj(data, "base_info")
+        if !base.isEmpty { containers.append(base) }
+        let keys = ["track_ids", "trackIds", "track_id_list",
+                    "media_ids", "mediaIds", "song_ids", "ids"]
+        for container in containers {
+            for key in keys {
+                guard let raw = container[key] as? [Any]
+                else { continue }
+                var out: [String] = []
+                var seen: Set<String> = []
+                for element in raw {
+                    let value: String?
+                    if let number = element as? NSNumber {
+                        value = number.stringValue
+                    } else if let text = element as? String {
+                        value = text
+                    } else if let object = element
+                        as? [String: Any] {
+                        let idText = QishuiJSON.str(object, "id")
+                        value = idText.isEmpty ? nil : idText
+                    } else { value = nil }
+                    if let value,
+                       Self.isValidQishuiTrackID(value),
+                       seen.insert(value).inserted {
+                        out.append(value)
+                    }
+                }
+                if !out.isEmpty {
+                    playlistTrackIDs = out
+                    return
                 }
             }
         }
@@ -1585,6 +1696,9 @@ extension QishuiClient {
         /// v42：base_info.type（安卓 likedSongs 据此找喜欢歌单：
         /// type == 1）。
         var type: Int64 = 0
+        /// v52：base_info 自带的计数字段（列表级自报，进探针
+        /// 与详情自报互证；0 = 响应没给）。
+        var trackCount: Int64 = 0
     }
 
     /// 我的歌单（/me/playlist/，签名）：歌单接口保留在客户端
@@ -1620,11 +1734,27 @@ extension QishuiClient {
                 var id = QishuiJSON.str(base, "id")
                 if id.isEmpty { id = QishuiJSON.str(holder, "id") }
                 guard !id.isEmpty else { continue }
+                // v52：列表级自报计数（base_info 计数键首中
+                // 即记，>0 才算；holder 层兜底再找一遍）。
+                var trackCount: Int64 = 0
+                for source in [base, holder] {
+                    for key in ["track_count", "trackCount",
+                                "total_num", "song_count",
+                                "media_count"] {
+                        let value = QishuiJSON.num(source, key)
+                        if value > 0 {
+                            trackCount = value
+                            break
+                        }
+                    }
+                    if trackCount > 0 { break }
+                }
                 playlists.append(QishuiPlaylist(
                     id: id,
                     name: QishuiJSON.str(base, "name"),
                     ownerID: QishuiJSON.str(base, "owner_id"),
-                    type: QishuiJSON.num(base, "type")
+                    type: QishuiJSON.num(base, "type"),
+                    trackCount: trackCount
                 ))
             }
             let next = QishuiJSON.str(data, "next_cursor")
