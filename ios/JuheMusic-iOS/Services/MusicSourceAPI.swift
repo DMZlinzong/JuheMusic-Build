@@ -3143,13 +3143,19 @@ enum SourceEndpoints {
     /// 网页端 g_tk 标准算法：hash33(musickey)——5381 起，逐字
     /// hash += (hash << 5) + code，结果 & 0x7fffffff；会话里
     /// 没有 musickey 时退歌词口实证的无登录值 5381。
+    /// v50：累加改 UInt64 溢出运算（&+ / &<<）。原 Int64 普通
+    /// 算术约第 11 个字符即溢出、Swift 直接运行时 trap（进程
+    /// 死、do/catch 拦不住），qm_keyst 60–120 字符 → v49 首
+    /// 载构造网页口第一发请求必崩（CRASH-AUDIT #1）。位级语
+    /// 义与原式逐位一致：不溢出区间结果全等，溢出后按 2^64
+    /// 回绕延续同一递推，末尾掩码不变（验算例见 V50-NOTES）。
     private static func qqGTk(from session: MusicSession) -> String {
         guard let key = qqMusicKey(from: session), !key.isEmpty else {
             return "5381"
         }
-        var hash: Int64 = 5381
+        var hash: UInt64 = 5381
         for scalar in key.unicodeScalars {
-            hash += (hash << 5) + Int64(scalar.value)
+            hash = hash &+ ((hash &<< 5) &+ UInt64(scalar.value))
         }
         return String(hash & 0x7fffffff)
     }
