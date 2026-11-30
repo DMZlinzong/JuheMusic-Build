@@ -2311,7 +2311,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// like}（code==200 为成）；QQ musicu PlaylistDetailWrite 的
     /// AddSonglist/DelSonglist（dirId=201 我喜欢歌单，v_songInfo
     /// [{songId 数字, songType}]；v62 起 QQ 写走安卓写路传输、
-    /// 判据改写后复查状态翻转，回包码只作进复查的门票）；
+    /// 判据改写后复查状态翻转，回包码只作进复查的门票；v64 起
+    /// Del 歌单路两试未变再走 SongFavWrite/CancelFavSong 兜底）；
     /// 汽水 /media/collect/ collect_action 1/0（platform 的 err
     /// 判错即成败）。任一失败抛 SourceError 带真实原因，调用方
     /// （播放页爱心）据此回滚乐观状态并提示。
@@ -2376,7 +2377,9 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             // v63（任务二②）：写参按 type 值现构——首试用歌
             // 的存值（nil 按 0），Del 复查未变时换另一个 type
             // 值再发一次（见下方换 type 段），两发共用同一构
-            // 造，差异只有 songType 本身。
+            // 造，差异只有 songType 本身。v64（任务一）：两发
+            // 仍未变再走第三级 SongFavWrite/CancelFavSong 兜
+            // 底（见复查段前的 songFavDeleteFallback）。
             let storedType = song.qqSongType ?? 0
             func makeWriteParam(_ typeValue: Int) -> [String: Any] {
                 [
@@ -2440,15 +2443,23 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             // v63（任务二②）：试次改自增计数——首试 1、回包
             // 不可接受的刷新重试 2、Del 换 type 再试顺延，
             // 账上顺序即实际发写顺序。
+            // v64（任务一）：writeAttempt 泛化——module /
+            // method 可换（默认歌单路 PlaylistDetailWrite +
+            // writeMethod），每试必带「路=」标：歌单存值 /
+            // 歌单换type<值> / SongFav① / SongFav②，截图按
+            // 路逐级判读哪级回包说了什么、哪级把状态翻了。
             var writeAttemptCount = 0
             func writeAttempt(
                 _ session: MusicSession, param: [String: Any],
-                typeText: String
+                typeText: String, route: String,
+                module: String =
+                    "music.musicasset.PlaylistDetailWrite",
+                method: String? = nil
             ) async -> (data: [String: Any]?, failure: String?) {
                 writeAttemptCount += 1
                 let outcome = await qqAndroidWriteCall(
-                    module: "music.musicasset.PlaylistDetailWrite",
-                    method: writeMethod, param: param,
+                    module: module,
+                    method: method ?? writeMethod, param: param,
                     session: session
                 )
                 let attemptCode = (outcome.data?["retCode"] as? Int)
@@ -2457,6 +2468,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 Self.recordQQWriteParamProbe(
                     "QQ写参 \(writeOpText) \(writeTitleText)"
                     + " id=\(numericId) type=\(typeText)"
+                    + " 路=\(route)"
                     + " 试\(writeAttemptCount)"
                     + " code=\(attemptCode ?? -1)"
                     + " \(writeResponseSummary(outcome.data))")
@@ -2478,7 +2490,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             // 凭证状态。
             var acceptedSession = session
             var result = await writeAttempt(
-                session, param: writeParam, typeText: writeTypeText)
+                session, param: writeParam, typeText: writeTypeText,
+                route: "歌单存值")
             if !writeAccepted(result) {
                 // v60（任务一）：v59 设备实证 v40 重试仍不够——
                 // 用户在聚合内取消 QQ 收藏第一次必败（服务端
@@ -2501,7 +2514,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 try? await Task.sleep(nanoseconds: 800_000_000)
                 result = await writeAttempt(
                     refreshed, param: writeParam,
-                    typeText: writeTypeText)
+                    typeText: writeTypeText, route: "歌单存值")
                 if writeAccepted(result) {
                     acceptedSession = refreshed
                     Self.recordQQWriteProbe("QQ写 重试后成")
@@ -2524,6 +2537,76 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                         + (result.failure
                             ?? "服务端 retCode=\(retCode ?? -1)")]
                 ))
+            }
+            // v64（任务一）：Del 第三级兜底（仅取消收藏用，
+            // 下方 .unchanged 分支在歌单路两试尽后调用）——
+            // 改走收藏库自己的写模块 music.musicasset
+            // .SongFavWrite / CancelFavSong：安卓客户端只有
+            // SongFavRead 读状态、没有这条写路，但专辑侧有
+            // 平行的 AlbumFavWrite/CancelFavAlbum（外查实
+            // 证），且「我喜欢」是收藏库视图、Add 能穿透而
+            // 歌单 Del 不落库，Del 须落到收藏库本体才有戏。
+            // 参数候选依次两形、每形恰一次：① v_songInfo
+            // [{songId, songType=存值}]；② 仅当①回包属模块
+            // / 方法 / 参数类错误（未过 writeAccepted 口径
+            // ——模块码非 0 且不在可接受集、或无回包）才试
+            // v_songId [songId]。每形被接受后静置 1.2s 复
+            // 查：翻转记「SongFav<形>后成」成；未知按防误伤
+            // 口径信回包成；确定未变即本级败（①被接受但未
+            // 变不续②——②只治参数形错误，不治已接受的
+            // 写）。写传输沿用 v62 安卓写路与被接受那发的
+            // 会话。
+            func songFavDeleteFallback() async -> Bool {
+                let form1: [String: Any] = [
+                    "v_songInfo": [[
+                        "songId": numericId,
+                        "songType": storedType,
+                    ]],
+                ]
+                let first = await writeAttempt(
+                    acceptedSession, param: form1,
+                    typeText: String(storedType), route: "SongFav①",
+                    module: "music.musicasset.SongFavWrite",
+                    method: "CancelFavSong"
+                )
+                if writeAccepted(first) {
+                    let outcome = await qqVerifyFavoriteOutcome(
+                        session: session, song: song,
+                        target: collected,
+                        delays: [1_200_000_000]
+                    )
+                    if outcome == .flipped {
+                        Self.recordQQVerifyConclusion("SongFav①后成")
+                        return true
+                    }
+                    if outcome == .unknown {
+                        Self.recordQQVerifyConclusion("写后复查 未知")
+                        return true
+                    }
+                    return false
+                }
+                let form2: [String: Any] = ["v_songId": [numericId]]
+                let second = await writeAttempt(
+                    acceptedSession, param: form2,
+                    typeText: "无", route: "SongFav②",
+                    module: "music.musicasset.SongFavWrite",
+                    method: "CancelFavSong"
+                )
+                guard writeAccepted(second) else { return false }
+                let outcome2 = await qqVerifyFavoriteOutcome(
+                    session: session, song: song,
+                    target: collected,
+                    delays: [1_200_000_000]
+                )
+                if outcome2 == .flipped {
+                    Self.recordQQVerifyConclusion("SongFav②后成")
+                    return true
+                }
+                if outcome2 == .unknown {
+                    Self.recordQQVerifyConclusion("写后复查 未知")
+                    return true
+                }
+                return false
             }
             // v62（任务二）：回包可接受 ≠ 成功——静置后复查
             // 状态，翻转到目标态才算成；两次复查都没翻转判
@@ -2554,7 +2637,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                     let swapResult = await writeAttempt(
                         acceptedSession,
                         param: makeWriteParam(altType),
-                        typeText: String(altType)
+                        typeText: String(altType),
+                        route: "歌单换type\(altType)"
                     )
                     if writeAccepted(swapResult) {
                         let swapOutcome =
@@ -2572,6 +2656,15 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                                 "写后复查 未知")
                             resolvedBySwap = true
                         }
+                    }
+                    // v64（任务一）：歌单路两试（存值 + 换
+                    // type）都未翻转 → 第三级 SongFavWrite
+                    // 兜底（函数定义在复查段前）。它内部逐
+                    // 形发写 + 复查、成功时已自记结论，这里
+                    // 只收布尔结论。
+                    if !resolvedBySwap {
+                        resolvedBySwap =
+                            await songFavDeleteFallback()
                     }
                 }
                 if !resolvedBySwap {
@@ -3730,8 +3823,14 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             // 做差集，明写未触发原因，不留空白。
             diagnostic += "；尾补 未触发：网页口无发布集"
         }
-        lastQQBaseOrderText = Self.qqOrderTitles(fallback.songs)
-        return (fallback.songs, diagnostic)
+        // v64（任务二）：纯回退路整表是 DissInfo 解析的歌，
+        // 此前完全不经身份表——出口过一次可信覆盖（表有值
+        // 定值、无值保留 Diss 值），与补全/对齐两路同口径。
+        let fallbackSongs = qqFillSongTypes(
+            fallback.songs, types: web.types
+        )
+        lastQQBaseOrderText = Self.qqOrderTitles(fallbackSongs)
+        return (fallbackSongs, diagnostic)
     }
 
     /// v51：按 mid 批量补全 QQ 歌曲详情——musicu
@@ -4248,15 +4347,19 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         // Song 解析留下的 qqSongType 为 nil、写请求只能发
         // songType 0；安卓写路的 songType 取歌 JSON 自身
         // type（恒在位），Del 按 (songId, songType) 匹配既
-        // 有记录，type 缺位即 2001 的头号嫌疑。歌身上已有
-        // type 的不覆盖（内层真值优先）。
-        if var song = parsed, song.qqSongType == nil {
-            if let type = entry["songtype"] as? Int {
-                song.qqSongType = type
-                return song
-            }
-            if let text = entry["songtype"] as? String,
-               let type = Int(text) {
+        // 有记录，type 缺位即 2001 的头号嫌疑。
+        // v64（任务二）：定值纪律改口径——包裹 songtype 在
+        // 场即定值、覆盖内层解析值（v61 的「内层优先」废
+        // 止）。依据 = 15:03 受控实验：《晴天》Add 以
+        // type=0 落库（复查已变、总数 +1），其后同步回来
+        // 的条目侧值变 1、Del 连试三次空转——收藏记录键
+        // 是 (songId, songType) 二元组，记录自带的包裹
+        // songtype 才是落库口径，内层目录 type 与 Diss 条
+        // 目 type 都不是。包裹缺失时保留内层解析值。
+        if var song = parsed {
+            if let type = (entry["songtype"] as? Int)
+                ?? (entry["songtype"] as? String)
+                    .flatMap({ Int($0) }) {
                 song.qqSongType = type
                 return song
             }
@@ -4347,26 +4450,30 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
 
     /// v61（任务二 a）：按身份表回填 qqSongType——身份口径
     /// 与 qqFillFavoriteTimes 同（Song.id 或数字 id 字符
-    /// 串）；已有 type 的不覆盖。补全缓存里已有同 mid 条目
-    /// 且缺 type 的一并补上：缓存回读的歌同样要带 type 进
-    /// 写路（补全缓存一并带 type）。
+    /// 串）。
+    /// v64（任务二）：回填改「可信覆盖」——身份表（来源 =
+    /// 网页口包裹 songtype，qqAssetParse 定值）有值即定
+    /// 值，覆盖歌曲现值：发布集多条路（差集尾补 / ID 对
+    /// 齐 / 纯回退）的 Song 本体来自 DissInfo 解析，其
+    /// type 与落库口径不一致（晴天 Diss 侧 1、落库 0，
+    /// 15:03 受控实验），v61 的「只填空」让 Diss 值先到
+    /// 先得、可信值永远赢不了。身份表无值时保留现值
+    /// （DissInfo 只填空、不作废）。补全缓存里同 mid 条
+    /// 目同步定值（缓存回读的歌同样带可信 type 进写
+    /// 路），不再只填空。
     private func qqFillSongTypes(
         _ songs: [Song], types: [String: Int]
     ) -> [Song] {
         guard !types.isEmpty else { return songs }
         return songs.map { song in
-            guard song.qqSongType == nil else { return song }
+            let trusted = types[song.id]
+                ?? song.qqNumericId.flatMap { types[String($0)] }
+            guard let trusted else { return song }
             var filled = song
-            if let type = types[song.id] {
-                filled.qqSongType = type
-            } else if let numeric = song.qqNumericId,
-                      let type = types[String(numeric)] {
-                filled.qqSongType = type
-            }
-            if let type = filled.qqSongType,
-               var cached = qqCompletionCache[song.id],
-               cached.qqSongType == nil {
-                cached.qqSongType = type
+            filled.qqSongType = trusted
+            if var cached = qqCompletionCache[song.id],
+               cached.qqSongType != trusted {
+                cached.qqSongType = trusted
                 qqCompletionCache[song.id] = cached
             }
             return filled
