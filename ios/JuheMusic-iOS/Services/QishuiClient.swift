@@ -578,6 +578,12 @@ final class QishuiClient: ObservableObject {
     /// 后立即取走拼进该发探针。静态暂存，不影响任何解析
     /// 与判错逻辑。
     static var lastRawPeek: String = ""
+    /// v70（任务一）：最近一次选中的「我喜欢」歌单 id 原值
+    /// （likedSongs / likedFingerprint / verifyUncollectGone
+    /// 选单成功时写，完整值不截断）。取消接力 v5 的歌单路
+    /// 删除发要带 playlist_id——开放面没有收藏删除口，歌
+    /// 单路是最后候选。从未成功选单时为空串。
+    var lastLikedPlaylistID: String = ""
     /// v66（任务二）：喜欢歌单详情第一条 media_entity 的 id 空间
     /// 转储——全部顶层键名 + 一切名字含 id 的字段（顶层与嵌套
     /// 一层）的值摘要（只记尾 4 位/类型，不记全值）。定版一首
@@ -1360,6 +1366,9 @@ extension QishuiClient {
                 + censusReport
             throw QishuiError.server("未找到汽水音乐喜欢歌单")
         }
+        // v70（任务一）：选中的喜欢单 id 原值存档，供取消
+        // 接力 v5 的歌单路删除发带 playlist_id。
+        lastLikedPlaylistID = liked.id
         // v62（任务三）：create_time 任意条目侧路径命中按轮
         // 累加——主单首拉、胜出候选、并集候选各计一次（双
         // 拉是同一张单的重拉，不重复计），组装时拼「ct命中
@@ -1440,6 +1449,9 @@ extension QishuiClient {
             if let winner {
                 playlistSongs = winner.songs
                 usedLiked = winner.playlist
+                // v70（任务一）：实际发布用的是胜出候选，
+                // 存档 id 同步改记胜出单。
+                lastLikedPlaylistID = winner.playlist.id
                 alternateNote = " 改用#"
                     + Self.shortHash(winner.playlist.id)
             } else {
@@ -2330,6 +2342,9 @@ extension QishuiClient {
         guard let playlists,
               let liked = Self.pickLikedPlaylist(from: playlists)
         else { return nil }
+        // v70（任务一）：指纹路选单同口径存档喜欢单 id
+        //（轮询高频，正好替 setCollected 保持新鲜）。
+        lastLikedPlaylistID = liked.id
         let body: [String: Any] = [
             "playlist_id": liked.id, "owner_id": liked.ownerID,
             "count": 100, "cursor": "", "type": 1,
@@ -3533,6 +3548,20 @@ extension QishuiClient {
     /// 两发的回包到底是网关错误页、空包还是异形成功包；
     /// ③ mget 探针失败留因（错误文案前 40 字）。收藏路仍
     /// 单发同形一字未改。
+    /// v70（任务一/二）：v69 定版——/delete 两发的原话全是
+    /// HTTP200 长 3635 的「抖音开放平台」首页 HTML：网关对
+    /// 白名单外 path 一律回门户页，这两个原生删除端点在开
+    /// 放面不存在。原生合同还剩「歌单路」一条候选（普通歌
+    /// 单删歌 /me/playlist/media/delete{playlist_id,media}；
+    /// 喜欢单在原生被特判回收藏路，但开放面没有收藏删除
+    /// 口，歌单路是最后的候选）。本版：① 拉喜欢时把选中
+    /// 的 type==1 单 id 原值存进 lastLikedPlaylistID；② 取
+    /// 消接力改 v5——第 1 发 /me/playlist/media/delete 带
+    /// playlist_id（单 id 为空跳过并记明）、第 2 发
+    /// /playlist/media/delete/ 同 body、第 3 发 /media/
+    /// delete/、第 4 发现行 action=0 兜底；判据机械：回
+    /// HTML=端点不存在、回 JSON=进入业务层。RawPeek/
+    /// mget 留因/探针粘性全保留；收藏路仍单发同形一字未改。
     func setCollected(
         song: Song, collected: Bool, record: QishuiRecord
     ) async throws {
@@ -3552,6 +3581,9 @@ extension QishuiClient {
         // v67（任务四）：mget 只读探针结论（取消开打前查一
         // 次），probeText 拼在尾段。
         var mgetNote = ""
+        // v70（任务二）：歌单路删除发用的喜欢单 id 记账
+        //（尾 6 位或「单id无」），probeText 拼在尾段。
+        var playlistNote = ""
         // v67（任务一）：条目 media_id 的实值——挂载值优先，
         // 否则 qishuiId 本体即是它（解析口径：qishuiId 取自
         // media_id，挂载只在不同值时另存）；track 实体 id 为
@@ -3577,7 +3609,7 @@ extension QishuiClient {
             id: String, kind: String, type: String = "track",
             extra: [String: Any] = [:], boolAction: Bool = false,
             path: String = "/media/collect/", bareBody: Bool = false,
-            withScene: Bool = false
+            withScene: Bool = false, playlistID: String = ""
         ) async throws -> [String: Any] {
             kinds.append(kind)
             var body: [String: Any]
@@ -3588,6 +3620,12 @@ extension QishuiClient {
                 // v69（任务二）：删集 scene 变体——开放面或需
                 // 与收藏同形 body，裸 body 基础上只补 scene。
                 if withScene { body["scene"] = "" }
+                // v70（任务二）：歌单路删除形——裸 body 基
+                // 础上补 playlist_id（非空才补，默认参下所
+                // 有既有调用请求体逐字不变）。
+                if !playlistID.isEmpty {
+                    body["playlist_id"] = playlistID
+                }
             } else {
                 body = [
                     "media": [["id": id, "type": type]],
@@ -3630,6 +3668,10 @@ extension QishuiClient {
             if !mgetNote.isEmpty {
                 text += " " + mgetNote
             }
+            // v70（任务二）：喜欢单 id 记账尾段。
+            if !playlistNote.isEmpty {
+                text += " " + playlistNote
+            }
             // v66（任务一）：上限 240 → 500（接力多发 + 回包
             // 全文摘要要装得下）。
             // v67：再放宽到 700（回显段 + 消变新记法 + mget
@@ -3639,29 +3681,32 @@ extension QishuiClient {
             return text.count > 1200
                 ? String(text.prefix(1200)) + "…" : text
         }
-        // v69（任务二）：取消接力 v4 单发——在 v3 基础上加
-        // 原始回包取证：发前清 lastRawPeek 暂存；该发抛错
-        // 时**立即**把暂存取走存本地（复查自身也会发请求，
-        // 晚了会被覆写），拼进本发探针作「原话[…]」。其余
-        // 口径同 v3：回包 err 只记账、抛错 catch 记账绝不
-        // 冒泡、静置 1.2 秒复查、逐发记「消变N 用<简称>
-        // err=… 回显尾… 复查变/未变/未知」；返回 true =
-        // 歌已消失停。抛错次数由 shotThrows 累计、末错存
-        // lastShotError，四发全抛错才由调用方按失败收尾。
+        // v70（任务二）：取消接力 v5 单发——v69 的 v4 全部
+        // 取证口径原样保留（发前清 lastRawPeek 暂存、抛错
+        // 立即取走拼本发探针「原话[…]」、回包 err 只记账、
+        // 抛错 catch 记账绝不冒泡、静置 1.2 秒复查、逐发
+        // 记「消变N 用<简称> err=… 回显尾… 复查变/未变/
+        // 未知」；返回 true = 歌已消失停），只改弹药：歌
+        // 单路两发经 playlistID 把喜欢单 id 塞进 body。
+        // 抛错次数由 shotThrows 累计、实发数由 shotsFired
+        // 累计（第 1 发可能因单 id 为空被跳过），末错存
+        // lastShotError，实发全抛错才由调用方按失败收尾。
         // id 恒用 media_id；复查按全部已知 id 集判成员。
         var shotThrows = 0
+        var shotsFired = 0
         var lastShotError: Error?
-        func relayShotV4(
+        func relayShotV5(
             seq: Int, path: String, kind: String,
-            bareBody: Bool, withScene: Bool = false
+            bareBody: Bool, playlistID: String = ""
         ) async -> Bool {
+            shotsFired += 1
             Self.lastRawPeek = ""
             var data: [String: Any]?
             var peek = ""
             do {
                 data = try await sendOne(
                     id: mediaIDValue, kind: kind, path: path,
-                    bareBody: bareBody, withScene: withScene)
+                    bareBody: bareBody, playlistID: playlistID)
             } catch {
                 shotThrows += 1
                 lastShotError = error
@@ -3734,37 +3779,52 @@ extension QishuiClient {
                     + String(error.localizedDescription.prefix(40))
                     + "]"
             }
-            // v69（任务二）：端点接力四发。v68 设备实证：
-            // 删集/删media 两发都抛「数据格式有误」——回包
-            // 根本不是 JSON、被解析层扔掉，原话未留；本版
-            // 每发带原话取证（见 relayShotV4），并在删集后
-            // 补一发带 scene 的同 path 变体（开放面或需与
-            // 收藏同形 body）。第 1 发删集裸 body、第 2 发
-            // 删集 scene、第 3 发删media、第 4 发现行
-            // action=0 兜底；任一发复查变即停。
-            var stopped = await relayShotV4(
-                seq: 1, path: "/me/collection/media/delete",
-                kind: "删集", bareBody: true)
-            if !stopped {
-                stopped = await relayShotV4(
-                    seq: 2, path: "/me/collection/media/delete",
-                    kind: "删集scene", bareBody: true,
-                    withScene: true)
+            // v70（任务二）：歌单路接力四发。v69 定版：收
+            // 藏命名空间的 /delete 两端点在开放面不存在
+            //（网关回门户 HTML）；原生合同还剩歌单路——普
+            // 通歌单删歌端点带 playlist_id。喜欢单 id 取
+            // 本轮存档（任务一），探针记尾 6 位备查。第 1
+            // 发 /me/playlist/media/delete 带 playlist_id
+            //（单 id 为空跳过并记明）、第 2 发 /playlist/
+            // media/delete/ 同 body（单 id 为空时 body 无
+            // playlist_id、只验端点存亡）、第 3 发
+            // /media/delete/、第 4 发现行 action=0 兜底；
+            // 任一发复查变即停，判据：回 HTML=不存在、回
+            // JSON=进入业务层（原话取证见 relayShotV5）。
+            let likedID = lastLikedPlaylistID
+            playlistNote = likedID.isEmpty
+                ? "单id无"
+                : "单尾\(likedID.suffix(6))"
+            var stopped = false
+            if likedID.isEmpty {
+                shotNotes.append("消变1 跳过 单id无")
+            } else {
+                stopped = await relayShotV5(
+                    seq: 1, path: "/me/playlist/media/delete",
+                    kind: "删单", bareBody: true,
+                    playlistID: likedID)
             }
             if !stopped {
-                stopped = await relayShotV4(
-                    seq: 3, path: "/media/collect/delete/",
-                    kind: "删media", bareBody: true)
+                stopped = await relayShotV5(
+                    seq: 2, path: "/playlist/media/delete/",
+                    kind: "删单2", bareBody: true,
+                    playlistID: likedID)
             }
             if !stopped {
-                _ = await relayShotV4(
+                stopped = await relayShotV5(
+                    seq: 3, path: "/media/delete/",
+                    kind: "删媒", bareBody: true)
+            }
+            if !stopped {
+                _ = await relayShotV5(
                     seq: 4, path: "/media/collect/",
                     kind: "旧action0", bareBody: false)
             }
-            // 四发全抛错才按失败收尾（外层 catch 记探针后原
-            // 样抛出，favInstant 对账/提示语义不变）；任一
-            // 发被服务器受理——哪怕没删掉——都不冒泡失败。
-            if shotThrows >= 4, let shotError = lastShotError {
+            // 实发全抛错才按失败收尾（外层 catch 记探针后
+            // 原样抛出，favInstant 对账/提示语义不变）；任
+            // 一发被服务器受理——哪怕没删掉——都不冒泡失败。
+            if shotsFired > 0, shotThrows >= shotsFired,
+               let shotError = lastShotError {
                 throw shotError
             }
             lastUncollectProbe = probeText()
@@ -3883,6 +3943,8 @@ extension QishuiClient {
                     guard let liked = Self.pickLikedPlaylist(
                         from: playlists
                     ) else { return }
+                    // v70（任务一）：复查路选单同口径存档。
+                    lastLikedPlaylistID = liked.id
                     do {
                         pulled = try await likedPlaylistSongs(
                             playlistID: liked.id,
