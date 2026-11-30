@@ -780,6 +780,82 @@ final class QishuiClient: ObservableObject {
         setPassportLoggedIn(false)
     }
 
+    /// v74：官网页登录（QishuiWebLoginView 内嵌
+    /// music.douyin.com 官方页）收割到的候选 Cookie 验证
+    /// 保存——字典拼串后先拿候选真发一发原生拉，只判信
+    /// 封（2xx + 可解析 + 顶层/data 层 error_code /
+    /// err_no / status_code 全 0，与 nativeLikedSongs 的
+    /// 业务 err 判读同口径；不要求拉到 ≥1 首，空喜欢集
+    /// 的真账号也算认）。验证通才调 savePassportCookie
+    /// 落 Keychain 同键并记探针「网页登录[验证通]」；
+    /// 未通只记「网页登录[未认]」——已存的 passport
+    /// Cookie 一概不覆盖。空串/无会话键直接 false。
+    func acceptWebLoginCookies(
+        _ cookies: [String: String]
+    ) async -> Bool {
+        let hasSession = Self.passportSessionKeys.contains {
+            !(cookies[$0] ?? "").isEmpty
+        }
+        let candidate = cookies
+            .filter { !$0.value.isEmpty }
+            .map { "\($0.key)=\($0.value)" }.sorted()
+            .joined(separator: "; ")
+        guard hasSession, !candidate.isEmpty else { return false }
+        let ok = await nativeEnvelopeValid(cookie: candidate)
+        noteWebLoginProbe(ok: ok)
+        if ok {
+            savePassportCookie(candidate)
+        }
+        return ok
+    }
+
+    /// v74：候选 Cookie 信封验证——与 nativeLikedSongs
+    /// 同一发原生拉请求（同 URL 构造、同 LunaPC 头），
+    /// 只判信封不取歌：网络失败 / 非 2xx / 不可解析 /
+    /// 任一业务 err 非 0 均为未认。
+    private func nativeEnvelopeValid(cookie: String) async -> Bool {
+        guard let url = nativePCURL(
+            path: "/luna/pc/me/collection/mixed") else {
+            return false
+        }
+        let data: Data
+        let response: HTTPURLResponse
+        do {
+            (data, response) = try await passportRawRequest(
+                url: url, method: "GET",
+                headers: [
+                    "User-Agent": "LunaPC/3.5.2(412998333)",
+                    "Cookie": cookie,
+                ])
+        } catch {
+            return false
+        }
+        guard (200..<300).contains(response.statusCode),
+              let root = QishuiJSON.parse(data) else {
+            return false
+        }
+        let dataDict = QishuiJSON.obj(root, "data")
+        for key in ["error_code", "err_no", "status_code"] {
+            let code = QishuiJSON.num(root, key) != 0
+                ? QishuiJSON.num(root, key)
+                : QishuiJSON.num(dataDict, key)
+            if code != 0 { return false }
+        }
+        return true
+    }
+
+    /// v74：网页登录验证结果记进粘性收藏探针尾（随
+    /// lastCollectionProbe 的 didSet 落盘）；同结果连记
+    /// 只留一条，避免自动轮询把探针刷长。
+    private func noteWebLoginProbe(ok: Bool) {
+        let segment = ok ? "网页登录[验证通]" : "网页登录[未认]"
+        if lastCollectionProbe.isEmpty {
+            lastCollectionProbe = segment
+        } else if !lastCollectionProbe.hasSuffix(segment) {
+            lastCollectionProbe += " \(segment)"
+        }
+    }
+
     private func setPassportLoggedIn(_ value: Bool) {
         if Thread.isMainThread {
             passportLoggedIn = value
