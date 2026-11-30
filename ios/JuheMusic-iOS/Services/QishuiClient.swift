@@ -3477,6 +3477,19 @@ extension QishuiClient {
     /// mget 只读探针（用 media_id 查目标歌实体，记首实体
     /// id 尾 + 收藏类键名）。v66 的原型/单id 两发退役。收
     /// 藏路仍单发同形、请求体一字未改；抛错语义不变。
+    /// v68（任务一/二）：v67 设备定版——media_id 与 track
+    /// 实体 id 同值（唯一 id）、整数 action=0 无错接受但不
+    /// 落库、布尔被 err 28001007 拒；id 与 action 形态均已
+    /// 穷尽，问题在端点。外部实证（官方 PC 3.7.0 合同）：
+    /// 取消喜欢是独立端点 POST /me/collection/media/delete、
+    /// body 只有 media（无 scene、无 collect_action）。本版
+    /// 取消改端点接力 v3：第 1 发 /me/collection/media/
+    /// delete、第 2 发 /media/collect/delete/（同族猜测
+    /// 口）、第 3 发现行 /media/collect/ + action=0 兜底；
+    /// 逐发复查、变即停；单发 err/抛错只记探针不中断接
+    /// 力，三发全抛错才按失败收尾。v67 的 id 接力与布尔发
+    /// 退役；收藏路仍单发同形一字未改；mget 探针保留。另
+    /// 探针改粘性（MusicSourceAPI 页脚组装不再读后清）。
     func setCollected(
         song: Song, collected: Bool, record: QishuiRecord
     ) async throws {
@@ -3519,18 +3532,26 @@ extension QishuiClient {
         // data。
         func sendOne(
             id: String, kind: String, type: String = "track",
-            extra: [String: Any] = [:], boolAction: Bool = false
+            extra: [String: Any] = [:], boolAction: Bool = false,
+            path: String = "/media/collect/", bareBody: Bool = false
         ) async throws -> [String: Any] {
             kinds.append(kind)
-            var body: [String: Any] = [
-                "media": [["id": id, "type": type]],
-                "scene": "", "collect_action": action,
-            ]
-            if boolAction { body["collect_action"] = false }
-            for (key, value) in extra { body[key] = value }
+            var body: [String: Any]
+            if bareBody {
+                // v68（任务一）：原生合同的 /delete 形——body
+                // 只有 media，无 scene、无 collect_action。
+                body = ["media": [["id": id, "type": type]]]
+            } else {
+                body = [
+                    "media": [["id": id, "type": type]],
+                    "scene": "", "collect_action": action,
+                ]
+                if boolAction { body["collect_action"] = false }
+                for (key, value) in extra { body[key] = value }
+            }
             do {
                 let data = try await platform(
-                    path: "/media/collect/", body: body,
+                    path: path, body: body,
                     signed: true, record: record
                 )
                 summaries.append(Self.collectResponseSummary(data))
@@ -3569,37 +3590,49 @@ extension QishuiClient {
             return text.count > 700
                 ? String(text.prefix(700)) + "…" : text
         }
-        // v67（任务二）：取消接力 v2 单发——发一发、静置 1.2
-        // 秒等传播、绕缓存现拉喜欢单复查（只读判定），逐发
-        // 记「消变N 用<种>尾… 回显尾… err 复查变/未变/
-        // 未知」；返回 true = 歌已消失，接力到此停。序号由
-        // 调用方按发位传入（跳过的发位也占号，笔记与任务
-        // 书的第 N 发一一对应）。复查按歌的全部已知 id 集
-        // （knownIDs ∪ 本发 id）判成员。
-        func relayShot(
-            seq: Int, id: String, kind: String,
-            type: String = "track",
-            extra: [String: Any] = [:], boolAction: Bool = false
-        ) async throws -> Bool {
-            let data = try await sendOne(
-                id: id, kind: kind, type: type, extra: extra,
-                boolAction: boolAction)
+        // v68（任务一）：取消接力 v3 单发——端点接力。发一
+        // 发（回包 err 只记账；platform 抛错同样 catch 记
+        // 账，绝不冒泡中断接力）、静置 1.2 秒等传播、绕缓存
+        // 现拉喜欢单复查（只读判定），逐发记「消变N 用<端
+        // 点简称> err=… 回显尾… 复查变/未变/未知」；返回
+        // true = 歌已消失，接力到此停。抛错次数由 shotThrows
+        // 累计、末错存 lastShotError，三发全抛错才由调用方
+        // 按失败收尾。id 恒用 media_id（v67 定版：与 track
+        // 实体 id 同值、唯一 id）；复查按全部已知 id 集判
+        // 成员。
+        var shotThrows = 0
+        var lastShotError: Error?
+        func relayShotV3(
+            seq: Int, path: String, kind: String,
+            bareBody: Bool
+        ) async -> Bool {
+            var data: [String: Any]?
+            do {
+                data = try await sendOne(
+                    id: mediaIDValue, kind: kind, path: path,
+                    bareBody: bareBody)
+            } catch {
+                shotThrows += 1
+                lastShotError = error
+            }
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             var ids = knownIDs
-            ids.insert(id)
+            ids.insert(mediaIDValue)
             let verdict = await verifyUncollectGone(
                 ids: ids, record: record
             )
             let gone = verdict == "复查 已变"
             let verdictText = gone ? "复查变"
                 : (verdict == "复查 未变" ? "复查未变" : "复查未知")
+            let errText = data.map {
+                "err=\(Self.collectErrText($0))"
+            } ?? "err=抛错"
             let echoText = lastEcho.map {
                 "回显尾\($0.id.suffix(6))"
             } ?? "回显无"
             shotNotes.append(
-                "消变\(seq) 用\(kind)尾\(id.suffix(4))"
-                + " \(echoText)"
-                + " err=\(Self.collectErrText(data)) \(verdictText)")
+                "消变\(seq) 用\(kind) \(errText)"
+                + " \(echoText) \(verdictText)")
             return gone
         }
         do {
@@ -3641,57 +3674,31 @@ extension QishuiClient {
             } else {
                 mgetNote = "mget[败]"
             }
-            // 第 1 发：track_entity 自身 id（从没试过的那个）；
-            // 与 media_id 同值跳过并记明——同值本身就是结论
-            // （实体 id 与条目 id 本是一值，弹药不在这）。
-            var stopped = false
-            if let entityID = entityIDValue,
-               Self.isValidQishuiTrackID(entityID) {
-                if entityID == mediaIDValue {
-                    shotNotes.append("消变1 同值跳过(track实体=media)")
-                } else {
-                    stopped = try await relayShot(
-                        seq: 1, id: entityID, kind: "track实体")
-                }
-            } else {
-                shotNotes.append("消变1 track实体不可用跳过")
-            }
-            // 第 2 发：media_id（现行路，对照）。
+            // v68（任务一）：端点接力三发。外部实证（官方
+            // PC 合同）取消喜欢没有 collect_action 字段、是
+            // 独立的 /delete 端点；开放面的 /media/collect/
+            // 对 action=0 疑为兼容空转（v67 定版：整数 0 无
+            // 错接受但不落库）。故第 1 发原生删除口、第 2
+            // 发开放面同族 /delete 口、第 3 发现行 action=0
+            // 兜底；任一发复查变即停。
+            var stopped = await relayShotV3(
+                seq: 1, path: "/me/collection/media/delete",
+                kind: "删集", bareBody: true)
             if !stopped {
-                if sentIDs.contains(mediaIDValue) {
-                    shotNotes.append("消变2 同值跳过(已发media)")
-                } else if try await relayShot(
-                    seq: 2, id: mediaIDValue, kind: "media") {
-                    stopped = true
-                }
+                stopped = await relayShotV3(
+                    seq: 2, path: "/media/collect/delete/",
+                    kind: "删media", bareBody: true)
             }
-            // 第 3 发：任一发回包回显的 collected_media[0].id
-            //（服务器自报仍收藏的那条记录自身的 id）；与已
-            // 发过的都不同才发。
             if !stopped {
-                if let echo = lastEcho,
-                   !sentIDs.contains(echo.id),
-                   Self.isValidQishuiTrackID(echo.id) {
-                    if try await relayShot(
-                        seq: 3, id: echo.id, kind: "回显") {
-                        stopped = true
-                    }
-                } else {
-                    shotNotes.append("消变3 无新回显跳过")
-                }
+                _ = await relayShotV3(
+                    seq: 3, path: "/media/collect/",
+                    kind: "旧action0", bareBody: false)
             }
-            // 第 4 发：collect_action 换 JSON 布尔 false（服务
-            // 器对整型 0 与布尔 false 的处理未必同路），id 用
-            // track 实体 id、缺失退 media_id。
-            if !stopped {
-                let boolID = entityIDValue ?? mediaIDValue
-                if Self.isValidQishuiTrackID(boolID) {
-                    _ = try await relayShot(
-                        seq: 4, id: boolID, kind: "布尔",
-                        boolAction: true)
-                } else {
-                    shotNotes.append("消变4 无可用id跳过")
-                }
+            // 三发全抛错才按失败收尾（外层 catch 记探针后原
+            // 样抛出，favInstant 对账/提示语义不变）；任一
+            // 发被服务器受理——哪怕没删掉——都不冒泡失败。
+            if shotThrows >= 3, let shotError = lastShotError {
+                throw shotError
             }
             lastUncollectProbe = probeText()
         } catch {
