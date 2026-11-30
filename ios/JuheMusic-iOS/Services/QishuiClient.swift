@@ -1098,9 +1098,25 @@ extension QishuiClient {
         }
         let albumLink = QishuiJSON.obj(related, "album_link")
         // v28：收藏时间（安卓 FavoriteTimeKt 同款）：包裹链 → 条目 → 实体。
-        let favoriteTime = Song.extractFavoriteTime(
+        var favoriteTime = Song.extractFavoriteTime(
             from: wrappers + [item, entity]
         )
+        // v58（任务二审计）：条目级 create_time——喜欢歌单详情 /
+        // 合集条目的顶层 create_time 是「条目被收藏/加入的时
+        // 间」（设备探针实证条目键含 create_time）。只从条目
+        // 侧（wrappers / 条目即 item）取，绝不从实体取——实
+        // 体的 create_time 是曲目自身创建时间，不是收藏时
+        // 间。命中值借 extractFavoriteTime 的合法窗口校验
+        // （秒/毫秒自适应、[2000-01-01, 明天]）把关。
+        if favoriteTime == 0 {
+            for dict in wrappers + [item] {
+                guard let raw = dict["create_time"] else { continue }
+                let validated = Song.extractFavoriteTime(
+                    from: [["collect_time": raw]]
+                )
+                if validated != 0 { favoriteTime = validated; break }
+            }
+        }
         return Song(
             id: id,
             title: name,
@@ -1349,6 +1365,8 @@ extension QishuiClient {
         // 收藏了、只是任何列表都读不到），把搜索命中的这首
         // 直接补入合并（来源 = 搜索+实体标记核验），探针标
         // 「单曲补入 +1」。核查失败只记原因、不拖垮整槽。
+        // v58：补入判据已按双条件纠偏（孙燕姿版 + 用户标记
+        // 严格为真），详见 missingSongProbe 注释。
         var singleNote = ""
         if merged.contains(where: { $0.title.contains("我怀念的") }) {
             singleNote = " 单曲《我怀念的》已在列表"
@@ -1435,19 +1453,21 @@ extension QishuiClient {
             + hex
     }
 
-    /// v57：《我怀念的》单曲核查（加强版）——v56 只试「搜索
-    /// 命中 Song.id（track 形）× signed mget」一条路且 try?
-    /// 吞掉原因，设备只回「实体拉取失败」五字无从判读。本版：
-    /// 原始搜索条目取候选（标题含「我怀念的」、孙燕姿优先、
-    /// 上限 4 个），每候选两种 ID 形（track 形 = Song.id；
-    /// media 形 = 条目级 media_id，与 track 形同值/缺失则
-    /// 跳过）× 两条路（/media/mget/ 的 signed 登录路 /
-    /// unsigned 公开路——本客户端实体端点只有 mget 一条，
-    /// 签名与否是两条真实数据路，v37 取址已实证行为不同）
-    /// 逐个试，失败原因逐路凝缩记录。任一路实体可得：扫
-    /// collect/like/fav 标记入探针，实体能解析成 Song 即
-    /// 补入合并（探针标明来源路），不只等标记为真。全灭
-    /// 则留失败矩阵（候选 × 路线 × 原因），不再只写「失败」。
+    /// v58：《我怀念的》单曲核查（双条件纠偏）——v57 的补入
+    /// 判据是错的：设备实证它把崔佳莹版补了进来（探针原文
+    /// 「media_state.is_collected=false … count_collected=
+    /// 205000 标记为真」——全局统计被 collectFlags 的任一为
+    /// 真误判成用户标记，且候选只按标题收、艺人仅排序优先）。
+    /// 本版补入须双条件缺一不可：① 候选与拉回的实体都必须
+    /// 标题含「我怀念的」且艺人含「孙燕姿」（异版直接跳过、
+    /// 记「实体异版」）；② 用户维度标记严格为真（仅认
+    /// is_collected 类用户状态字段，见 userCollectedFlag；
+    /// count_collected / collect_mocked 等全局统计永不作数）。
+    /// 孙燕姿版实体可达但标记 false → 探针如实写「实体可
+    /// 达·用户标记 false」、不补任何东西。路线结构沿 v57：
+    /// 候选（上限 4）× ID 双形（track / media）× mget 签名 /
+    /// 公开双路，全灭留凝缩失败矩阵。核查请求随调用方
+    /// likedSongs 的 load 生命周期走（v57 起即如此，不变）。
     private func missingSongProbe(
         record: QishuiRecord
     ) async -> (note: String, appendSong: Song?) {
@@ -1459,25 +1479,29 @@ extension QishuiClient {
             var mediaID: String?
         }
         var candidates: [Candidate] = []
+        var sawSameTitle = false
         for item in rawItems {
             let entity = QishuiJSON.obj(item, "entity")
             let parsed = entity.isEmpty ? item : entity
             guard let song = Self.song(from: parsed),
                   song.title.contains("我怀念的") else { continue }
+            sawSameTitle = true
+            // v58 条件①（候选关）：艺人不符直接跳过——同名
+            // 异版（崔佳莹版）连候选都不许进。
+            guard song.artist.contains("孙燕姿") else { continue }
             let mediaID = Self.entryMediaID(item)
                 ?? (entity.isEmpty ? nil : Self.entryMediaID(entity))
             candidates.append(Candidate(song: song, mediaID: mediaID))
         }
-        candidates.sort { a, b in
-            let aHit = a.song.artist.contains("孙燕姿")
-            let bHit = b.song.artist.contains("孙燕姿")
-            if aHit != bHit { return aHit }
-            return false
-        }
         if candidates.isEmpty {
-            return (" 单曲核查：搜索无《我怀念的》候选", nil)
+            return (sawSameTitle
+                ? " 单曲核查：同名候选无孙燕姿版"
+                : " 单曲核查：搜索无《我怀念的》候选", nil)
         }
         var matrix: [String] = []
+        // 实体可达但未过条件②的最好证据（false 优先于无字段）。
+        var reachableFalse: String?
+        var reachableNoFlag: String?
         for candidate in candidates.prefix(4) {
             let hash = Self.shortHash(candidate.song.id)
             var routes: [(id: String, form: String, signed: Bool)] = [
@@ -1503,20 +1527,40 @@ extension QishuiClient {
                         routeNotes.append("\(label):实体不可解析")
                         continue
                     }
+                    // v58 条件①（实体关）：mget 拉回的实体再
+                    // 验标题+艺人，异版不补、继续下一路。
+                    guard song.title.contains("我怀念的"),
+                          song.artist.contains("孙燕姿") else {
+                        routeNotes.append("\(label):实体异版")
+                        continue
+                    }
+                    // 标记字段清单只作探针展示，不参与判定。
                     let scan = Self.collectFlags(in: entity)
-                    var note = " 单曲核查：#\(hash) 命中[\(label)]"
-                    if scan.flags.isEmpty {
-                        note += " 无红心标记字段"
-                    } else {
-                        note += " " + scan.flags
-                            .joined(separator: " ")
+                    let flagsText = scan.flags.isEmpty
+                        ? " 无红心标记字段"
+                        : " " + scan.flags.joined(separator: " ")
+                    // v58 条件②：仅用户维度标记严格为真才补。
+                    switch Self.userCollectedFlag(in: entity) {
+                    case .some(true):
+                        var note = " 单曲核查：#\(hash) 命中[\(label)]"
+                            + flagsText + " 用户标记为真"
+                        if note.count > 200 {
+                            note = String(note.prefix(200)) + "…"
+                        }
+                        return (note + " 单曲补入 +1", song)
+                    case .some(false):
+                        if reachableFalse == nil {
+                            reachableFalse = "#\(hash) 命中[\(label)]"
+                                + flagsText
+                        }
+                        routeNotes.append("\(label):标记false")
+                    case .none:
+                        if reachableNoFlag == nil {
+                            reachableNoFlag = "#\(hash) 命中[\(label)]"
+                                + flagsText
+                        }
+                        routeNotes.append("\(label):无用户标记")
                     }
-                    note += scan.anyTrue
-                        ? " 标记为真" : " 实体可得"
-                    if note.count > 200 {
-                        note = String(note.prefix(200)) + "…"
-                    }
-                    return (note + " 单曲补入 +1", song)
                 } catch {
                     routeNotes.append(
                         "\(label):\(Self.shortReason(error))"
@@ -1524,6 +1568,24 @@ extension QishuiClient {
                 }
             }
             matrix.append("#\(hash)[\(routeNotes.joined(separator: " "))]")
+        }
+        // 没补入：优先报「实体可达·用户标记 false」（孙燕姿版
+        // 明明在、只是用户标记为假——与全灭是两回事）。
+        if let reachableFalse {
+            var note = " 单曲核查：" + reachableFalse
+                + " 实体可达·用户标记 false"
+            if note.count > 200 {
+                note = String(note.prefix(200)) + "…"
+            }
+            return (note, nil)
+        }
+        if let reachableNoFlag {
+            var note = " 单曲核查：" + reachableNoFlag
+                + " 实体可达·无用户标记"
+            if note.count > 200 {
+                note = String(note.prefix(200)) + "…"
+            }
+            return (note, nil)
         }
         var note = " 单曲核查全灭："
             + matrix.joined(separator: " ")
@@ -1533,9 +1595,48 @@ extension QishuiClient {
         return (note, nil)
     }
 
+    /// v58（任务四纠偏）：用户维度收藏标记严格判定——只认
+    /// is_collected 这类「当前用户是否收藏」字段：实体顶层，
+    /// 或键名为 state / *_state 的子字典（如 media_state）。
+    /// 全局统计（media_stats.count_collected、collect_mocked
+    /// 等）永远不算用户标记（v57 误判根源）。返回 nil = 实体
+    /// 里没有用户状态字段（不可判，不等于 false）。
+    private static func userCollectedFlag(
+        in entity: [String: Any]
+    ) -> Bool? {
+        func strictValue(_ value: Any?) -> Bool? {
+            guard let value else { return nil }
+            if let flag = value as? Bool { return flag }
+            if let number = value as? NSNumber {
+                return number.doubleValue != 0
+            }
+            if let string = value as? String {
+                let lowered = string.lowercased()
+                if lowered == "true" || lowered == "1" { return true }
+                if lowered == "false" || lowered == "0" { return false }
+            }
+            return nil
+        }
+        if let verdict = strictValue(entity["is_collected"]) {
+            return verdict
+        }
+        for key in entity.keys.sorted() {
+            guard key == "state" || key.hasSuffix("_state"),
+                  let sub = entity[key] as? [String: Any]
+            else { continue }
+            if let verdict = strictValue(sub["is_collected"]) {
+                return verdict
+            }
+        }
+        return nil
+    }
+
     /// v57：单曲核查的标记扫描（自 v56 missingSongProbe 提
     /// 出）：扫实体顶层及一层子字典里键名含 collect / like /
     /// fav 的字段，返回「字段=值」清单与任一为真。
+    /// v58：清单只作探针展示；anyTrue 不再参与任何判定（它
+    /// 把全局统计 count_collected 也算「真」，正是 v57 误补
+    /// 异版的根源）——补入判定只看 userCollectedFlag。
     private static func collectFlags(
         in entity: [String: Any]
     ) -> (flags: [String], anyTrue: Bool) {
