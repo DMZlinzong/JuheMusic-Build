@@ -254,6 +254,19 @@ final class RecommendationsService: ObservableObject {
     /// 并发再下拉合并到同一句柄，不叠跑、不互顶。
     private var manualRefreshTask: Task<Void, Never>?
 
+    /// v59（任务一）：收敛任务与代际令牌（按槽）——发布后对账
+    /// 发现某平台计数对不上（QQ/网易）或汽水 ID 集刚变化时，
+    /// 为该槽启一条有界收敛循环（convergenceLoop）：任务存
+    /// 这里、令牌 +1 即作废旧循环（新触发/新发布接管时递增，
+    /// 循环每轮自核令牌，过期即停）。
+    private var convergenceTasks: [String: Task<Void, Never>] = [:]
+    private var convergenceTokens: [String: Int] = [:]
+    /// v59：最近一次发布的汽水 ID 集哈希——汽水收敛的触发
+    /// 判据是「ID 集发生变化」（服务端分钟级分步传播）：发布
+    /// 的哈希与上次不同才启长收敛；首次发布只记基线不启
+    /// （与快轮询基线同口径）。
+    private var lastPublishedQishuiHash: String?
+
     init() {
         // 启动即渲染缓存：用当前会话算账号键，键对得上就把落盘的
         // 首页数据先同步填进 sections——App 打开主页立刻有内容，
@@ -515,10 +528,11 @@ final class RecommendationsService: ObservableObject {
         // 内容同源（assembleLikedSection 同一 results 两次组装
         // 结果一致）。回调任务先于 homeFeed 返回入队主线程，
         // 恒在本 load 的最终发布之前落地。
-        let result = await api.homeFeed(
-            qqSession: qqSession, neteaseSession: neteaseSession,
-            qishuiSession: qishuiSession,
-            onLiked: { [weak self] section, likedDiagnostics in
+        let fetchHomeFeed = {
+            await api.homeFeed(
+                qqSession: qqSession, neteaseSession: neteaseSession,
+                qishuiSession: qishuiSession,
+                onLiked: { [weak self] section, likedDiagnostics in
                 guard let self else { return }
                 Task { @MainActor in
                     guard generation == self.loadGeneration,
@@ -549,8 +563,21 @@ final class RecommendationsService: ObservableObject {
                     self.lastDiagnostic = diagnostic
                     self.lastFavoritesSyncAt = Date()
                 }
-            }
-        )
+                }
+            )
+        }
+        // v59（任务四）：手动路把 homeFeed 包进 forceFreshDiss
+        // 绑定——交集裁剪的 DissInfo 基准必须本程现拉、绝不
+        // 读 60 秒缓存（见 DefaultMusicSourceAPI.forceFreshDiss）。
+        let result: (sections: [RecommendationSection],
+                     diagnostic: String,
+                     slotStatus: [String: LikedSlotStatus])
+        if syncSource == "手动" {
+            result = await DefaultMusicSourceAPI.$forceFreshDiss
+                .withValue(true) { await fetchHomeFeed() }
+        } else {
+            result = await fetchHomeFeed()
+        }
         let mayPublish = await MainActor.run {
             generation == loadGeneration
         }
@@ -663,6 +690,15 @@ final class RecommendationsService: ObservableObject {
                 }
             }
         }
+        // v59（任务一）：发布后收敛对账——本程实拉与权威对
+        // 不上的平台（或汽水 ID 集刚变）启收敛循环补对齐；
+        // 手动强制刷新同样享受（主发布必达，收敛是发布后
+        // 的补对齐，不挡主路）。
+        await noteConvergence(
+            status: result.slotStatus, api: api,
+            qqSession: qqSession, neteaseSession: neteaseSession,
+            qishuiSession: qishuiSession
+        )
         // v56：全量 load 收尾启前台快轮询（发布成功与保留旧
         // 内容两路都启；内查前台态与收藏分区，无分区不启）。
         await beginFastPolling(
@@ -876,6 +912,12 @@ final class RecommendationsService: ObservableObject {
             await drainPendingSlotRefresh()
             return
         }
+        // v59（任务一）：全量重验发布后同样做收敛对账。
+        await noteConvergence(
+            status: result.slotStatus, api: api,
+            qqSession: qqSession, neteaseSession: neteaseSession,
+            qishuiSession: qishuiSession
+        )
         // v56：持续追赶改由指纹快轮询承担（见 beginFastPolling
         // / fastPollTick）——v46 阶梯与 v47 心跳的续排整段删除：
         // 本次发布后键集变没变不再决定是否续追，前台轮询每
@@ -952,16 +994,17 @@ final class RecommendationsService: ObservableObject {
     /// 下 tick 重检，不静默丢）。每槽结果盖「快刷 平台
     /// HH:mm:ss ✓N/✗」进页脚，触发有无、成没成下一张截图
     /// 直接判读。发布过任一槽后按刷新后实测重建轮询基线。
-    /// 返回实际发布的槽集合。
+    /// 返回实际发布的槽集合与本程各槽的收敛对账（v59）。
     @discardableResult
     func revalidateFavoritesSlots(
         _ slots: [String],
         api: MusicSourceAPI, qqSession: MusicSession?,
         neteaseSession: MusicSession?, qishuiSession: MusicSession?
-    ) async -> Set<String> {
+    ) async -> (published: Set<String>,
+                status: [String: LikedSlotStatus]) {
         let ordered = ["qq", "ne", "qs"]
             .filter { slots.contains($0) }
-        guard !ordered.isEmpty else { return [] }
+        guard !ordered.isEmpty else { return ([], [:]) }
         let key = Self.accountKey(
             qq: qqSession, netease: neteaseSession,
             qishui: qishuiSession
@@ -974,11 +1017,12 @@ final class RecommendationsService: ObservableObject {
              loadInFlight: loadInFlight)
         }
         guard state.hasFavorites, state.lastKey == key,
-              !state.inFlight, !state.loadInFlight else { return [] }
+              !state.inFlight, !state.loadInFlight
+        else { return ([], [:]) }
         if let lastSync = state.lastSync,
            Date().timeIntervalSince(lastSync)
                < Self.favoritesRevalidateThreshold {
-            return []
+            return ([], [:])
         }
         // 领代次与在途核对同一临界区（同全量重验的 v57 原子
         // 领代次）：在途就收尾，绝不顶掉手动 load 的代次。
@@ -994,7 +1038,7 @@ final class RecommendationsService: ObservableObject {
             loadGeneration += 1
             return loadGeneration
         }
-        guard let generation else { return [] }
+        guard let generation else { return ([], [:]) }
         let cloudSnapshot = await currentCloudSnapshot()
         var carried = await MainActor.run {
             Self.decomposeFavorites(
@@ -1002,6 +1046,9 @@ final class RecommendationsService: ObservableObject {
             )
         }
         var published: Set<String> = []
+        // v59：本程各槽的收敛对账（likedOnlyFeed 回带，只含
+        // 真拉到的槽），收尾触发收敛 + 返回给收敛循环判停。
+        var statusMap: [String: LikedSlotStatus] = [:]
         for slot in ordered {
             let sessionMissing = (slot == "qq" && qqSession == nil)
                 || (slot == "ne" && neteaseSession == nil)
@@ -1013,6 +1060,9 @@ final class RecommendationsService: ObservableObject {
                 cloudSongs: cloudSnapshot,
                 onlySlot: slot, carried: carried
             )
+            if let slotStatus = result.slotStatus[slot] {
+                statusMap[slot] = slotStatus
+            }
             let slotName = Self.slotDisplayName(slot)
             let didPublish = await MainActor.run { () -> Bool in
                 guard generation == self.loadGeneration,
@@ -1102,7 +1152,208 @@ final class RecommendationsService: ObservableObject {
             neteaseSession: neteaseSession,
             qishuiSession: qishuiSession
         )
-        return published
+        // v59（任务一）：槽刷新后同样对账触发收敛——收敛循环
+        // 自己调本函数时其槽已在册，noteConvergence 不会叠启
+        // 第二条同槽循环（循环靠返回值判停）。
+        await noteConvergence(
+            status: statusMap, api: api, qqSession: qqSession,
+            neteaseSession: neteaseSession,
+            qishuiSession: qishuiSession
+        )
+        return (published, statusMap)
+    }
+
+    /// v59（任务一）：发布后收敛对账入口——load / 全量重验 /
+    /// 分槽刷新每次发布后调用，按各槽对账决定是否启收敛循环：
+    /// - QQ/网易：authority 在手且实拉 ≠ 权威 → 启该槽收敛
+    ///   （已在跑的不叠启，跑着的循环每轮自取新鲜对账判停）。
+    /// - 汽水：发布的 ID 集哈希与上次不同 → 启汽水长收敛；
+    ///   首次发布只记基线（与快轮询基线同口径）。列表计数
+    ///   不作汽水权威（滞后于官方 App，12:31 实证）。
+    /// 状态变更全在 MainActor 临界区内，启任务不阻塞调用方。
+    private func noteConvergence(
+        status: [String: LikedSlotStatus],
+        api: MusicSourceAPI, qqSession: MusicSession?,
+        neteaseSession: MusicSession?, qishuiSession: MusicSession?
+    ) async {
+        guard !status.isEmpty else { return }
+        let starts: [(slot: String, initial: LikedSlotStatus)] =
+            await MainActor.run { () -> [(String, LikedSlotStatus)] in
+                var out: [(String, LikedSlotStatus)] = []
+                for slot in ["qq", "ne", "qs"] {
+                    guard let slotStatus = status[slot] else {
+                        continue
+                    }
+                    if slot == "qs" {
+                        let previous = lastPublishedQishuiHash
+                        lastPublishedQishuiHash = slotStatus.idHash
+                        guard let previous,
+                              previous != slotStatus.idHash,
+                              convergenceTasks["qs"] == nil
+                        else { continue }
+                        out.append((slot, slotStatus))
+                    } else {
+                        guard let authority = slotStatus.authority,
+                              authority != slotStatus.fetched,
+                              convergenceTasks[slot] == nil
+                        else { continue }
+                        out.append((slot, slotStatus))
+                    }
+                }
+                return out.map { (slot: $0.0, initial: $0.1) }
+            }
+        for start in starts {
+            let token = await MainActor.run { () -> Int in
+                let next = (convergenceTokens[start.slot] ?? 0) + 1
+                convergenceTokens[start.slot] = next
+                return next
+            }
+            let task = Task { [weak self] in
+                await self?.convergenceLoop(
+                    slot: start.slot, token: token, api: api,
+                    qqSession: qqSession,
+                    neteaseSession: neteaseSession,
+                    qishuiSession: qishuiSession,
+                    initial: start.initial
+                )
+            }
+            await MainActor.run {
+                // 令牌已核对一致才登记（防与并发新触发交错时
+                // 把后来者的任务覆盖掉）。
+                if convergenceTokens[start.slot] == token {
+                    convergenceTasks[start.slot] = task
+                } else {
+                    task.cancel()
+                }
+            }
+        }
+    }
+
+    /// v59（任务一）：单槽收敛循环——经既有分槽刷新路径
+    /// （revalidateFavoritesSlots）周期重拉该槽并发布，直到
+    /// 对上账或预算耗尽：
+    /// - QQ/网易：约 2 秒一发、预算约 30 秒；终止 = 实拉 ==
+    ///   权威。治「取消收藏后服务端分步传播、单发刷新拉到
+    ///   旧形态」的 10–20 秒尾巴（交集裁剪先行、收敛兜底）。
+    /// - 汽水：约 25 秒一发、预算约 5 分钟；终止 = ID 集连
+    ///   续两次与上轮相同（列表计数不可靠、不看计数）。
+    ///   触发前置是 noteConvergence 探到 ID 集刚变化——服务
+    ///   端分钟级分步传播（5→6 已证）靠这条长窗追平。
+    /// 打断：令牌过期（新触发/新一程接管）、任务取消、退
+    /// 后台、全量/手动 load 在途、代次被他人领取——任一出
+    /// 现即停（让位的新一代发布后会重新对账、需要时再启）。
+    /// 预算耗尽仍未对上：页脚盖「收敛 平台 未收敛 权威N
+    /// 拉到M」（汽水作「ID集仍在变」）；收敛成功清旧戳。
+    private func convergenceLoop(
+        slot: String, token: Int,
+        api: MusicSourceAPI, qqSession: MusicSession?,
+        neteaseSession: MusicSession?, qishuiSession: MusicSession?,
+        initial: LikedSlotStatus
+    ) async {
+        let isQishui = slot == "qs"
+        let interval: UInt64 = isQishui ? 25 : 2
+        let budget: TimeInterval = isQishui ? 300 : 30
+        let startedAt = Date()
+        var prevHash = initial.idHash
+        var stableRounds = 0
+        var lastStatus = initial
+        var converged = false
+        var yielded = false
+        while Date().timeIntervalSince(startedAt) < budget {
+            try? await Task.sleep(
+                nanoseconds: interval * 1_000_000_000
+            )
+            if Task.isCancelled { yielded = true; break }
+            // 轮前核对：令牌/前台/账号键/无全量在途，任一不
+            // 满足即让位收尾（新一代自会重新对账）。
+            let proceed = await MainActor.run { () -> Bool in
+                convergenceTokens[slot] == token
+                    && UIApplication.shared.applicationState
+                        == .active
+                    && lastAccountKey == Self.accountKey(
+                        qq: qqSession, netease: neteaseSession,
+                        qishui: qishuiSession
+                    )
+                    && !loadInFlight && !manualRefreshInFlight
+            }
+            guard proceed else { yielded = true; break }
+            let generationBefore = await MainActor.run {
+                loadGeneration
+            }
+            let round = await revalidateFavoritesSlots(
+                [slot], api: api, qqSession: qqSession,
+                neteaseSession: neteaseSession,
+                qishuiSession: qishuiSession
+            )
+            // 代次被他人领取（+1 是本轮自己领的）→ 让位停。
+            let generationAfter = await MainActor.run {
+                loadGeneration
+            }
+            if generationAfter != generationBefore,
+               generationAfter != generationBefore + 1 {
+                yielded = true
+                break
+            }
+            guard let status = round.status[slot] else {
+                // 本轮没拉到（让路/失败）：有全量/手动在途就
+                // 停，否则预算内继续等下一轮。
+                let busy = await MainActor.run {
+                    loadInFlight || manualRefreshInFlight
+                }
+                if busy { yielded = true; break }
+                continue
+            }
+            lastStatus = status
+            if isQishui {
+                if status.idHash == prevHash {
+                    stableRounds += 1
+                    if stableRounds >= 2 {
+                        converged = true
+                        break
+                    }
+                } else {
+                    stableRounds = 0
+                    prevHash = status.idHash
+                }
+            } else if let authority = status.authority {
+                if status.fetched == authority {
+                    converged = true
+                    break
+                }
+            } else {
+                // 权威拿不到：无从对账，停（别空转烧请求）。
+                yielded = true
+                break
+            }
+        }
+        await MainActor.run {
+            // 只清自己这一程的注册（后来者已接管的不动）。
+            if convergenceTokens[slot] == token {
+                convergenceTasks[slot] = nil
+            }
+            if converged {
+                self.lastDiagnostic = Self.stampingConvergence(
+                    into: self.lastDiagnostic ?? "",
+                    slot: slot, text: nil
+                )
+            } else if !yielded {
+                // 预算耗尽仍未对上：如实盖戳（判读：权威与实
+                // 拉的最终差距；汽水无权威、记 ID 集仍在变）。
+                let text: String
+                if isQishui {
+                    text = "未收敛 ID集仍在变"
+                } else if let authority = lastStatus.authority {
+                    text = "未收敛 权威\(authority)"
+                        + " 拉到\(lastStatus.fetched)"
+                } else {
+                    text = "未收敛 拉到\(lastStatus.fetched)"
+                }
+                self.lastDiagnostic = Self.stampingConvergence(
+                    into: self.lastDiagnostic ?? "",
+                    slot: slot, text: text
+                )
+            }
+        }
     }
 
     /// v57：补跑被让路的指纹触发槽刷新——load / 全量重验
@@ -1215,6 +1466,15 @@ final class RecommendationsService: ObservableObject {
             favoritesPollContext = nil
             favoritesPollBaseline = [:]
             favoritesPollTicksSinceFull = 0
+            // v59：退后台收敛一并停（循环轮前核对也会自停，
+            // 这里直接 cancel 不等下一轮；令牌递增防迟到的
+            // 旧循环收尾误清新注册）。
+            for (slot, task) in convergenceTasks {
+                task.cancel()
+                convergenceTokens[slot] =
+                    (convergenceTokens[slot] ?? 0) + 1
+            }
+            convergenceTasks = [:]
         }
     }
 
@@ -1469,6 +1729,24 @@ final class RecommendationsService: ObservableObject {
             .map(String.init)
             .filter { !$0.hasPrefix("快刷 \(name) ") }
         segments.append(stamp)
+        return segments.joined(separator: "；")
+    }
+
+    /// v59（任务一）：盖/清单槽「收敛 平台 …」戳——收敛循环
+    /// 超时未对上时盖「未收敛 权威N 拉到M」（汽水为 ID 集口
+    /// 径），收敛成功时整段清除（text=nil）。按平台整段替换
+    /// （前缀「收敛 QQ 」等），永不累积。
+    private static func stampingConvergence(
+        into diagnostic: String, slot: String, text: String?
+    ) -> String {
+        let name = slotDisplayName(slot)
+        var segments = diagnostic
+            .split(separator: "；", omittingEmptySubsequences: true)
+            .map(String.init)
+            .filter { !$0.hasPrefix("收敛 \(name) ") }
+        if let text {
+            segments.append("收敛 \(name) \(text)")
+        }
         return segments.joined(separator: "；")
     }
 
