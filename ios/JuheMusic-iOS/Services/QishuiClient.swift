@@ -496,6 +496,11 @@ final class QishuiClient: ObservableObject {
     /// playlistIDCompleted = 对差后经 /media/mget/ 补回的数。
     private var playlistTrackIDs: [String] = []
     private var playlistIDCompleted: Int = 0
+    /// v53：喜欢歌单详情首页响应的顶层键名清单（只键名、
+    /// likedPlaylistSongs 首页抓）：v52 的自报/ID集/列表报
+    /// 三段探针全军覆没（计数字段与 ID 数组都没认出），先
+    /// 把真实字段名打出来，下一版按名对症。
+    private var playlistDetailKeys: String = ""
     /// v43（ITEM W1）：最近一次取消收藏实际发了什么（只记发数与
     /// 第二发的 key 类型，不记任何 id 值）。由 setCollected 写、
     /// MusicSourceAPI.qishuiLikedSongs 读后清空并拼进首页诊断行，
@@ -1245,7 +1250,11 @@ extension QishuiClient {
         if liked.trackCount > 0 {
             listReport = "（列表报 \(liked.trackCount)）"
         }
-        var idReport = ""
+        // v53：ID 集段强制可见——没抓到也明写「未见」（v52
+        // 没抓到时整段消失，截图上分不清是没执行还是没认
+        // 出）；键名清单（详情顶层 / 条目，各截断 40 字、只
+        // 键名）一并入探针，下一版按真实字段名对症。
+        var idReport = "（ID集 未见）"
         if !playlistTrackIDs.isEmpty {
             let tracks = playlistSongs.count - playlistIDCompleted
             idReport = "（ID集 \(playlistTrackIDs.count)"
@@ -1255,9 +1264,18 @@ extension QishuiClient {
             }
             idReport += "）"
         }
+        var keyReport = ""
+        if !playlistDetailKeys.isEmpty {
+            keyReport += " 详情键："
+                + String(playlistDetailKeys.prefix(40))
+        }
+        if !liked.keyNames.isEmpty {
+            keyReport += " 条目键："
+                + String(liked.keyNames.prefix(40))
+        }
         lastCollectionProbe = "探针：\(collectionProbePrefix)"
             + " 歌单 \(playlistSongs.count)\(selfReport)"
-            + "\(listReport)\(idReport)"
+            + "\(listReport)\(idReport)\(keyReport)"
             + " / 收藏集 \(collected.count)\(variantProbe)"
             + " / 合并 \(merged.count)\(collectedNote)"
         return merged
@@ -1449,6 +1467,7 @@ extension QishuiClient {
         playlistSelfUpdated = nil
         playlistTrackIDs = []
         playlistIDCompleted = 0
+        playlistDetailKeys = ""
         for _ in 0..<500 {
             guard seenCursors.insert(cursor).inserted else { break }
             let data = try await platform(path: "/playlist/detail/", body: [
@@ -1458,6 +1477,9 @@ extension QishuiClient {
             if cursor.isEmpty {
                 capturePlaylistSelfReport(data)
                 capturePlaylistTrackIDs(data)
+                // v53：详情顶层键名清单（只键名）入探针素材。
+                playlistDetailKeys = data.keys.sorted()
+                    .joined(separator: ",")
             }
             var entries = QishuiJSON.arr(data, "media_entities")
             if entries.isEmpty { entries = QishuiJSON.arr(data, "media_list") }
@@ -1473,8 +1495,18 @@ extension QishuiClient {
             lastCollectionProbe = "探针：\(collectionProbePrefix)"
                 + " 喜欢歌单命中 原始\(rawTotal) 解析\(songs.count)"
                 + (unpackFailed > 0 ? " 解包失败\(unpackFailed)" : "")
-            let next = QishuiJSON.str(data, "next_cursor")
-            guard QishuiJSON.bool(data, "has_more"),
+            // v53：翻页字段多候选（v52 只认 has_more /
+            // next_cursor 一对，键名对不上就恒只拉首页）：
+            // has 类与 next 类任一组合认出即按游标续拉；
+            // seenCursors 与 next != cursor 双保险防打转。
+            let next = ["next_cursor", "nextCursor", "cursor",
+                        "next"]
+                .map { QishuiJSON.str(data, $0) }
+                .first { !$0.isEmpty } ?? ""
+            let hasMore = ["has_more", "hasMore", "has_next",
+                           "more"]
+                .contains { QishuiJSON.bool(data, $0) }
+            guard hasMore,
                   !next.isEmpty, next != cursor else { break }
             cursor = next
         }
@@ -1571,7 +1603,7 @@ extension QishuiClient {
     /// ids] 找数组：元素认 NSNumber / 数字串 / 对象取 id，
     /// 过 isValidQishuiTrackID（1–30 位纯数字）校验、保序
     /// 去重；第一个能提出非空集的（容器×键）组合胜出。
-    /// 抓不到留空，探针不拼 ID 集段。
+    /// 抓不到留空——v53 起探针恒拼 ID 集段（未见也明写）。
     private func capturePlaylistTrackIDs(_ data: [String: Any]) {
         var containers: [[String: Any]] = [data]
         let playlist = QishuiJSON.obj(data, "playlist")
@@ -1699,6 +1731,9 @@ extension QishuiClient {
         /// v52：base_info 自带的计数字段（列表级自报，进探针
         /// 与详情自报互证；0 = 响应没给）。
         var trackCount: Int64 = 0
+        /// v53：条目键名清单（base_info ∪ holder，只键名）：
+        /// 计数键没认出时靠它按真实字段名对症（进探针）。
+        var keyNames: String = ""
     }
 
     /// 我的歌单（/me/playlist/，签名）：歌单接口保留在客户端
@@ -1749,12 +1784,19 @@ extension QishuiClient {
                     }
                     if trackCount > 0 { break }
                 }
+                // v53：条目键名清单（base_info ∪ holder 键名
+                // 排序拼接，只键名）——列表报计数键没认出时，
+                // 探针靠它露真实字段名。
+                let keyNames = Set(base.keys)
+                    .union(holder.keys).sorted()
+                    .joined(separator: ",")
                 playlists.append(QishuiPlaylist(
                     id: id,
                     name: QishuiJSON.str(base, "name"),
                     ownerID: QishuiJSON.str(base, "owner_id"),
                     type: QishuiJSON.num(base, "type"),
-                    trackCount: trackCount
+                    trackCount: trackCount,
+                    keyNames: keyNames
                 ))
             }
             let next = QishuiJSON.str(data, "next_cursor")
