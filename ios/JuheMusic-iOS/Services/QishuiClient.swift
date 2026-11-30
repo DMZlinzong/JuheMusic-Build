@@ -527,6 +527,14 @@ final class QishuiClient: ObservableObject {
     /// 轮重置、likedPlaylistSongs 写、likedSongs 拼进探针。
     private var firstEntryCreateTimePaths: String = ""
     private var createTimePathHitNote: String = ""
+    /// v62（任务三）：最近一次 likedPlaylistSongs 调用里
+    /// 「任意条目侧路径有 create_time」的条目数 / 总条目数
+    /// ——v60 的主路径命中只认首条定标的那一条路径，首条
+    /// 无 ct 时（设备实证「ct径:无」）整轮计数无从谈起；
+    /// 本计数逐条递归扫（深度 ≤3、实体层不算），likedSongs
+    /// 把本轮参与并集的各次调用累加成「ct命中 a/N」。
+    private var lastDetailCtAnyHits: Int = 0
+    private var lastDetailCtAnyTotal: Int = 0
     /// v60（任务三）：喜欢歌单原始解析（去重前）中同 track
     /// id 出现 ≥2 次的首个曲目标题（截断）——判「少一首」
     /// 是否被重复条目顶替。likedPlaylistSongs 每轮写。
@@ -1288,6 +1296,16 @@ extension QishuiClient {
                 + censusReport
             throw QishuiError.server("未找到汽水音乐喜欢歌单")
         }
+        // v62（任务三）：create_time 任意条目侧路径命中按轮
+        // 累加——主单首拉、胜出候选、并集候选各计一次（双
+        // 拉是同一张单的重拉，不重复计），组装时拼「ct命中
+        // a/N」（不只首条、不只首条定标的主路径）。
+        var ctHitSum = 0
+        var ctTotalSum = 0
+        func accumulateCtStats() {
+            ctHitSum += lastDetailCtAnyHits
+            ctTotalSum += lastDetailCtAnyTotal
+        }
         // 安卓 playlistSongs(kind="auto")：先签名，失败换公开路。
         var playlistSongs: [Song]
         do {
@@ -1301,6 +1319,7 @@ extension QishuiClient {
                 record: record, signed: false
             )
         }
+        accumulateCtStats()
         // v56：候选补试——主选详情实拉少于其列表自报、或另有
         // type==1 候选自报多于实拉时，逐个试候选详情（上限
         // 2 张、同 signed→unsigned 口径），实拉最丰者胜出并
@@ -1325,7 +1344,8 @@ extension QishuiClient {
                 detailKeys: playlistDetailKeys,
                 pageProbe: playlistPageProbe
             )
-            var winner: (playlist: QishuiPlaylist, songs: [Song])?
+            var winner: (playlist: QishuiPlaylist, songs: [Song],
+                         ctHits: Int, ctTotal: Int)?
             for alternate in alternates.prefix(2) {
                 let attempt: [Song]?
                 do {
@@ -1341,9 +1361,14 @@ extension QishuiClient {
                         record: record, signed: false
                     )
                 }
+                // v62（任务三）：本次尝试的 ct 计数随胜出者
+                // 带走（实例计数会被后续调用覆写，先摘出来）。
+                let attemptCt = (hits: lastDetailCtAnyHits,
+                                 total: lastDetailCtAnyTotal)
                 if let attempt, attempt.count > playlistSongs.count,
                    attempt.count > (winner?.songs.count ?? -1) {
-                    winner = (alternate, attempt)
+                    winner = (alternate, attempt,
+                              attemptCt.hits, attemptCt.total)
                 }
             }
             if let winner {
@@ -1362,6 +1387,12 @@ extension QishuiClient {
                 if !alternates.isEmpty {
                     alternateNote = " 候选试\(min(2, alternates.count))无胜"
                 }
+            }
+            // v62（任务三）：胜出候选的 ct 计数入本轮累加
+            // （落选候选不计——只有参与发布并集的拉取计数）。
+            if let winner {
+                ctHitSum += winner.ctHits
+                ctTotalSum += winner.ctTotal
             }
         }
         // v59（任务三）：双拉差分——同一张选中歌单的详情隔
@@ -1412,6 +1443,87 @@ extension QishuiClient {
                 doubleFetchNote += " 列表\(usedLiked.trackCount)"
                     + "≠详情\(playlistSongs.count)"
             }
+        }
+        // v62（任务三）：双单并集——普查可见的候选歌单除主
+        // 单外逐张拉详情并入。缘起：现行候选补试只认
+        // type==1 且有条件触发，普查里那张 type==4 候选单
+        // （设备实证 id 尾 747）从未被拉过详情——《遇见》若
+        // 在它里面，并集直接接上。候选 = type==1 或 type==4
+        // 且非已用主单者，按歌单列表原序；发布集 = 各单条
+        // 目按 track id 去重的并集（先到先得保序、主单在
+        // 前）。某单签名/公开双路皆败时跳过该单、探针注
+        // 明，不连累主单。详情侧探针状态（自报/ID 集/逐条
+        // 等）先快照后恢复：已发布探针段的口径仍是主单
+        // （胜出者），并集各单的账看本段逐单「单[…]」。
+        var unionReport = ""
+        do {
+            let snapshot = (
+                selfCount: playlistSelfCount,
+                selfUpdated: playlistSelfUpdated,
+                trackIDs: playlistTrackIDs,
+                trackIDSource: playlistTrackIDSource,
+                idCompleted: playlistIDCompleted,
+                detailKeys: playlistDetailKeys,
+                pageProbe: playlistPageProbe,
+                entryDump: playlistEntryDump,
+                duplicateTitle: playlistDuplicateTitle,
+                ctNote: createTimePathHitNote
+            )
+            func playlistNote(
+                _ playlist: QishuiPlaylist, _ songs: [Song]
+            ) -> String {
+                let titles = songs.prefix(5)
+                    .map { String($0.title.prefix(6)) }
+                    .joined(separator: ",")
+                return "单[\(String(playlist.id.suffix(4)))"
+                    + " 型t\(playlist.type) 曲数\(songs.count)"
+                    + (titles.isEmpty ? "" : " \(titles)")]
+            }
+            var unionNotes = [playlistNote(usedLiked, playlistSongs)]
+            var unionSeen = Set(playlistSongs.map { $0.id })
+            let unionCandidates = playlists.filter {
+                ($0.type == 1 || $0.type == 4)
+                    && $0.id != usedLiked.id
+            }
+            for candidate in unionCandidates {
+                var attempt = try? await likedPlaylistSongs(
+                    playlistID: candidate.id,
+                    ownerID: candidate.ownerID,
+                    record: record, signed: true
+                )
+                if attempt == nil {
+                    attempt = try? await likedPlaylistSongs(
+                        playlistID: candidate.id,
+                        ownerID: candidate.ownerID,
+                        record: record, signed: false
+                    )
+                }
+                if let attempt {
+                    accumulateCtStats()
+                    for song in attempt
+                    where unionSeen.insert(song.id).inserted {
+                        playlistSongs.append(song)
+                    }
+                    unionNotes.append(
+                        playlistNote(candidate, attempt))
+                } else {
+                    unionNotes.append(
+                        "单[\(String(candidate.id.suffix(4)))"
+                        + " 型t\(candidate.type) 拉取失败]")
+                }
+            }
+            playlistSelfCount = snapshot.selfCount
+            playlistSelfUpdated = snapshot.selfUpdated
+            playlistTrackIDs = snapshot.trackIDs
+            playlistTrackIDSource = snapshot.trackIDSource
+            playlistIDCompleted = snapshot.idCompleted
+            playlistDetailKeys = snapshot.detailKeys
+            playlistPageProbe = snapshot.pageProbe
+            playlistEntryDump = snapshot.entryDump
+            playlistDuplicateTitle = snapshot.duplicateTitle
+            createTimePathHitNote = snapshot.ctNote
+            unionReport = " " + unionNotes.joined(separator: " ")
+                + " 并集\(playlistSongs.count)"
         }
         // v48：双集合合并——官方 App 的「我喜欢」= 喜欢歌单 +
         // 收藏集（/me/collection/mixed/）：设备实证新加的歌落进
@@ -1557,11 +1669,17 @@ extension QishuiClient {
         if !createTimePathHitNote.isEmpty {
             createTimeReport += " \(createTimePathHitNote)"
         }
+        // v62（任务三）：任意条目侧路径 ct 命中（本轮参与
+        // 并集的各单累加，逐条递归扫、不只首条）。
+        if ctTotalSum > 0 {
+            createTimeReport += " ct命中 \(ctHitSum)/\(ctTotalSum)"
+        }
         lastCollectionProbe = "探针：\(collectionProbePrefix)"
             + " 歌单 \(playlistSongs.count)\(selfReport)"
             + "\(listReport)\(idReport)\(pageReport)\(keyReport)"
             + "\(createTimeReport)"
             + "\(censusReport)\(alternateNote)\(doubleFetchNote)"
+            + "\(unionReport)"
             + " / 收藏集 \(collected.count)\(variantProbe)"
             + "\(mixedReport)"
             + " / 合并 \(merged.count)\(collectedNote)"
@@ -2371,6 +2489,12 @@ extension QishuiClient {
         var ctPrimaryIsEntity = false
         var ctPathHits = 0
         var ctEntriesSeen = 0
+        // v62（任务三）：任意条目侧路径 create_time 逐条计
+        // 数（不依赖首条定标的主路径——首条无 ct 时主路径
+        // 为空、旧计数整轮缺席，设备实证「ct径:无」下别的
+        // 条目有没有 ct 无从知道）。
+        var ctAnyHits = 0
+        var ctAnyTotal = 0
         // v61（任务三）：逐条转储素材（全页累计）——已接受
         // 条目的 media/type 类字段值（与条目同序）、未接受
         // 条目的键名 + 疑似 id/标题（只留前 3 条）。
@@ -2449,6 +2573,21 @@ extension QishuiClient {
                     }
                 }
             }
+            // v62（任务三）：任意条目侧路径命中逐条计数——
+            // 每条递归扫自己的 create_time 路径集（深度
+            // ≤3），有一条落在条目侧（非实体层）即命中。
+            for entry in entries {
+                ctAnyTotal += 1
+                let entityPath = Self.trackEntityPath(in: entry)
+                if Self.createTimePaths(in: entry).contains(
+                    where: {
+                        !Self.isEntityLayerPath(
+                            $0, entityPath: entityPath)
+                    }
+                ) {
+                    ctAnyHits += 1
+                }
+            }
             for entry in entries {
                 if let song = Self.songFromCollectionEntry(entry) {
                     songs.append(song)
@@ -2516,6 +2655,10 @@ extension QishuiClient {
         } else {
             createTimePathHitNote = "ct径:无"
         }
+        // v62（任务三）：任意路径 ct 计数交 likedSongs 累加
+        // （本函数一次调用 = 一张歌单的一轮详情）。
+        lastDetailCtAnyHits = ctAnyHits
+        lastDetailCtAnyTotal = ctAnyTotal
         // v60（任务三）：去重前记重复——同 track id 解析出
         // ≥2 条时，首个重复者的标题留给名单探针（判「少一
         // 首」是否被重复条目顶替）。
