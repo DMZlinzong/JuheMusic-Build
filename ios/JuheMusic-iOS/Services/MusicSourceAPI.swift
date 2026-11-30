@@ -823,16 +823,30 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 全集的真实叫法就是 /weapi/song/like/list，见 V48/V52
     /// -NOTES）；_juhe_ts 与绕缓存口径同 EAPI（WEAPI 明文里
     /// 加未知键、服务端只读业务键）。
+    /// v53：URL query 补 csrf_token=<__csrf>（有才带）——真
+    /// 实 Web 前端每发 weapi 都带，v52 只在加密明文里带。
     private func neteaseWEAPIJSON(
         apiPath: String, payload: [String: Any],
         session: MusicSession?
     ) async -> [String: Any]? {
         guard apiPath.hasPrefix("/api/") else { return nil }
         let urlPath = String(apiPath.dropFirst("/api".count))
-        guard let url = URL(
-            string: "https://music.163.com/weapi" + urlPath
-        ) else { return nil }
         let cookies = Self.neteaseJarCookies(session: session)
+        // v53：真实 Web 前端还会在 URL query 带 csrf_token=
+        // <__csrf>（此前只有加密明文里有）——有 __csrf 就补
+        // 上，与前端请求形状对齐（本函数唯一调用方是
+        // likelist 的 weapi 变体）。
+        var urlString = "https://music.163.com/weapi" + urlPath
+        let csrf = cookies["__csrf"] ?? ""
+        if !csrf.isEmpty {
+            let csrfAllowed = CharacterSet.alphanumerics
+                .union(CharacterSet(charactersIn: "-._~"))
+            let encoded = csrf.addingPercentEncoding(
+                withAllowedCharacters: csrfAllowed
+            ) ?? csrf
+            urlString += "?csrf_token=" + encoded
+        }
+        guard let url = URL(string: urlString) else { return nil }
         var payload = payload
         if Self.bustServerCache {
             payload["_juhe_ts"] = Self.juheBustTimestamp
@@ -2136,6 +2150,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// = 胜出变体名（调用方拼进成功诊断），全灭时 reason =
     /// 各变体 code 串（如 weapi404·移404·PC404）。胜出后
     /// 详情补全与按序重排不动，详情段失败原因前冠变体名。
+    /// v53：三变体设备全 404——共同因素只剩路径串与 uid：
+    /// 级联加第 4 变体 eapiV1（/api/v1/song/like/list 走
+    /// eapi 移动，公开客户端 v1 路径族有据，无据不另造）；
+    /// weapi 变体补 URL query 的 csrf_token（neteaseWEAPI
+    /// JSON 内）；全灭 reason 尾拼 uid 形态（uid N位/非数
+    /// N字）。仍全灭就保持歌单回退，本版到此为止。
     private func neteaseLikedViaLikelist(
         session: MusicSession
     ) async -> (songs: [Song]?, reason: String) {
@@ -2144,6 +2164,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             return (nil, "uid空")
         }
         let apiPath = "/api/song/like/list"
+        // v53：uid 形态记进全灭探针（纯数字记位数、否则记
+        // 非数长度）——三变体同路径同 uid 全 404 时，共同
+        // 因素只剩路径串与 uid 本身，先把 uid 形变排除掉。
+        let uidDesc = uid.allSatisfy { $0 >= "0" && $0 <= "9" }
+            ? "uid \(uid.count)位" : "uid 非数\(uid.count)字"
         var notes: [String] = []
         var winIDs: [String] = []
         var winName = ""
@@ -2158,6 +2183,14 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             ("移", "eapi移动", {
                 await self.neteaseEAPIJSON(
                     apiPath: apiPath, payload: ["uid": uid],
+                    session: session,
+                    host: "interface.music.163.com"
+                )
+            }),
+            ("v1移", "eapiV1", {
+                await self.neteaseEAPIJSON(
+                    apiPath: "/api/v1/song/like/list",
+                    payload: ["uid": uid],
                     session: session,
                     host: "interface.music.163.com"
                 )
@@ -2195,7 +2228,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
         }
         guard !winIDs.isEmpty else {
-            return (nil, notes.joined(separator: "·"))
+            return (nil, notes.joined(separator: "·")
+                + "；" + uidDesc)
         }
         let ids = winIDs
         var byID: [String: Song] = [:]
@@ -2537,28 +2571,31 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return (nil, bestIDs, probeParts.joined(separator: "；"))
     }
 
-    /// 网页口单档探测：sin/ein 窗口 100 分页（jsososo reqtype=3
-    /// 实证语义），窗口循环拉到收满服务端总数或空窗为止，
-    /// 上限 40 窗；其余停点只有短窗（条数 < 窗口）与整窗重吐
-    /// （本窗条目身份全已见，防服务端忽略 sin 时灌重复数）。
-    /// 不下去重：同歌在「我喜欢」里合法出现两次（v38 实证），
-    /// 保持服务端原序原数。
-    /// v52（v51 设备实证：解析已通但只收第一窗 100/1125）：
-    /// v51 的「页首 key 重复即停」在 ID 提取修好后误截断——
-    /// 重复判定改用解析后的 Song.id / 提取 ID 做整窗身份比
-    /// 对（无身份条目按新增计，永不误触发）；总数已知且未拉
-    /// 满时中途网络失败整档判失败，不再把截断列表当成功。
-    /// v51 重写条目层（v50 设备实证：reqtype=1 原始 1125 活数、
-    /// 解析恒 0、无「仅id」——条目被旧 ID 门整页跳过）：容器
-    /// 多候选下钻（qqAssetEntries）、条目多候选包裹逐个试解析
-    /// （qqAssetParse）、ID 宽口径提取（qqAssetEntryID）；解析
-    /// 不成但提得出 ID 的收进 ids 供分发层补全（CgiGetTrackInfo
-    /// / DissInfo 对齐两路）；解析仍 0 时把第一条条目的键名
-    /// 清单写进探针定形。
+    /// 网页口单档探测：先单发大窗（sin=0、ein=2000）一口
+    /// 吃，吃不完再分页（span 100，sin 按每窗实际返回的原
+    /// 始条数步进），窗口上限 40；停点只有收满服务端总数、
+    /// 整窗重吐（本窗条目身份全已见）、断网与窗尽。不下去
+    /// 重：同歌在「我喜欢」里合法出现两次（v38 实证），保
+    /// 持服务端原序原数（重吐窗除外——整窗是旧窗重发，其
+    /// 解析歌不并入）。
+    /// v53（v52 设备实证：窗 2 整窗重吐停机、只得
+    /// 200/1125）：sin/ein 的窗口语义与服务端对不齐（服务
+    /// 端可能忽略 sin、或 ein 才是真正的量），不再猜——大
+    /// 窗优先、步进按实际返回数、停机只认逐歌新增为 0；
+    /// 未拉满已知总数时不整档作废：返回 songs=nil + 全量
+    /// ids（含已解析条目的 id），分发层照常走补全/对齐；
+    /// 总数未知时维持部分成功口径。
+    /// v52：整窗身份比对（解析 Song.id / 提取 ID），删
+    /// v51「页首 key 重复即停」的误截断。v51 条目层：容器
+    /// 多候选下钻（qqAssetEntries）、条目多候选包裹逐个试
+    /// 解析（qqAssetParse）、ID 宽口径提取（qqAssetEntry
+    /// ID）；解析不成但提得出 ID 的收进 ids 供补全；解析
+    /// 仍 0 时把第一条条目的键名清单写进探针定形。
     private func qqWebAssetAttempt(
         reqtype: Int, session: MusicSession
     ) async -> (songs: [Song]?, ids: [String], probe: String) {
         let pageSize = 100
+        let bigWindow = 2000
         var collected: [Song] = []
         var ids: [String] = []
         var seenIDs: Set<String> = []
@@ -2566,16 +2603,19 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         var idOnlyTotal = 0
         var serverTotal: Int?
         var seenIdentities: Set<String> = []
-        var windows = 0
+        var windowNews: [Int] = []
         var repeatedWindow = false
+        var cutShort = false
         var firstEntryKeys: String?
         var sin = 0
-        for pageIndex in 0..<40 {
+        var span = bigWindow
+        var windowIndex = 0
+        while windowIndex < 40 {
             let request: URLRequest
             do {
                 request = try SourceEndpoints.qqFavAssetRequest(
                     reqtype: reqtype, sin: sin,
-                    ein: sin + pageSize, session: session
+                    ein: sin + span, session: session
                 )
             } catch {
                 return (nil, ids, "reqtype=\(reqtype) 请求构造失败")
@@ -2584,22 +2624,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             do {
                 data = try await perform(request)
             } catch {
-                // v52：总数已知且未拉满——截断列表不冒充成功，
-                // 整档判失败走分发层补全/回退（已收 ids 保留）。
-                if let serverTotal, rawTotal < serverTotal {
-                    return (nil, ids, "reqtype=\(reqtype) 原始 "
-                        + "\(rawTotal) 解析 \(collected.count)"
-                        + " 服务端共 \(serverTotal) 窗\(windows)"
-                        + "（第 \(pageIndex + 1) 页网络失败，未拉满）")
-                }
-                if !collected.isEmpty {
-                    return (collected, ids, "reqtype=\(reqtype) 原始 "
-                        + "\(rawTotal) 解析 \(collected.count)"
-                        + " 窗\(windows)"
-                        + "（第 \(pageIndex + 1) 页网络失败，部分成功）")
-                }
-                return (nil, ids, "reqtype=\(reqtype) 请求失败："
-                    + error.localizedDescription)
+                // v53：断网停机——已拉到的不作废，跳到收尾按
+                // 「未拉满走补全 / 总数未知部分成功」处理。
+                cutShort = true
+                break
             }
             guard let json = try? JSONSerialization.jsonObject(
                 with: data
@@ -2614,7 +2642,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
             guard let pageEntries = Self.qqAssetEntries(in: payload)
             else {
-                if pageIndex == 0 {
+                if windowIndex == 0 {
                     let keys = payload.keys.sorted()
                         .joined(separator: "/")
                     return (nil, ids, "reqtype=\(reqtype) 无歌曲容器"
@@ -2628,58 +2656,83 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 ?? (payload["songnum"] as? Int) {
                 serverTotal = total
             }
-            if pageIndex == 0, let first = pageEntries.first {
+            if windowIndex == 0, let first = pageEntries.first {
                 firstEntryKeys = first.keys.sorted()
                     .joined(separator: ",")
             }
-            windows = pageIndex + 1
+            windowIndex += 1
             rawTotal += pageEntries.count
-            // v52：整窗身份比对——身份取解析出的 Song.id 或提
-            // 取 ID；两者皆无的条目按新增计（不让它触发重吐
-            // 误停）。本窗新增为 0 = 服务端在重吐旧窗，停。
+            // v53：逐歌身份比对——身份取解析出的 Song.id 或
+            // 提取 ID；两者皆无的条目按新增计（不让它触发重
+            // 吐误停）。本窗新增为 0 = 服务端在重吐旧窗：本
+            // 窗解析歌不并入（全是重发），停机走收尾。
             var windowNew = 0
+            var windowSongs: [Song] = []
             for entry in pageEntries {
-                if let song = Self.qqAssetParse(entry) {
-                    collected.append(song)
+                let parsed = Self.qqAssetParse(entry)
+                let (mid, numeric) = Self.qqAssetEntryID(entry)
+                // ids 收全量（解析成歌的也收）：未拉满时分发
+                // 层靠它补全，不再只收仅-id 条目。
+                if let anyID = mid ?? numeric ?? parsed?.id,
+                   !anyID.isEmpty,
+                   seenIDs.insert(anyID).inserted {
+                    ids.append(anyID)
+                }
+                if let song = parsed {
+                    windowSongs.append(song)
                     if seenIdentities.insert("s:" + song.id)
                         .inserted {
                         windowNew += 1
                     }
                     continue
                 }
-                let (mid, numeric) = Self.qqAssetEntryID(entry)
-                if let id = mid ?? numeric {
+                if mid != nil || numeric != nil {
                     idOnlyTotal += 1
-                    if seenIDs.insert(id).inserted {
-                        ids.append(id)
-                    }
-                    if seenIdentities.insert("i:" + id).inserted {
+                    if let id = mid ?? numeric,
+                       seenIdentities.insert("i:" + id).inserted {
                         windowNew += 1
                     }
                 } else {
                     windowNew += 1
                 }
             }
-            if pageIndex > 0, windowNew == 0 {
+            windowNews.append(windowNew)
+            if windowNew == 0 {
                 repeatedWindow = true
                 break
             }
-            if pageEntries.count < pageSize { break }
+            collected.append(contentsOf: windowSongs)
             if let serverTotal, rawTotal >= serverTotal { break }
-            sin += pageSize
+            // v53：sin 按本窗实际返回的原始条数步进（不按
+            // 请求 span），后续窗 span 回落 100。
+            sin += pageEntries.count
+            span = pageSize
         }
         var probe = "reqtype=\(reqtype) 原始 \(rawTotal)"
             + " 解析 \(collected.count)"
         if idOnlyTotal > 0 { probe += " 仅id \(idOnlyTotal)" }
         if let serverTotal { probe += " 服务端共 \(serverTotal)" }
-        probe += " 窗\(windows)"
+        // v53：每窗新增摘要（各窗新增身份数，>8 窗截断）。
+        var newsText = windowNews.map(String.init)
+            .joined(separator: "/")
+        if windowNews.count > 8 {
+            newsText = windowNews.prefix(8).map(String.init)
+                .joined(separator: "/") + "…"
+        }
+        probe += " 窗 " + (newsText.isEmpty ? "0" : newsText)
         if repeatedWindow { probe += " 重吐" }
+        if cutShort { probe += " 断网" }
         if collected.isEmpty {
             if let firstEntryKeys {
                 probe += " 首条键："
                     + String(firstEntryKeys.prefix(30))
             }
             return (nil, ids, probe)
+        }
+        // v53：已知总数未拉满——不整档作废、也不拿截断列
+        // 表冒充成功：songs=nil + 全量 ids 交分发层补全。
+        if let serverTotal, rawTotal < serverTotal {
+            return (nil, ids, probe + " 未拉满")
         }
         return (collected, ids, probe)
     }
