@@ -130,6 +130,15 @@ protocol MusicSourceAPI {
         qishuiSession: MusicSession?, cloudSongs: [Song]
     ) async -> (section: RecommendationSection,
                 likedDiagnostics: [String], anySuccess: Bool)
+    /// v56：三槽收藏指纹（前台快轮询专用）——每槽一次便宜调用，
+    /// 指纹串只判等/不等（QQ 网页口第一窗的总数+头部 ID 序 /
+    /// 网易我喜欢歌单 trackCount+updateTime / 汽水喜欢歌单详情
+    /// 第一页 ID 序+has_more）；未登录或该槽取指纹失败时不入
+    /// 字典，轮询方跳过该槽。槽键固定 "qq" / "ne" / "qs"。
+    func favoritesFingerprints(
+        qqSession: MusicSession?, neteaseSession: MusicSession?,
+        qishuiSession: MusicSession?
+    ) async -> [String: String]
     /// v23（工作流 D）：拉一个推荐歌单的全部歌曲（点开推荐歌单时用）。
     /// v28：汽水歌单走 QishuiClient（需 qishuiSession）。
     func playlistSongs(
@@ -1645,6 +1654,117 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         }
     }
 
+    /// v56：三槽收藏指纹——三槽并发各发一次便宜调用，与
+    /// likedOnlyFeed 同绑 v46/v47 TaskLocal（绕本地缓存 +
+    /// _juhe_ts 破服务端边缘缓存），否则指纹会被旧响应钉住、
+    /// 变化永远探不到。单槽失败只缺该槽，不拖垮整轮。
+    func favoritesFingerprints(
+        qqSession: MusicSession?, neteaseSession: MusicSession?,
+        qishuiSession: MusicSession?
+    ) async -> [String: String] {
+        var result: [String: String] = [:]
+        await withTaskGroup(of: (String, String?).self) { group in
+            if let qqSession {
+                group.addTask {
+                    let fp = await Self.$bypassResponseCache
+                        .withValue(true) {
+                            await Self.$bustServerCache
+                                .withValue(true) {
+                                    await self.qqFingerprint(
+                                        session: qqSession)
+                                }
+                        }
+                    return ("qq", fp)
+                }
+            }
+            if let neteaseSession {
+                group.addTask {
+                    let fp = await Self.$bypassResponseCache
+                        .withValue(true) {
+                            await Self.$bustServerCache
+                                .withValue(true) {
+                                    await self.neteaseFingerprint(
+                                        session: neteaseSession)
+                                }
+                        }
+                    return ("ne", fp)
+                }
+            }
+            if let qishuiSession {
+                group.addTask {
+                    let fp = await Self.$bypassResponseCache
+                        .withValue(true) {
+                            await Self.$bustServerCache
+                                .withValue(true) {
+                                    await QishuiClient.shared
+                                        .likedFingerprint(
+                                            record: QishuiRecord(
+                                                session: qishuiSession))
+                                }
+                        }
+                    return ("qs", fp)
+                }
+            }
+            for await (slot, fp) in group {
+                if let fp { result[slot] = fp }
+            }
+        }
+        return result
+    }
+
+    /// v56：QQ 指纹——网页口只拉第一窗（sin=0、ein=100，
+    /// reqtype 1 优先、0 兜底，与全量路的档位实证一致）：
+    /// 指纹 = 服务端总数 + 前 20 条条目 ID 序。新收藏/取消
+    /// 必落在头部或总数上，一窗足够判变；全量拉取仍走
+    /// qqLikedSongs 原路，本方法不产出歌曲。
+    private func qqFingerprint(
+        session: MusicSession
+    ) async -> String? {
+        for reqtype in [1, 0] {
+            guard let request = try? SourceEndpoints
+                    .qqFavAssetRequest(
+                        reqtype: reqtype, sin: 0, ein: 100,
+                        session: session),
+                  let data = try? await perform(request),
+                  let raw = try? JSONSerialization.jsonObject(
+                      with: data),
+                  let json = raw as? [String: Any],
+                  (json["code"] as? Int) == 0,
+                  let payload = json["data"] as? [String: Any],
+                  let entries = Self.qqAssetEntries(in: payload),
+                  !entries.isEmpty
+            else { continue }
+            let total = (payload["totalsong"] as? Int)
+                ?? (payload["total"] as? Int)
+                ?? (payload["totalsongnum"] as? Int)
+                ?? (payload["songnum"] as? Int)
+            let head = entries.prefix(20).map { entry -> String in
+                let (mid, numeric) = Self.qqAssetEntryID(entry)
+                return mid ?? numeric
+                    ?? Self.qqAssetParse(entry)?.id ?? ""
+            }
+            return "t\(total ?? -1)|"
+                + head.joined(separator: ",")
+        }
+        return nil
+    }
+
+    /// v56：网易指纹——用户歌单列表一次调用（与全量路同一
+    /// neteaseUserPlaylists），取首张（我喜欢，与 neteaseLibrary
+    /// 同口径）的 trackCount + updateTime。列表接口本身即
+    /// 强一致读数（v53 设备实证歌单回退路更新正常），计数或
+    /// 更新时间任一变即判变。
+    private func neteaseFingerprint(
+        session: MusicSession
+    ) async -> String? {
+        let (playlists, _) = await neteaseUserPlaylists(
+            session: session)
+        guard let first = playlists?.first else { return nil }
+        let count = (first["trackCount"] as? Int) ?? -1
+        let updated = (first["updateTime"] as? Int) ?? 0
+        return "c\(count)|u\(updated)"
+    }
+
     // MARK: - 汽水用户数据（v28）
 
     /// 汽水侧失败的统一诊断文案：登录失效类错误一律明示
@@ -2429,25 +2549,30 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 1100/服务端 1125、第二窗重吐）——发布集（补全/对齐）
     /// 之外再按同序前段从 DissInfo 补尾（尾补 +M，见函数内
     /// tailAppend），最早的一批喜欢靠这条回来。
+    /// v56：尾补改差集版（见函数内 tailDifference）——v54 的
+    /// 按序丢前 rawCovered 条在设备上未生效且未触发时不留
+    /// 字样；v56 不再假设同序：DissInfo 全量与发布集做差集
+    /// 追加，尾补探针每个出口恒打（补入数/差集空/未触发
+    /// 原因）。验收：手动刷新后发布总数 == 服务端总数。
     private func qqLikedSongs(
         session: MusicSession
     ) async -> (songs: [Song], diagnostic: String) {
         let web = await qqLikedSongsViaWebAsset(session: session)
-        if let result = web.result {
-            return result
-        }
-        // v54：尾补——网页口 sin 被忽略、恒返首段时，尾巴
-        // （最早的一批喜欢）永远拉不到：把网页口原始覆盖视
-        // 为与 DissInfo 歌单列表同序的前段，歌单列表丢弃前
-        // rawCovered 条，其余不在发布集内的按序追加。发布
-        // 集按 Song.id + 数字 id 双键判（含追加中的自去重）。
-        func tailAppend(
+        // v56：尾补（差集版，取代 v54 的按序丢前段——v54 在
+        // 设备上未生效且页脚无「尾补」字样：触发条件苛刻、
+        // 未触发时不留任何字样，无从判读）：拉全 DissInfo
+        // 列表，与发布集做差集（发布集没有的、DissInfo 里
+        // 有的，按 DissInfo 原序追加），双键去重（Song.id +
+        // qqNumericId，与 v54 同口径）。不再假设两路同序、
+        // 不再依赖 rawCovered/serverTotal 才触发。探针恒打：
+        // 补入数 / 差集空 / 未触发原因，每个出口都带尾补段，
+        // 验收口径 = 发布总数 == 网页口服务端总数。
+        func tailDifference(
             published: [Song], diss: [Song]
-        ) -> [Song] {
-            guard let total = web.serverTotal,
-                  web.rawCovered > 0,
-                  web.rawCovered < total,
-                  diss.count > web.rawCovered else { return [] }
+        ) -> (tail: [Song], note: String) {
+            if diss.isEmpty {
+                return ([], "尾补 未触发：DissInfo空")
+            }
             var keys: Set<String> = []
             for song in published {
                 keys.insert(song.id)
@@ -2456,7 +2581,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 }
             }
             var tail: [Song] = []
-            for song in diss.dropFirst(web.rawCovered) {
+            for song in diss {
                 if keys.contains(song.id) { continue }
                 if let numeric = song.qqNumericId,
                    keys.contains(String(numeric)) { continue }
@@ -2466,7 +2591,29 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 }
                 tail.append(song)
             }
-            return tail
+            return (tail, tail.isEmpty
+                ? "尾补 +0（差集空）" : "尾补 +\(tail.count)")
+        }
+        if let result = web.result {
+            // 网页口直出：已知总数且已满 → 不需尾补（探针仍打）；
+            // 未满或总数未知 → 照常差集补尾（差集为空即真满）。
+            if let total = web.serverTotal,
+               result.songs.count >= total {
+                return (result.songs, result.diagnostic
+                    + "；尾补 不需（直出已满 \(total)）")
+            }
+            let diss = await qqLikedSongsViaDiss(session: session)
+            let (tail, note) = tailDifference(
+                published: result.songs, diss: diss.songs
+            )
+            if tail.isEmpty {
+                return (result.songs, result.diagnostic
+                    + "；\(note)")
+            }
+            let final = result.songs + tail
+            return (final, "我喜欢成功：\(final.count) 首"
+                + "（网页口直出 \(result.songs.count)；\(note)"
+                + "；网页口：\(web.probe)）")
         }
         // v51 补全第一路：网页口 ID 全集 → CgiGetTrackInfo 按
         // mid 批量补全（安卓 songDetail 实证口，见 V51-NOTES）。
@@ -2475,24 +2622,18 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             let completed = await qqSongsByMids(web.ids, session: session)
             if completed.count >= 10,
                completed.count * 10 >= web.ids.count * 9 {
-                var final = completed
-                var tailNote = ""
-                // v54：已知短缺时才为尾补多拉一次 DissInfo。
-                if let total = web.serverTotal,
-                   web.rawCovered > 0, web.rawCovered < total {
-                    let diss = await qqLikedSongsViaDiss(
-                        session: session
-                    )
-                    let tail = tailAppend(
-                        published: completed, diss: diss.songs
-                    )
-                    if !tail.isEmpty {
-                        final += tail
-                        tailNote = "；尾补 +\(tail.count)"
-                    }
-                }
+                // v56：补全路恒做尾补——另拉一次 DissInfo 做
+                // 差集（网页口够不着的最老一批靠它回来），尾
+                // 补段恒入诊断。
+                let diss = await qqLikedSongsViaDiss(
+                    session: session
+                )
+                let (tail, note) = tailDifference(
+                    published: completed, diss: diss.songs
+                )
+                let final = completed + tail
                 return (final, "我喜欢成功：\(final.count) 首"
-                    + "（网页口ID补全 \(completed.count)\(tailNote)"
+                    + "（网页口ID补全 \(completed.count)；\(note)"
                     + "；网页口：\(web.probe)）")
             }
         }
@@ -2516,15 +2657,14 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
             if ordered.count >= 10,
                ordered.count * 10 >= fallback.songs.count * 9 {
-                // v54：对齐路复用已拉的 fallback 直接补尾。
-                let tail = tailAppend(
+                // v56：对齐路复用已拉的 fallback 做差集尾补，
+                // 尾补段恒入诊断。
+                let (tail, note) = tailDifference(
                     published: ordered, diss: fallback.songs
                 )
                 let final = ordered + tail
-                let tailNote = tail.isEmpty
-                    ? "" : "；尾补 +\(tail.count)"
                 return (final, "我喜欢成功：\(final.count) 首"
-                    + "（网页口ID对齐 \(ordered.count)\(tailNote)"
+                    + "（网页口ID对齐 \(ordered.count)；\(note)"
                     + "；网页口：\(web.probe)）")
             }
         }
@@ -2545,6 +2685,9 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             if !web.probe.isEmpty {
                 diagnostic += "；网页口：\(web.probe)"
             }
+            // v56：尾补探针恒打——纯回退路没有网页口发布集可
+            // 做差集，明写未触发原因，不留空白。
+            diagnostic += "；尾补 未触发：网页口无发布集"
         }
         return (fallback.songs, diagnostic)
     }
