@@ -531,6 +531,15 @@ final class QishuiClient: ObservableObject {
     /// id 出现 ≥2 次的首个曲目标题（截断）——判「少一首」
     /// 是否被重复条目顶替。likedPlaylistSongs 每轮写。
     private var playlistDuplicateTitle: String = ""
+    /// v61（任务三）：喜欢详情逐条转储——原始 media_entities
+    /// 总数 vs 解析成功数 + 已接受条目的 media/type 类字段
+    /// 值序列 + 未接受条目（前 3 条）的顶层键名与疑似 id/
+    /// 标题。官方 8 首聚合只拉到 7 首、名单点名独缺《遇
+    /// 见》：它到底是被解析拒了、还是原始响应根本没下发，
+    /// 靠本探针一屏定论。likedPlaylistSongs 写、likedSongs
+    /// 拼进探针（口径同 playlistPageProbe：多次调用以最后
+    /// 一次为准）。
+    private var playlistEntryDump: String = ""
     /// v43（ITEM W1）：最近一次取消收藏实际发了什么（只记发数与
     /// 第二发的 key 类型，不记任何 id 值）。由 setCollected 写、
     /// MusicSourceAPI.qishuiLikedSongs 读后清空并拼进首页诊断行，
@@ -1570,6 +1579,11 @@ extension QishuiClient {
             nameReport += " 重复:\(playlistDuplicateTitle)"
         }
         lastCollectionProbe += nameReport
+        // v61（任务三）：逐条转储段（原始 vs 解析 + 拒收条
+        // 目形状）——《遇见》是被拒收还是未下发，看这一段。
+        if !playlistEntryDump.isEmpty {
+            lastCollectionProbe += " 逐条[\(playlistEntryDump)]"
+        }
         return merged
     }
 
@@ -2340,6 +2354,7 @@ extension QishuiClient {
         playlistDetailKeys = ""
         playlistPageProbe = ""
         playlistDuplicateTitle = ""
+        playlistEntryDump = ""
         // v54：页级探针素材——每页原始条数、停因、末页
         // has_more。v53 设备实证详情顶层确有 has_more /
         // next_cursor、曲目在 media_entities（键名清单在
@@ -2356,6 +2371,11 @@ extension QishuiClient {
         var ctPrimaryIsEntity = false
         var ctPathHits = 0
         var ctEntriesSeen = 0
+        // v61（任务三）：逐条转储素材（全页累计）——已接受
+        // 条目的 media/type 类字段值（与条目同序）、未接受
+        // 条目的键名 + 疑似 id/标题（只留前 3 条）。
+        var entryDumpAccepted: [String] = []
+        var entryDumpRejected: [String] = []
         var pageStop = "上限"
         var lastHasMore = false
         var emptyStreak = 0
@@ -2432,8 +2452,21 @@ extension QishuiClient {
             for entry in entries {
                 if let song = Self.songFromCollectionEntry(entry) {
                     songs.append(song)
+                    // v61（任务三）：已接受条目记其 media/
+                    // type 类字段值（《遇见》若是某种特殊类
+                    // 型被另一路拒收，接受侧的类型序列也能
+                    // 对照出异常值）。
+                    entryDumpAccepted.append(
+                        Self.entryTypeTag(entry))
                 } else {
                     unpackFailed += 1
+                    // v61（任务三）：未接受条目留键名与疑似
+                    // id/标题——被拒原因（嵌套层级/类型不同
+                    // /字段缺失）从形状直接判读。
+                    if entryDumpRejected.count < 3 {
+                        entryDumpRejected.append(
+                            Self.rejectedEntryDump(entry))
+                    }
                 }
             }
             lastCollectionProbe = "探针：\(collectionProbePrefix)"
@@ -2493,6 +2526,19 @@ extension QishuiClient {
         }) {
             playlistDuplicateTitle = String(dup.title.prefix(8))
         }
+        // v61（任务三）：逐条转储收尾——原始条数（rawTotal，
+        // 全页累计）vs 解析成功数（songs，去重前）同行亮出：
+        // 原始 == 解析 = 缺的歌根本没在详情响应里（服务端未
+        // 下发）；原始 > 解析 = 有条目被解析拒收，拒因看
+        // 「拒」段的键名与字段形状。整段截断 300 字。
+        var entryDump = "原始\(rawTotal) 解析\(songs.count)"
+            + " 收型["
+            + entryDumpAccepted.joined(separator: ",") + "]"
+        if !entryDumpRejected.isEmpty {
+            entryDump += " 拒["
+                + entryDumpRejected.joined(separator: "¦") + "]"
+        }
+        playlistEntryDump = String(entryDump.prefix(300))
         var seen: Set<String> = []
         var result = songs.filter { seen.insert($0.id).inserted }
         // v52：ID 全集对差补全——ID 集比实拉多时，缺的多半
@@ -2691,6 +2737,65 @@ extension QishuiClient {
             song.qishuiMediaID = mediaID
         }
         return song
+    }
+
+    /// v61（任务三）：已接受条目的 media/type 类字段值——
+    /// 条目顶层、media 子对象、track_entity 子对象依次找
+    /// media_type / mediaType / type（标量才记，字符串截
+    /// 10 字），全无记「-」。与条目同序成序列拼进逐条转
+    /// 储，判某首是不是异类类型。
+    private static func entryTypeTag(_ entry: [String: Any]) -> String {
+        let media = QishuiJSON.obj(entry, "media")
+        let entity = trackEntity(from: entry)
+        for dict in [entry, media, entity] {
+            for key in ["media_type", "mediaType", "type"] {
+                if let value = dict[key] as? Int {
+                    return String(value)
+                }
+                if let value = dict[key] as? String,
+                   !value.isEmpty {
+                    return String(value.prefix(10))
+                }
+            }
+        }
+        return "-"
+    }
+
+    /// v61（任务三）：未接受条目的转储——顶层键名（排序、
+    /// 逗号连接）+ 疑似 id / 标题字段值：依次在条目本体、
+    /// track_entity、media 与两处 base_info 里找 id /
+    /// media_id / track_id 与 name / title（QishuiJSON.str
+    /// 兼收数字形），值各截断 40 字；整条截断 90 字防探
+    /// 针灌爆。
+    private static func rejectedEntryDump(
+        _ entry: [String: Any]
+    ) -> String {
+        let keys = entry.keys.sorted().joined(separator: ",")
+        let entity = trackEntity(from: entry)
+        let media = QishuiJSON.obj(entry, "media")
+        let dicts = [entry, entity, media,
+                     QishuiJSON.obj(entry, "base_info"),
+                     QishuiJSON.obj(entity, "base_info")]
+        var idText = ""
+        for dict in dicts {
+            for key in ["id", "media_id", "track_id"] {
+                let value = QishuiJSON.str(dict, key)
+                if !value.isEmpty { idText = value; break }
+            }
+            if !idText.isEmpty { break }
+        }
+        var nameText = ""
+        for dict in dicts {
+            for key in ["name", "title"] {
+                let value = QishuiJSON.str(dict, key)
+                if !value.isEmpty { nameText = value; break }
+            }
+            if !nameText.isEmpty { break }
+        }
+        let text = "键:\(keys)"
+            + " id=\(String(idText.prefix(40)))"
+            + " 名=\(String(nameText.prefix(40)))"
+        return String(text.prefix(90))
     }
 
     /// 安卓 songFromEntry 的同构：先拿条目本体当 track 试解析；
