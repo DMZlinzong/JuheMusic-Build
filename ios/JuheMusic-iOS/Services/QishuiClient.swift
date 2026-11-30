@@ -483,6 +483,12 @@ final class QishuiClient: ObservableObject {
     /// v42 探针前缀（请求事实部分，likedSongs 拼接用；
     /// 存储属性必须在类主体声明，不能放扩展）。
     private var collectionProbePrefix: String = ""
+    /// v51：喜欢歌单详情响应里服务端自报的曲目数与更新时间
+    /// （likedPlaylistSongs 首页抓、likedSongs 拼探针用）：
+    /// 自报与实拉不一致 = 服务端生成滞后；自报与实拉一致
+    /// 而与官方 App 不一致 = 缺的歌不在歌单系统里。
+    private var playlistSelfCount: Int?
+    private var playlistSelfUpdated: String?
     /// v43（ITEM W1）：最近一次取消收藏实际发了什么（只记发数与
     /// 第二发的 key 类型，不记任何 id 值）。由 setCollected 写、
     /// MusicSourceAPI.qishuiLikedSongs 读后清空并拼进首页诊断行，
@@ -1162,10 +1168,42 @@ extension QishuiClient {
         // 收藏集、歌单 8 小时不更新（见 V48-NOTES）。收藏集拉取
         // 失败不拖垮整槽（歌单结果照常发布，探针标注失败），
         // 探针分开记「歌单 N / 收藏集 M / 合并 K」。
+        // v51：收藏集改三变体探针并集（见 collectedSongsVariant
+        // 与 V51-NOTES 改法 3b）——v50 设备实证红心新加的歌两
+        // 集合都读不到（歌单 4 / 收藏集 0、实际 5），疑似读法
+        // 盲区：a 现行（item_types [track] + 首中提取）、b 全
+        // 类型（不带 item_types）、c 全扫提取（扫 mixed 内全
+        // 部数组）；每变体原始条数入探针，解析出的曲目取并集
+        // 并入合并。b/c 失败只记「错」，不拖垮整槽。
         var collected: [Song] = []
         var collectedNote = ""
+        var variantProbe = ""
         do {
-            collected = try await collectedSongs(record: record)
+            let variantA = try await collectedSongsVariant(
+                record: record, itemTypes: ["track"], scanAll: false
+            )
+            let variantB = try? await collectedSongsVariant(
+                record: record, itemTypes: nil, scanAll: false
+            )
+            let variantC = try? await collectedSongsVariant(
+                record: record, itemTypes: ["track"], scanAll: true
+            )
+            var seenCollected: Set<String> = []
+            for song in variantA.songs + (variantB?.songs ?? [])
+                + (variantC?.songs ?? []) {
+                if seenCollected.insert(song.id).inserted {
+                    collected.append(song)
+                }
+            }
+            func rawText(_ variant: CollectionVariantResult?) -> String {
+                guard let variant else { return "错" }
+                return String(variant.raw)
+            }
+            variantProbe = " 变体 a\(variantA.raw)"
+                + "/b\(rawText(variantB))/c\(rawText(variantC))"
+            if let total = variantA.totalNum {
+                variantProbe += "（共\(total)）"
+            }
         } catch {
             collectedNote = "（收藏集拉取失败）"
         }
@@ -1181,10 +1219,31 @@ extension QishuiClient {
             seenKeys.formUnion(keys)
             merged.append(song)
         }
+        // v51：歌单数后拼服务端自报（有才拼），收藏集数后拼
+        // 变体原始计数——判读：自报 ≠ 实拉 = 服务端生成滞后；
+        // 自报 = 实拉 ≠ 实际 = 缺的歌不在歌单系统，看变体哪
+        // 一档捞得到它。
+        var selfReport = ""
+        if let selfCount = playlistSelfCount {
+            selfReport = "（自报 \(selfCount)"
+            if let updated = playlistSelfUpdated {
+                selfReport += " 更新 \(updated)"
+            }
+            selfReport += "）"
+        }
         lastCollectionProbe = "探针：\(collectionProbePrefix)"
-            + " 歌单 \(playlistSongs.count) / 收藏集 \(collected.count)"
+            + " 歌单 \(playlistSongs.count)\(selfReport)"
+            + " / 收藏集 \(collected.count)\(variantProbe)"
             + " / 合并 \(merged.count)\(collectedNote)"
         return merged
+    }
+
+    /// v51：收藏集单变体结果（原始条数 = 提取到的条目数、
+    /// 解析前；totalNum = 首页响应 data.total_num 自报）。
+    private struct CollectionVariantResult {
+        var songs: [Song]
+        var raw: Int
+        var totalNum: Int?
     }
 
     /// v48：收藏集曲目（/me/collection/mixed/，签名）分页拉全——
@@ -1193,17 +1252,34 @@ extension QishuiClient {
     /// item_types ["track"]}、首游标 ""、条目走 collectionEntries
     /// 多层下钻、分页字段 data 层优先 mixed 内层次之、逐条
     /// appendTracks（条目级类型过滤 + songFromCollectionEntry）。
-    private func collectedSongs(record: QishuiRecord) async throws -> [Song] {
+    /// v51：参数化为变体（itemTypes nil = 不带过滤参数；
+    /// scanAll = 提取改走 collectionEntriesAll 全扫），供
+    /// likedSongs 三变体探针并集（改法见 V51-NOTES 3b）。
+    private func collectedSongsVariant(
+        record: QishuiRecord, itemTypes: [String]?, scanAll: Bool
+    ) async throws -> CollectionVariantResult {
         var songs: [Song] = []
+        var raw = 0
+        var totalNum: Int?
         var cursor = ""
         var seenCursors: Set<String> = []
         for _ in 0..<500 {
             guard seenCursors.insert(cursor).inserted else { break }
-            let data = try await platform(path: "/me/collection/mixed/", body: [
-                "count": 100, "cursor": cursor, "item_types": ["track"],
-            ], signed: true, record: record)
-            let (_, entries) = collectionEntries(from: data)
+            var body: [String: Any] = ["count": 100, "cursor": cursor]
+            if let itemTypes { body["item_types"] = itemTypes }
+            let data = try await platform(
+                path: "/me/collection/mixed/", body: body,
+                signed: true, record: record
+            )
+            if cursor.isEmpty {
+                let total = QishuiJSON.num(data, "total_num")
+                if total > 0 { totalNum = Int(total) }
+            }
+            let entries = scanAll
+                ? collectionEntriesAll(from: data)
+                : collectionEntries(from: data).entries
             if entries.isEmpty { break }
+            raw += entries.count
             for entry in entries {
                 _ = appendTracks(fromCollectionEntry: entry, into: &songs)
             }
@@ -1220,7 +1296,45 @@ extension QishuiClient {
             cursor = next
         }
         var seen: Set<String> = []
-        return songs.filter { seen.insert($0.id).inserted }
+        let deduped = songs.filter { seen.insert($0.id).inserted }
+        return CollectionVariantResult(
+            songs: deduped, raw: raw, totalNum: totalNum
+        )
+    }
+
+    /// v51：收藏集全扫提取——与 collectionEntries（只取首中
+    /// 一个数组）相对：data 层候选键数组 + mixed 对象内全部
+    /// 数组值（及其一层子对象内的数组）+ data 层其余字典数
+    /// 组，全部拼接返回。多分类数组并存时后面的分类不再被
+    /// 首中截断；条目级类型过滤仍由 appendTracks 把关。
+    private func collectionEntriesAll(
+        from data: [String: Any]
+    ) -> [[String: Any]] {
+        var out: [[String: Any]] = []
+        for key in ["mixed_collections", "items", "media",
+                    "media_list"] {
+            out += QishuiJSON.arr(data, key)
+        }
+        let mixed = QishuiJSON.obj(data, "mixed_collections")
+        if !mixed.isEmpty {
+            for value in mixed.values {
+                if let array = value as? [[String: Any]] {
+                    out += array
+                } else if let inner = value as? [String: Any] {
+                    for innerValue in inner.values {
+                        if let array = innerValue as? [[String: Any]] {
+                            out += array
+                        }
+                    }
+                }
+            }
+        }
+        for (key, value) in data where key != "mixed_collections" {
+            if let array = value as? [[String: Any]] {
+                out += array
+            }
+        }
+        return out
     }
 
     /// v40（ITEM Q1）：收藏条目数组的多层取数，返回 (命中路径, 条目)。
@@ -1306,12 +1420,15 @@ extension QishuiClient {
         var seenCursors: Set<String> = []
         var rawTotal = 0
         var unpackFailed = 0
+        playlistSelfCount = nil
+        playlistSelfUpdated = nil
         for _ in 0..<500 {
             guard seenCursors.insert(cursor).inserted else { break }
             let data = try await platform(path: "/playlist/detail/", body: [
                 "playlist_id": playlistID, "owner_id": ownerID,
                 "count": 100, "cursor": cursor, "type": 1,
             ], signed: signed, record: record)
+            if cursor.isEmpty { capturePlaylistSelfReport(data) }
             var entries = QishuiJSON.arr(data, "media_entities")
             if entries.isEmpty { entries = QishuiJSON.arr(data, "media_list") }
             if entries.isEmpty { break }
@@ -1333,6 +1450,58 @@ extension QishuiClient {
         }
         var seen: Set<String> = []
         return songs.filter { seen.insert($0.id).inserted }
+    }
+
+    /// v51：从歌单详情首页响应里抓服务端自报——容器按
+    /// [data / data.playlist / 其 base_info / data.base_info]
+    /// 找：计数键 [track_count/trackCount/total_num/
+    /// song_count/media_count/total] 首中即记（>0 才算）；
+    /// 更新时间键 [update_time/updated_at/modify_time/
+    /// last_update_time]，字符串直记、数字按 epoch（秒/毫秒
+    /// 自适应）格式化为「MM-dd HH:mm」。都没有就留空，探针
+    /// 不拼自报段。
+    private func capturePlaylistSelfReport(_ data: [String: Any]) {
+        var containers: [[String: Any]] = [data]
+        let playlist = QishuiJSON.obj(data, "playlist")
+        if !playlist.isEmpty {
+            containers.append(playlist)
+            let base = QishuiJSON.obj(playlist, "base_info")
+            if !base.isEmpty { containers.append(base) }
+        }
+        let base = QishuiJSON.obj(data, "base_info")
+        if !base.isEmpty { containers.append(base) }
+        countSearch: for container in containers {
+            for key in ["track_count", "trackCount", "total_num",
+                        "song_count", "media_count", "total"] {
+                let value = QishuiJSON.num(container, key)
+                if value > 0 {
+                    playlistSelfCount = Int(value)
+                    break countSearch
+                }
+            }
+        }
+        updateSearch: for container in containers {
+            for key in ["update_time", "updated_at", "modify_time",
+                        "last_update_time"] {
+                var text = QishuiJSON.str(container, key)
+                if text.isEmpty {
+                    let value = QishuiJSON.num(container, key)
+                    if value > 0 {
+                        let seconds = value > 10_000_000_000
+                            ? Double(value) / 1000 : Double(value)
+                        let formatter = DateFormatter()
+                        formatter.dateFormat = "MM-dd HH:mm"
+                        text = formatter.string(
+                            from: Date(timeIntervalSince1970: seconds)
+                        )
+                    }
+                }
+                if !text.isEmpty {
+                    playlistSelfUpdated = text
+                    break updateSearch
+                }
+            }
+        }
     }
 
     /// v43（ITEM W1）：条目级 media_id（安卓 songFromEntry 兜底序：
