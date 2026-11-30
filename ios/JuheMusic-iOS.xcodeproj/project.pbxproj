@@ -32,6 +32,7 @@
 		1E9BFEE765D8630105CAD8ED /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF9548D0DF13DE85021BCC75 /* SettingsView.swift */; };
 		310BF0EC691D677692957C1B /* QRLoginView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 896E94B70B76F7FDBDD11936 /* QRLoginView.swift */; };
 		3EEDD9C65CD4CD41A48F89EE /* NeteaseWebLoginView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3D9B8BE9E01A159F5E6472C /* NeteaseWebLoginView.swift */; };
+		241197A7B2F44419AD6ED0A3 /* QishuiWebLoginView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B2D98412E71A27148579D69 /* QishuiWebLoginView.swift */; };
 		1421C3DBD32E6DA8908BA751 /* DownloadOptionsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD56E7E88498F7C825B7E49C /* DownloadOptionsSheet.swift */; };
 		A6070B9CF28E71610AA267AE /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 76024AAC0CB0192D7168201F /* Assets.xcassets */; };
 		F81C5B5FA7A23AB0FF72BA2F /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 07A3A6FC6EAC69D5E03107E9 /* AVFoundation.framework */; };
@@ -65,6 +66,7 @@
 		AF9548D0DF13DE85021BCC75 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		896E94B70B76F7FDBDD11936 /* QRLoginView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRLoginView.swift; sourceTree = "<group>"; };
 		B3D9B8BE9E01A159F5E6472C /* NeteaseWebLoginView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NeteaseWebLoginView.swift; sourceTree = "<group>"; };
+		9B2D98412E71A27148579D69 /* QishuiWebLoginView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QishuiWebLoginView.swift; sourceTree = "<group>"; };
 		AD56E7E88498F7C825B7E49C /* DownloadOptionsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadOptionsSheet.swift; sourceTree = "<group>"; };
 		76024AAC0CB0192D7168201F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		79AA41CA0FBC35CE41940202 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -139,6 +141,7 @@
 				AF9548D0DF13DE85021BCC75 /* SettingsView.swift */,
 				896E94B70B76F7FDBDD11936 /* QRLoginView.swift */,
 				B3D9B8BE9E01A159F5E6472C /* NeteaseWebLoginView.swift */,
+				9B2D98412E71A27148579D69 /* QishuiWebLoginView.swift */,
 				AD56E7E88498F7C825B7E49C /* DownloadOptionsSheet.swift */,
 			);
 			name = Views;
@@ -278,6 +281,7 @@
 				1E9BFEE765D8630105CAD8ED /* SettingsView.swift in Sources */,
 				310BF0EC691D677692957C1B /* QRLoginView.swift in Sources */,
 				3EEDD9C65CD4CD41A48F89EE /* NeteaseWebLoginView.swift in Sources */,
+				241197A7B2F44419AD6ED0A3 /* QishuiWebLoginView.swift in Sources */,
 				1421C3DBD32E6DA8908BA751 /* DownloadOptionsSheet.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
