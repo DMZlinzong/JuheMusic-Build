@@ -272,6 +272,27 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         defer { qqWriteProbeLock.unlock() }
         return qqWriteProbeText.map { " \($0)" } ?? ""
     }
+    /// v61（任务二 b）：最近一次 QQ 写的逐试参数账——每次
+    /// Add/Del 尝试（含 v60 的那次重试）都追加一条「QQ写参
+    /// id=<数字id> type=<songType 或空> 试<1/2> code=<回包
+    /// 码>」，与上方的重试结论分开存（结论是覆盖式、参数账
+    /// 是追加式），组装层两个后缀都拼进 QQ 诊断行。Del 恒
+    /// 2001 到底发的是什么 type，下一张截图按此定论。
+    private static var qqWriteParamProbeText: String?
+    static func recordQQWriteParamProbe(_ text: String) {
+        qqWriteProbeLock.lock()
+        if let existing = qqWriteParamProbeText {
+            qqWriteParamProbeText = existing + " " + text
+        } else {
+            qqWriteParamProbeText = text
+        }
+        qqWriteProbeLock.unlock()
+    }
+    static func qqWriteParamProbeSuffix() -> String {
+        qqWriteProbeLock.lock()
+        defer { qqWriteProbeLock.unlock() }
+        return qqWriteParamProbeText.map { " \($0)" } ?? ""
+    }
     /// v59：网易喜欢歌单最近一次 trackCount（neteaseLibrary
     /// 本体在拿到歌单列表处写，likelist 胜出时同样有效）。
     private var lastNEAuthority: Int?
@@ -287,6 +308,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 键名（只键名）——QQ 两口键名全表与网页口首键对照，
     /// 定论 Diss 条目有没有收藏时间字段。
     private var lastDissFirstKeys: String = ""
+    /// v61（任务一）：序检探针素材——qqLikedSongsImpl 各发布
+    /// 路在返回前记下「网页口序」（发布基底前 5 首标题、各截
+    /// 6 字、逗号连接），外壳 qqLikedSongs 重排后拼「序检
+    /// 网[…]·D[…]·发[…]」，一屏判读网页序 / DissInfo 序 /
+    /// 发布序三者是否一致。
+    private var lastQQBaseOrderText: String = ""
 
     /// v59：ID 集短哈希（序无关）——收敛对账与汽水「ID 集连
     /// 续两次相同」判据用；排序后拼接再走 FNV 短哈希，条数
@@ -1724,8 +1751,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 lists: mergeLists, index: 2)
         }
         // v60（任务一）：最近一次 QQ 写重试结论拼 QQ 行尾。
+        // v61（任务二 b）：逐试参数账紧随其后。
         if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
             diagnostics[idx] += Self.qqWriteProbeSuffix()
+            diagnostics[idx] += Self.qqWriteParamProbeSuffix()
         }
         likedDiagnostics = diagnostics.filter {
             $0.hasPrefix("QQ 我喜欢") || $0.hasPrefix("网易 我喜欢")
@@ -1943,8 +1972,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 lists: mergeLists, index: 2)
         }
         // v60（任务一）：QQ 写重试结论，口径同 homeFeed 组装路。
+        // v61（任务二 b）：逐试参数账紧随其后。
         if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
             diagnostics[idx] += Self.qqWriteProbeSuffix()
+            diagnostics[idx] += Self.qqWriteParamProbeSuffix()
         }
         let section = RecommendationSection(
             title: "收藏歌曲", items: likedItems,
@@ -2310,14 +2341,27 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 ]],
             ]
             let writeMethod = collected ? "AddSonglist" : "DelSonglist"
+            // v61（任务二 b）：逐试参数账——每次尝试（首试与
+            // v60 的重试）都把实际发的 id/type 与回包码记进
+            // 写参探针：type 取 Song.qqSongType 原值（nil 记
+            // 「空」，与写参里的 ?? 0 区分开——2001 取证要看
+            // 的正是「歌身上到底有没有 type」）。
             func writeAttempt(
-                _ session: MusicSession
+                _ session: MusicSession, attempt: Int
             ) async -> (data: [String: Any]?, failure: String?) {
-                await qqCGICall(
+                let outcome = await qqCGICall(
                     module: "music.musicasset.PlaylistDetailWrite",
                     method: writeMethod, param: writeParam,
                     session: session
                 )
+                let attemptCode = (outcome.data?["retCode"] as? Int)
+                    ?? (outcome.data?["code"] as? Int)
+                    ?? Self.qqCodeFromFailure(outcome.failure)
+                Self.recordQQWriteParamProbe(
+                    "QQ写参 id=\(numericId) type="
+                    + (song.qqSongType.map(String.init) ?? "空")
+                    + " 试\(attempt) code=\(attemptCode ?? -1)")
+                return outcome
             }
             func writeSucceeded(
                 _ result: (data: [String: Any]?, failure: String?)
@@ -2326,7 +2370,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 let code = (data["retCode"] as? Int) ?? (data["code"] as? Int)
                 return code == nil || code == 0
             }
-            var result = await writeAttempt(session)
+            var result = await writeAttempt(session, attempt: 1)
             if !writeSucceeded(result) {
                 // v60（任务一）：v59 设备实证 v40 重试仍不够——
                 // 用户在聚合内取消 QQ 收藏第一次必败（服务端
@@ -2346,7 +2390,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 // 结论由写探针记录（QQ写 重试后成/重试仍败）。
                 let refreshed = Self.refreshedQQSession(from: session)
                 try? await Task.sleep(nanoseconds: 800_000_000)
-                result = await writeAttempt(refreshed)
+                result = await writeAttempt(refreshed, attempt: 2)
                 if writeSucceeded(result) {
                     Self.recordQQWriteProbe("QQ写 重试后成")
                 } else {
@@ -3205,6 +3249,42 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 diagnostic += " 交集剔\(removed)"
             }
         }
+        // v61（任务一）：发布序改 DissInfo 真序——此前发布集
+        // 是「网页口前段 + DissInfo 差集补尾」的拼接序，与
+        // 服务端收藏时间序（= DissInfo 返回序）不一致，估时
+        // 排序的位次输入被拼歪。本程 DissInfo 全量已在补尾
+        // / 对齐 / 回退路落进 qqDissCache（同账号、非空才
+        // 用）：按其序列给发布集编号重排（双键口径与交集裁
+        // 剪同：Song.id + 数字 id，同 id 重复条目共享首位
+        // 排名、稳定保序）；不在 DissInfo 中的保持相对顺序
+        // 附尾（刚新增、Diss 尚未物化的歌不被甩乱）。只重
+        // 排、不增删：交集裁剪结论与下方收敛计数不受影响。
+        if let cache = qqDissCache,
+           cache.accountID == session.accountID,
+           !cache.songs.isEmpty {
+            var rank: [String: Int] = [:]
+            for (index, dissSong) in cache.songs.enumerated() {
+                if rank[dissSong.id] == nil {
+                    rank[dissSong.id] = index
+                }
+                if let numeric = dissSong.qqNumericId,
+                   rank[String(numeric)] == nil {
+                    rank[String(numeric)] = index
+                }
+            }
+            var decorated: [(Int, Int, Song)] = []
+            for (offset, song) in songs.enumerated() {
+                let songRank = rank[song.id]
+                    ?? song.qqNumericId.flatMap { rank[String($0)] }
+                    ?? Int.max
+                decorated.append((songRank, offset, song))
+            }
+            songs = decorated
+                .sorted { a, b in
+                    a.0 != b.0 ? a.0 < b.0 : a.1 < b.1
+                }
+                .map { $0.2 }
+        }
         // ② 收敛对账（authority = 网页口服务端总数）。
         lastLikedSlotStatus["qq"] = LikedSlotStatus(
             fetched: songs.count,
@@ -3220,6 +3300,22 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             diagnostic += " Diss首键："
                 + String(lastDissFirstKeys.prefix(120))
         }
+        // v61（任务一）：序检——网 = 发布基底序（impl 记下
+        // 的网页口序前 5）、D = DissInfo 序（缓存前 5）、
+        // 发 = 重排后发布序前 5，标题各截 6 字；三者一致
+        // 即真序落地，网与 D 不一致即网页口序本身偏离收藏
+        // 序（重排正是为修它）。
+        var dissTitles = "-"
+        if let cache = qqDissCache,
+           cache.accountID == session.accountID,
+           !cache.songs.isEmpty {
+            dissTitles = Self.qqOrderTitles(cache.songs)
+        }
+        diagnostic += " 序检 网["
+            + (lastQQBaseOrderText.isEmpty
+                ? "-" : lastQQBaseOrderText)
+            + "]·D[" + dissTitles + "]·发["
+            + Self.qqOrderTitles(songs) + "]"
         return (songs, diagnostic)
     }
 
@@ -3293,6 +3389,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             // 未满或总数未知 → 照常差集补尾（差集为空即真满）。
             if let total = web.serverTotal,
                result.songs.count >= total {
+                lastQQBaseOrderText = Self.qqOrderTitles(result.songs)
                 return (result.songs, result.diagnostic
                     + "；尾补 不需（直出已满 \(total)）")
             }
@@ -3300,6 +3397,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             let (tail, note) = tailDifference(
                 published: result.songs, diss: diss.songs
             )
+            lastQQBaseOrderText = Self.qqOrderTitles(result.songs)
             if tail.isEmpty {
                 return (result.songs, result.diagnostic
                     + "；\(note)")
@@ -3318,8 +3416,13 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                rawCompleted.count * 10 >= web.ids.count * 9 {
                 // v58（任务二审计）：补全成歌回填网页口条目
                 // 时间（补全口是目录数据、本身不带收藏时间）。
-                let completed = Self.qqFillFavoriteTimes(
-                    rawCompleted, times: web.times
+                // v61（任务二 a）：同一身份表回填 qqSongType
+                // （补全口同样不带收藏关系里的 type）。
+                let completed = qqFillSongTypes(
+                    Self.qqFillFavoriteTimes(
+                        rawCompleted, times: web.times
+                    ),
+                    types: web.types
                 )
                 // v56：补全路恒做尾补——另拉一次 DissInfo 做
                 // 差集（网页口够不着的最老一批靠它回来），尾
@@ -3330,6 +3433,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 let (tail, note) = tailDifference(
                     published: completed, diss: diss.songs
                 )
+                lastQQBaseOrderText = Self.qqOrderTitles(completed)
                 let final = completed + tail
                 return (final, "我喜欢成功：\(final.count) 首"
                     + "（网页口ID补全 \(completed.count)；\(note)"
@@ -3359,14 +3463,19 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 // v58（任务二审计）：对齐成歌同样回填网页口
                 // 条目时间（Diss 侧候选提取已在解析层做过，
                 // 这里补网页口身份表的一份）。
-                let ordered = Self.qqFillFavoriteTimes(
-                    ordered, times: web.times
+                // v61（任务二 a）：qqSongType 同表回填。
+                let ordered = qqFillSongTypes(
+                    Self.qqFillFavoriteTimes(
+                        ordered, times: web.times
+                    ),
+                    types: web.types
                 )
                 // v56：对齐路复用已拉的 fallback 做差集尾补，
                 // 尾补段恒入诊断。
                 let (tail, note) = tailDifference(
                     published: ordered, diss: fallback.songs
                 )
+                lastQQBaseOrderText = Self.qqOrderTitles(ordered)
                 let final = ordered + tail
                 return (final, "我喜欢成功：\(final.count) 首"
                     + "（网页口ID对齐 \(ordered.count)；\(note)"
@@ -3394,6 +3503,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             // 做差集，明写未触发原因，不留空白。
             diagnostic += "；尾补 未触发：网页口无发布集"
         }
+        lastQQBaseOrderText = Self.qqOrderTitles(fallback.songs)
         return (fallback.songs, diagnostic)
     }
 
@@ -3528,11 +3638,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     ) async -> (result: (songs: [Song], diagnostic: String)?,
                 ids: [String], probe: String,
                 rawCovered: Int, serverTotal: Int?,
-                times: [String: Int64]) {
+                times: [String: Int64], types: [String: Int]) {
         let uin = (session.qqUin ?? session.accountID)
             .filter { $0 >= "0" && $0 <= "9" }
         guard !uin.isEmpty else {
-            return (nil, [], "缺 uin，未发请求", 0, nil, [:])
+            return (nil, [], "缺 uin，未发请求", 0, nil, [:], [:])
         }
         var probeParts: [String] = []
         var bestIDs: [String] = []
@@ -3543,6 +3653,9 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         // v58：与 bestIDs 同档的收藏时间表（条目身份 → 毫秒），
         // 供分发层给补全/对齐成歌回填 favoriteTime（任务二审计）。
         var bestTimes: [String: Int64] = [:]
+        // v61（任务二 a）：与 bestIDs 同档的条目 type 表
+        // （条目身份 → songtype），供分发层回填 qqSongType。
+        var bestTypes: [String: Int] = [:]
         for reqtype in [0, 1] {
             let attempt = await qqWebAssetAttempt(
                 reqtype: reqtype, session: session
@@ -3553,17 +3666,18 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 bestRaw = attempt.rawCovered
                 bestTotal = attempt.serverTotal
                 bestTimes = attempt.times
+                bestTypes = attempt.types
             }
             if let songs = attempt.songs {
                 return ((songs, "我喜欢成功：\(songs.count) 首"
                     + "（网页口 \(songs.count)；\(attempt.probe)）"),
                     attempt.ids, attempt.probe,
                     attempt.rawCovered, attempt.serverTotal,
-                    attempt.times)
+                    attempt.times, attempt.types)
             }
         }
         return (nil, bestIDs, probeParts.joined(separator: "；"),
-                bestRaw, bestTotal, bestTimes)
+                bestRaw, bestTotal, bestTimes, bestTypes)
     }
 
     /// 网页口单档探测：先单发大窗（sin=0、ein=2000）一口
@@ -3590,7 +3704,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         reqtype: Int, session: MusicSession
     ) async -> (songs: [Song]?, ids: [String], probe: String,
                 rawCovered: Int, serverTotal: Int?,
-                times: [String: Int64]) {
+                times: [String: Int64], types: [String: Int]) {
         let pageSize = 100
         let bigWindow = 2000
         var collected: [Song] = []
@@ -3599,6 +3713,9 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         // v58（任务二审计）：条目身份 → 收藏时间（毫秒）表与
         // 首窗时间类键名探针（见循环内提取处）。
         var times: [String: Int64] = [:]
+        // v61（任务二 a）：条目身份 → songtype 表（循环内建，
+        // 身份口径与 times 同），分发层回填 qqSongType 用。
+        var types: [String: Int] = [:]
         var firstTimeKeys: String?
         var rawTotal = 0
         var idOnlyTotal = 0
@@ -3625,7 +3742,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 )
             } catch {
                 return (nil, ids, "reqtype=\(reqtype) 请求构造失败",
-                        rawTotal, serverTotal, times)
+                        rawTotal, serverTotal, times, types)
             }
             let data: Data
             do {
@@ -3640,15 +3757,15 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 with: data
             ) as? [String: Any] else {
                 return (nil, ids, "reqtype=\(reqtype) 响应不是 JSON",
-                        rawTotal, serverTotal, times)
+                        rawTotal, serverTotal, times, types)
             }
             if let code = json["code"] as? Int, code != 0 {
                 return (nil, ids, "reqtype=\(reqtype) code=\(code)",
-                        rawTotal, serverTotal, times)
+                        rawTotal, serverTotal, times, types)
             }
             guard let payload = json["data"] as? [String: Any] else {
                 return (nil, ids, "reqtype=\(reqtype) 响应缺少 data",
-                        rawTotal, serverTotal, times)
+                        rawTotal, serverTotal, times, types)
             }
             guard let pageEntries = Self.qqAssetEntries(in: payload)
             else {
@@ -3657,7 +3774,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                         .joined(separator: "/")
                     return (nil, ids, "reqtype=\(reqtype) 无歌曲容器"
                         + "（data 键：\(keys)）",
-                        rawTotal, serverTotal, times)
+                        rawTotal, serverTotal, times, types)
                 }
                 break
             }
@@ -3716,6 +3833,20 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                         song.favoriteTime = entryTime
                         parsed = song
                     }
+                }
+                // v61（任务二 a）：条目 type 建表（身份口径与
+                // times 同）——值取解析成歌自带的 qqSongType
+                // （qqAssetParse 已含包裹层 songtype 回填），
+                // 歌没解析出来时退包裹层 songtype 原值；分发
+                // 层给补全/对齐成歌回填 qqSongType 用。
+                let wrapperType = (entry["songtype"] as? Int)
+                    ?? (entry["songtype"] as? String)
+                        .flatMap { Int($0) }
+                if let identity = mid ?? numeric ?? parsed?.id,
+                   !identity.isEmpty, types[identity] == nil,
+                   let entryType = parsed?.qqSongType
+                       ?? wrapperType {
+                    types[identity] = entryType
                 }
                 // ids 收全量（解析成歌的也收）：未拉满时分发
                 // 层靠它补全，不再只收仅-id 条目。
@@ -3795,16 +3926,16 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 + String(firstEntryKeys.prefix(160))
         }
         if collected.isEmpty {
-            return (nil, ids, probe, rawTotal, serverTotal, times)
+            return (nil, ids, probe, rawTotal, serverTotal, times, types)
         }
         // v53：已知总数未拉满——不整档作废、也不拿截断列
         // 表冒充成功：songs=nil + 全量 ids 交分发层补全。
         if let serverTotal, rawTotal < serverTotal {
             return (nil, ids, probe + " 未拉满",
-                    rawTotal, serverTotal, times)
+                    rawTotal, serverTotal, times, types)
         }
         return (collected, ids, probe, rawTotal, serverTotal,
-                times)
+                times, types)
     }
 
     /// v51：网页口条目容器多候选下钻——已知键先在 data 层
@@ -3870,15 +4001,40 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     private static func qqAssetParse(
         _ entry: [String: Any]
     ) -> Song? {
+        var parsed: Song?
         for dict in qqAssetCandidates(entry) {
             if let song = Song(from: dict, source: .qq) {
-                return song
+                parsed = song
+                break
             }
             if let song = Self.qqFallbackSong(from: dict) {
+                parsed = song
+                break
+            }
+        }
+        if parsed == nil {
+            parsed = Self.qqFallbackSong(from: entry)
+        }
+        // v61（任务二 a）：包裹层 songtype 回填——网页口条目
+        // 是 {data: 歌曲, songtype: N} 包裹形（v59 首键实
+        // 证），歌曲本体与各候选包裹里都没有 "type" 键时，
+        // Song 解析留下的 qqSongType 为 nil、写请求只能发
+        // songType 0；安卓写路的 songType 取歌 JSON 自身
+        // type（恒在位），Del 按 (songId, songType) 匹配既
+        // 有记录，type 缺位即 2001 的头号嫌疑。歌身上已有
+        // type 的不覆盖（内层真值优先）。
+        if var song = parsed, song.qqSongType == nil {
+            if let type = entry["songtype"] as? Int {
+                song.qqSongType = type
+                return song
+            }
+            if let text = entry["songtype"] as? String,
+               let type = Int(text) {
+                song.qqSongType = type
                 return song
             }
         }
-        return Self.qqFallbackSong(from: entry)
+        return parsed
     }
 
     /// v58（任务二审计）：QQ 条目收藏时间候选提取——标准五键
@@ -3949,6 +4105,42 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             } else if let numeric = song.qqNumericId,
                       let time = times[String(numeric)] {
                 filled.favoriteTime = time
+            }
+            return filled
+        }
+    }
+
+    /// v61（任务一）：序检标题串——前 5 首标题各截 6 字、
+    /// 逗号连接（网 / D / 发三处共用同一口径）。
+    static func qqOrderTitles(_ songs: [Song]) -> String {
+        songs.prefix(5)
+            .map { String($0.title.prefix(6)) }
+            .joined(separator: ",")
+    }
+
+    /// v61（任务二 a）：按身份表回填 qqSongType——身份口径
+    /// 与 qqFillFavoriteTimes 同（Song.id 或数字 id 字符
+    /// 串）；已有 type 的不覆盖。补全缓存里已有同 mid 条目
+    /// 且缺 type 的一并补上：缓存回读的歌同样要带 type 进
+    /// 写路（补全缓存一并带 type）。
+    private func qqFillSongTypes(
+        _ songs: [Song], types: [String: Int]
+    ) -> [Song] {
+        guard !types.isEmpty else { return songs }
+        return songs.map { song in
+            guard song.qqSongType == nil else { return song }
+            var filled = song
+            if let type = types[song.id] {
+                filled.qqSongType = type
+            } else if let numeric = song.qqNumericId,
+                      let type = types[String(numeric)] {
+                filled.qqSongType = type
+            }
+            if let type = filled.qqSongType,
+               var cached = qqCompletionCache[song.id],
+               cached.qqSongType == nil {
+                cached.qqSongType = type
+                qqCompletionCache[song.id] = cached
             }
             return filled
         }
