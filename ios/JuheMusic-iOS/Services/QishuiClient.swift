@@ -571,6 +571,13 @@ final class QishuiClient: ObservableObject {
     /// 键值 + 顶层键名）+ 实际发数与各类 id 发法 + 取消后的写后
     /// 复查结论（已变/未变/未知），仍不记任何 id 原值。
     var lastUncollectProbe: String = ""
+    /// v69（任务一）：底层 http() 在回包正文 JSON 解析失败
+    /// （抛「汽水音乐数据格式有误」）时留下的原始回包摘要
+    /// （HTTP 状态 + 正文字节数 + 正文前段，见 rawPeek-
+    /// Summary）。只写不清：取消接力每发前自行清零、抛错
+    /// 后立即取走拼进该发探针。静态暂存，不影响任何解析
+    /// 与判错逻辑。
+    static var lastRawPeek: String = ""
     /// v66（任务二）：喜欢歌单详情第一条 media_entity 的 id 空间
     /// 转储——全部顶层键名 + 一切名字含 id 的字段（顶层与嵌套
     /// 一层）的值摘要（只记尾 4 位/类型，不记全值）。定版一首
@@ -779,6 +786,13 @@ final class QishuiClient: ObservableObject {
             )
         }
         guard let json = QishuiJSON.parse(data) else {
+            // v69（任务一）：抛错前把原始回包摘要写入静态
+            // 暂存——/delete 类端点的回包不是 JSON 时，服务
+            // 器原话（网关错误页 / 空包 / 异形包）靠它入探
+            // 针。只记状态/字节数/正文前段；抛错文案与其余
+            // 路径逐字不变。
+            Self.lastRawPeek = Self.rawPeekSummary(
+                status: httpResponse.statusCode, data: data)
             throw QishuiError.server("汽水音乐数据格式有误")
         }
         // 安卓判错：err_no 优先，其次 data.error_code。
@@ -814,6 +828,23 @@ final class QishuiClient: ObservableObject {
             }
         }
         return (json, headerMap)
+    }
+
+    /// v69（任务一）：原始回包摘要——「HTTP<状态码> 长<字
+    /// 节数> 前段[<正文前 120 字符>]」；正文用 UTF-8 lossy
+    /// 转换、空白（换行/制表/连续空格）折叠成单空格；正文
+    /// 为空记「空包」。仅供探针取证，不参与任何判定。
+    static func rawPeekSummary(status: Int, data: Data) -> String {
+        if data.isEmpty {
+            return "HTTP\(status) 长0 空包"
+        }
+        let raw = String(decoding: data, as: UTF8.self)
+        let collapsed = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return "HTTP\(status) 长\(data.count) 前段["
+            + String(collapsed.prefix(120)) + "]"
     }
 
     /// v30：服务端错误原文摘要——err_msg / message / error_msg /
@@ -3490,6 +3521,18 @@ extension QishuiClient {
     /// 力，三发全抛错才按失败收尾。v67 的 id 接力与布尔发
     /// 退役；收藏路仍单发同形一字未改；mget 探针保留。另
     /// 探针改粘性（MusicSourceAPI 页脚组装不再读后清）。
+    /// v69（任务一/二/三）：v68 设备验收——取消三发全灭，
+    /// 删集/删media 两发均抛「数据格式有误」：该错出自底层
+    /// http() 在回包正文 JSON 解析失败时（HTTP 2xx 已过），
+    /// 服务器原话被扔掉没人看过。本版只做取证：① http()
+    /// 解析失败时把原始回包摘要（HTTP 状态/字节数/正文前
+    /// 120 字）写入静态暂存 lastRawPeek，抛错文案与所有路
+    /// 径行为不变；② 取消接力改四发（删集裸 body → 删集
+    /// 带 scene 变体 → 删media → 旧 action0），每发前清暂
+    /// 存、抛错即取走拼进该发探针「原话[…]」，判明 /delete
+    /// 两发的回包到底是网关错误页、空包还是异形成功包；
+    /// ③ mget 探针失败留因（错误文案前 40 字）。收藏路仍
+    /// 单发同形一字未改。
     func setCollected(
         song: Song, collected: Bool, record: QishuiRecord
     ) async throws {
@@ -3533,7 +3576,8 @@ extension QishuiClient {
         func sendOne(
             id: String, kind: String, type: String = "track",
             extra: [String: Any] = [:], boolAction: Bool = false,
-            path: String = "/media/collect/", bareBody: Bool = false
+            path: String = "/media/collect/", bareBody: Bool = false,
+            withScene: Bool = false
         ) async throws -> [String: Any] {
             kinds.append(kind)
             var body: [String: Any]
@@ -3541,6 +3585,9 @@ extension QishuiClient {
                 // v68（任务一）：原生合同的 /delete 形——body
                 // 只有 media，无 scene、无 collect_action。
                 body = ["media": [["id": id, "type": type]]]
+                // v69（任务二）：删集 scene 变体——开放面或需
+                // 与收藏同形 body，裸 body 基础上只补 scene。
+                if withScene { body["scene"] = "" }
             } else {
                 body = [
                     "media": [["id": id, "type": type]],
@@ -3587,33 +3634,38 @@ extension QishuiClient {
             // 全文摘要要装得下）。
             // v67：再放宽到 700（回显段 + 消变新记法 + mget
             // 尾段要装得下）。
-            return text.count > 700
-                ? String(text.prefix(700)) + "…" : text
+            // v69：再放宽到 1200（四发接力 + 逐发原话段，
+            // 不放宽会被尾部截断丢掉取证本意）。
+            return text.count > 1200
+                ? String(text.prefix(1200)) + "…" : text
         }
-        // v68（任务一）：取消接力 v3 单发——端点接力。发一
-        // 发（回包 err 只记账；platform 抛错同样 catch 记
-        // 账，绝不冒泡中断接力）、静置 1.2 秒等传播、绕缓存
-        // 现拉喜欢单复查（只读判定），逐发记「消变N 用<端
-        // 点简称> err=… 回显尾… 复查变/未变/未知」；返回
-        // true = 歌已消失，接力到此停。抛错次数由 shotThrows
-        // 累计、末错存 lastShotError，三发全抛错才由调用方
-        // 按失败收尾。id 恒用 media_id（v67 定版：与 track
-        // 实体 id 同值、唯一 id）；复查按全部已知 id 集判
-        // 成员。
+        // v69（任务二）：取消接力 v4 单发——在 v3 基础上加
+        // 原始回包取证：发前清 lastRawPeek 暂存；该发抛错
+        // 时**立即**把暂存取走存本地（复查自身也会发请求，
+        // 晚了会被覆写），拼进本发探针作「原话[…]」。其余
+        // 口径同 v3：回包 err 只记账、抛错 catch 记账绝不
+        // 冒泡、静置 1.2 秒复查、逐发记「消变N 用<简称>
+        // err=… 回显尾… 复查变/未变/未知」；返回 true =
+        // 歌已消失停。抛错次数由 shotThrows 累计、末错存
+        // lastShotError，四发全抛错才由调用方按失败收尾。
+        // id 恒用 media_id；复查按全部已知 id 集判成员。
         var shotThrows = 0
         var lastShotError: Error?
-        func relayShotV3(
+        func relayShotV4(
             seq: Int, path: String, kind: String,
-            bareBody: Bool
+            bareBody: Bool, withScene: Bool = false
         ) async -> Bool {
+            Self.lastRawPeek = ""
             var data: [String: Any]?
+            var peek = ""
             do {
                 data = try await sendOne(
                     id: mediaIDValue, kind: kind, path: path,
-                    bareBody: bareBody)
+                    bareBody: bareBody, withScene: withScene)
             } catch {
                 shotThrows += 1
                 lastShotError = error
+                peek = Self.lastRawPeek
             }
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             var ids = knownIDs
@@ -3630,9 +3682,12 @@ extension QishuiClient {
             let echoText = lastEcho.map {
                 "回显尾\($0.id.suffix(6))"
             } ?? "回显无"
-            shotNotes.append(
-                "消变\(seq) 用\(kind) \(errText)"
-                + " \(echoText) \(verdictText)")
+            var note = "消变\(seq) 用\(kind) \(errText)"
+                + " \(echoText) \(verdictText)"
+            if !peek.isEmpty {
+                note += " 原话[\(peek)]"
+            }
+            shotNotes.append(note)
             return gone
         }
         do {
@@ -3647,9 +3702,12 @@ extension QishuiClient {
             // 实体/base_info 两层含 collect 的键名（is_
             // collected 类字段在不在、叫什么）；失败只记
             // 「mget[败]」，不拦接力。只读不写。
-            if let entity = try? await trackEntity(
-                id: mediaIDValue, record: record, signed: true
-            ) {
+            // v69（任务三）：失败改记原因（错误文案前 40
+            // 字），如「mget[败 数据格式有误]」。
+            do {
+                let entity = try await trackEntity(
+                    id: mediaIDValue, record: record, signed: true
+                )
                 var firstID = QishuiJSON.str(
                     QishuiJSON.obj(entity, "base_info"), "id")
                 if firstID.isEmpty {
@@ -3671,33 +3729,42 @@ extension QishuiClient {
                     + (collectKeys.isEmpty
                         ? "无" : collectKeys.joined(separator: ","))
                     + "]"
-            } else {
-                mgetNote = "mget[败]"
+            } catch {
+                mgetNote = "mget[败 "
+                    + String(error.localizedDescription.prefix(40))
+                    + "]"
             }
-            // v68（任务一）：端点接力三发。外部实证（官方
-            // PC 合同）取消喜欢没有 collect_action 字段、是
-            // 独立的 /delete 端点；开放面的 /media/collect/
-            // 对 action=0 疑为兼容空转（v67 定版：整数 0 无
-            // 错接受但不落库）。故第 1 发原生删除口、第 2
-            // 发开放面同族 /delete 口、第 3 发现行 action=0
-            // 兜底；任一发复查变即停。
-            var stopped = await relayShotV3(
+            // v69（任务二）：端点接力四发。v68 设备实证：
+            // 删集/删media 两发都抛「数据格式有误」——回包
+            // 根本不是 JSON、被解析层扔掉，原话未留；本版
+            // 每发带原话取证（见 relayShotV4），并在删集后
+            // 补一发带 scene 的同 path 变体（开放面或需与
+            // 收藏同形 body）。第 1 发删集裸 body、第 2 发
+            // 删集 scene、第 3 发删media、第 4 发现行
+            // action=0 兜底；任一发复查变即停。
+            var stopped = await relayShotV4(
                 seq: 1, path: "/me/collection/media/delete",
                 kind: "删集", bareBody: true)
             if !stopped {
-                stopped = await relayShotV3(
-                    seq: 2, path: "/media/collect/delete/",
+                stopped = await relayShotV4(
+                    seq: 2, path: "/me/collection/media/delete",
+                    kind: "删集scene", bareBody: true,
+                    withScene: true)
+            }
+            if !stopped {
+                stopped = await relayShotV4(
+                    seq: 3, path: "/media/collect/delete/",
                     kind: "删media", bareBody: true)
             }
             if !stopped {
-                _ = await relayShotV3(
-                    seq: 3, path: "/media/collect/",
+                _ = await relayShotV4(
+                    seq: 4, path: "/media/collect/",
                     kind: "旧action0", bareBody: false)
             }
-            // 三发全抛错才按失败收尾（外层 catch 记探针后原
+            // 四发全抛错才按失败收尾（外层 catch 记探针后原
             // 样抛出，favInstant 对账/提示语义不变）；任一
             // 发被服务器受理——哪怕没删掉——都不冒泡失败。
-            if shotThrows >= 3, let shotError = lastShotError {
+            if shotThrows >= 4, let shotError = lastShotError {
                 throw shotError
             }
             lastUncollectProbe = probeText()
