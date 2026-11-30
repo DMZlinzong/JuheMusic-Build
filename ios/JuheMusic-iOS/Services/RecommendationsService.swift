@@ -188,21 +188,45 @@ final class RecommendationsService: ObservableObject {
     /// 牌、全量 load 领代次时一并作废旧令牌；连验步携带令牌、
     /// 入口核对不符即静默终止。保证同一时刻只有一轮连验活着，
     /// 且新前台触发 / 全量 load 任一发生旧轮整轮作废。
+    /// v56：阶梯步已无人排程，本令牌只保留「新触发/load 作废
+    /// 旧轮」的入口语义（revalidateFavoritesIfStale 的
+    /// burstStep/burstSeries 形参随之成为兼容壳，恒以 0 领新
+    /// 令牌进入），持续追赶改由下面的指纹快轮询承担。
     private var favoritesBurstSeries = 0
-    /// v46：连验步间延迟（秒）：首验后 +3s、+5s（累计 ≈+8s）、
-    /// +7s（≈+15s）、+15s（≈+30s）、+30s（≈+60s）各一发，累计
-    /// 最多 5 发。19:55 追加证据：汽水又取消一首、聚合仍显示
-    /// 5 首（实际 4 首）——v45 的 +15 秒单发兜底也没接住，平台
-    /// 列表陈旧期有时超过 15 秒，故阶梯尾巴拉到 60 秒。
-    private static let favoritesBurstDelays: [TimeInterval] = [3, 5, 7, 15, 30]
-    /// v47：前台心跳追验——连验阶梯走完键集仍未变时，只要 App
-    /// 还在前台就每 30 秒再验一发，最长追 5 分钟（心跳阶段自
-    /// 身的上限，从第一发心跳排程起算）。停机条件：键集变化 /
-    /// App 退后台（心跳步入口查 applicationState）/ 全量 load
-    /// 开始（令牌作废）/ 5 分钟到点，任一即停；每步只排一发
-    /// 后继、停后无残留任务，不泄漏。
-    private static let favoritesHeartbeatInterval: TimeInterval = 30
-    private static let favoritesHeartbeatLimit: TimeInterval = 300
+    /// v56：快轮询任务（前台专属，单例）——启动时先 cancel
+    /// 旧任务再建新任务，永不重入堆叠；退后台经
+    /// stopFastPolling 取消并清上下文，任务自带循环在取消后
+    /// 一步内退出，无泄漏。
+    private var favoritesPollTask: Task<Void, Never>?
+    /// v56：快轮询上下文——启动时的 api 与三会话快照 + 账号
+    /// 键。会话变更（登录/退出）后旧上下文由 tick 的账号键
+    /// 核对自停，新触发以新会话重启。
+    private var favoritesPollContext: (
+        api: MusicSourceAPI, qq: MusicSession?,
+        netease: MusicSession?, qishui: MusicSession?, key: String
+    )?
+    /// v56：各槽基线指纹（槽键 "qq"/"ne"/"qs"）——轮询启动
+    /// 后第一 tick 的指纹只记基线不触发；之后任一槽与基线
+    /// 不同即触发全量重验，触发前先把本 tick 指纹采纳为新
+    /// 基线。账号键变化时整份重置。
+    private var favoritesPollBaseline: [String: String] = [:]
+    /// v56：距上次全量重验的轮询 tick 数——攒满
+    /// favoritesPollBackstopInterval / favoritesPollInterval
+    /// 个 tick 触发一次无条件全量兜底；任一全量重验触发后清零。
+    private var favoritesPollTicksSinceFull = 0
+    /// v56：前台指纹快轮询间隔（秒）——用户 2026-11-30 10:31
+    /// 要求三平台同步尽量压缩到 2 秒（自切回聚合起算）。取代
+    /// v46 连验阶梯（+3/+8/+15/+30/+60s）与 v47 的 30 秒心跳：
+    /// 设备实测旧节奏下网易约 10 秒才更新；新节奏下前台每
+    /// 2 秒对三槽各做一次便宜指纹调用（见 favoritesFingerprints），
+    /// 指纹一变立刻走既有全量重验发布，不再逐级等阶梯/心跳。
+    private static let favoritesPollInterval: TimeInterval = 2
+    /// v56：快轮询的慢速全量兜底间隔（秒）——指纹判据（头部
+    /// ID 序 / 计数 / 更新时间）理论上仍可能漏检（等量换歌且
+    /// 头部与计数都不变），每 30 秒（15 个 tick）无条件全量
+    /// 重验一发兜底，与 v47 心跳同 cadence、但只是兜底不是
+    /// 主力。原阶梯与心跳链整段删除，不叠三套机制。
+    private static let favoritesPollBackstopInterval: TimeInterval = 30
 
     init() {
         // 启动即渲染缓存：用当前会话算账号键，键对得上就把落盘的
@@ -356,6 +380,14 @@ final class RecommendationsService: ObservableObject {
             Date().timeIntervalSince($0) < Self.cacheTTL
         } ?? false
         if !force, state.hasContent, fresh, state.lastKey == key {
+            // v56：缓存新鲜不重拉，但前台快轮询照常启——冷启动
+            // 渲染落盘缓存直达本分支时 scenePhase 不再另发触发，
+            // 轮询靠这里起步（内查前台态与收藏分区）。
+            await beginFastPolling(
+                api: api, qqSession: qqSession,
+                neteaseSession: neteaseSession,
+                qishuiSession: qishuiSession
+            )
             return
         }
         // 3. 静默刷新：只有完全没内容时才亮整页加载态。
@@ -438,6 +470,13 @@ final class RecommendationsService: ObservableObject {
                 self.loadInFlight = false
             }
         }
+        // v56：全量 load 收尾启前台快轮询（发布成功与保留旧
+        // 内容两路都启；内查前台态与收藏分区，无分区不启）。
+        await beginFastPolling(
+            api: api, qqSession: qqSession,
+            neteaseSession: neteaseSession,
+            qishuiSession: qishuiSession
+        )
     }
 
     /// v43（ITEM W2）立、v44 订正：前台重验——用户在 QQ/网易/汽水
@@ -478,6 +517,14 @@ final class RecommendationsService: ObservableObject {
     /// / load 让路 / 到点）。另：每发取数完成（不论是否发布、
     /// 键集是否变化）都刷新诊断里的「最近校验」时间，用户能
     /// 看见它在追、不是死了。
+    /// v56 订正：持续追赶机制整体换代——v46 阶梯与 v47 心跳
+    /// 的续排已删，本函数只负责「一发全量重验 + 发布」，发布
+    /// 与否都在收尾启前台指纹快轮询（beginFastPolling）：前台
+    /// 每 2 秒比对三槽指纹、变了立刻再走本函数，没变每 30 秒
+    /// 兜底一发。用户 10:31 要求压缩到 2 秒、设备实测旧心跳
+    /// 节奏下网易约 10 秒才更新。本函数的 burstStep /
+    /// burstSeries / heartbeatStartedAt 形参自此只剩入口令牌
+    /// 兼容（恒以默认值进入），无人再排后继步。
     func revalidateFavoritesIfStale(
         api: MusicSourceAPI, qqSession: MusicSession?,
         neteaseSession: MusicSession?, qishuiSession: MusicSession?,
@@ -620,52 +667,175 @@ final class RecommendationsService: ObservableObject {
                     into: self.lastDiagnostic ?? "", at: Date()
                 )
             }
-            return
-        }
-        guard outcome.keysUnchanged else { return }
-        let series = state.burstSeries
-        // v46 短促连验续排：键集未变且阶梯未走完（burstStep
-        // 0…4 对应延迟表 3/5/7/15/30 秒，累计 ≈+3/+8/+15/
-        // +30/+60 秒、最多 5 发）→ 排下一发，携本轮令牌；下一
-        // 发入口会核对令牌与 load 在途，作废/让路即整轮终止。
-        if burstStep < Self.favoritesBurstDelays.count {
-            let delay = Self.favoritesBurstDelays[burstStep]
-            Task { [weak self] in
-                try? await Task.sleep(
-                    nanoseconds: UInt64(delay * 1_000_000_000)
-                )
-                await self?.revalidateFavoritesIfStale(
-                    api: api, qqSession: qqSession,
-                    neteaseSession: neteaseSession,
-                    qishuiSession: qishuiSession,
-                    burstStep: burstStep + 1, burstSeries: series
-                )
-            }
-            return
-        }
-        // v47 心跳追验：阶梯走完键集仍未变 → 每 30 秒再验一
-        // 发，burstStep 停在延迟表长、靠 heartbeatStartedAt
-        // 记心跳阶段起点；满 5 分钟即停。下一发入口先查令牌
-        // 与前台状态（退后台必停），并沿用 load 让路；键集
-        // 一变在上面 guard 处自然终止。每步只排一发后继，
-        // 任一停机条件命中后链条断开、无残留任务。
-        let heartbeatStart = heartbeatStartedAt ?? Date()
-        guard Date().timeIntervalSince(heartbeatStart)
-                < Self.favoritesHeartbeatLimit else { return }
-        Task { [weak self] in
-            try? await Task.sleep(
-                nanoseconds: UInt64(
-                    Self.favoritesHeartbeatInterval * 1_000_000_000
-                )
-            )
-            await self?.revalidateFavoritesIfStale(
+            // v56：未发布（全槽失败/被取代）也启快轮询——指纹
+            // 调用比全量轻，网络恢复或传播落地后能第一时间
+            // 探到变化再触发全量，不必干等下一次前台触发。
+            await beginFastPolling(
                 api: api, qqSession: qqSession,
                 neteaseSession: neteaseSession,
-                qishuiSession: qishuiSession,
-                burstStep: burstStep, burstSeries: series,
-                heartbeatStartedAt: heartbeatStart
+                qishuiSession: qishuiSession
             )
+            return
         }
+        // v56：持续追赶改由指纹快轮询承担（见 beginFastPolling
+        // / fastPollTick）——v46 阶梯与 v47 心跳的续排整段删除：
+        // 本次发布后键集变没变不再决定是否续追，前台轮询每
+        // 2 秒比对指纹、变了立刻再走本函数全量发布，没变也有
+        // 30 秒兜底。outcome.keysUnchanged 自此只作发布块的
+        // 历史判据保留计算、不再驱动排程。
+        await beginFastPolling(
+            api: api, qqSession: qqSession,
+            neteaseSession: neteaseSession,
+            qishuiSession: qishuiSession
+        )
+    }
+
+    /// v56：启动/刷新指纹快轮询——回前台全量重验（现行行为）
+    /// 之后由 load() 与 revalidateFavoritesIfStale 在收尾时
+    /// 调用。真启条件：App 在前台 active 且已有「收藏歌曲」
+    /// 分区（无分区时全量 load 才是正事，轮询无从比对）。
+    /// 启动即换代：旧轮询任务先 cancel（其循环一步内退出），
+    /// 上下文换成本次的 api/会话快照；账号键与旧上下文一致
+    /// 时基线保留（刚发布完的那一发与基线之间的微小窗口不
+    /// 至于漏检——指纹与基线不同只会多触发一发全量），键变
+    /// 则基线整份重置、第一 tick 重新采纳。
+    private func beginFastPolling(
+        api: MusicSourceAPI, qqSession: MusicSession?,
+        neteaseSession: MusicSession?, qishuiSession: MusicSession?
+    ) async {
+        await MainActor.run {
+            guard UIApplication.shared.applicationState == .active,
+                  sections.contains(where: { $0.title == "收藏歌曲" })
+            else { return }
+            let key = Self.accountKey(
+                qq: qqSession, netease: neteaseSession,
+                qishui: qishuiSession
+            )
+            if favoritesPollContext?.key != key {
+                favoritesPollBaseline = [:]
+            }
+            favoritesPollContext = (
+                api: api, qq: qqSession, netease: neteaseSession,
+                qishui: qishuiSession, key: key
+            )
+            favoritesPollTicksSinceFull = 0
+            favoritesPollTask?.cancel()
+            favoritesPollTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: UInt64(
+                        Self.favoritesPollInterval * 1_000_000_000
+                    ))
+                    if Task.isCancelled { break }
+                    await self?.fastPollTick()
+                }
+            }
+        }
+    }
+
+    /// v56：停快轮询——App 退后台时由 HomeView 的 scenePhase
+    /// 经 HomeViewModel 转发调用（iOS 不允许后台轮询，也不
+    /// 该白耗电）。取消任务并清上下文/基线；回前台时全量
+    /// 重验收尾会重新 beginFastPolling 启新一轮。
+    func stopFastPolling() async {
+        await MainActor.run {
+            favoritesPollTask?.cancel()
+            favoritesPollTask = nil
+            favoritesPollContext = nil
+            favoritesPollBaseline = [:]
+            favoritesPollTicksSinceFull = 0
+        }
+    }
+
+    /// v56：快轮询单步——取三槽指纹与基线比对：
+    /// - 前置核对：上下文账号键须仍等于服务当前账号键、App
+    ///   仍在前台（scenePhase 停轮询之外的兜底自停）；全量
+    ///   load / 重验在途则跳过本 tick（它们本身就是全量同步，
+    ///   且其收尾会重启轮询），不叠跑。
+    /// - 基线为空（新一轮第一 tick）：本 tick 指纹只记基线。
+    /// - 任一槽指纹与基线不同：先把本 tick 指纹采纳为新基线
+    ///   （防同一变化反复触发），再走既有全量重验发布；发布
+    ///   后下一 tick 若指纹仍不同（传播还在追）会继续触发，
+    ///   形成 2 秒级追赶。
+    /// - 攒满 15 个 tick（≈30 秒）无触发：无条件全量重验
+    ///   一发兜底，防指纹漏检（等量换歌且头部/计数不变）。
+    /// 每 tick 完成后盖「最近校验 + 快轮询 开」戳进页脚，
+    /// 轮询活着一眼可见（与 v47 心跳盖戳同思路、节奏更快）。
+    private func fastPollTick() async {
+        let context = await MainActor.run {
+            () -> (api: MusicSourceAPI, qq: MusicSession?,
+                   netease: MusicSession?, qishui: MusicSession?,
+                   key: String)? in
+            guard let context = favoritesPollContext,
+                  context.key == lastAccountKey,
+                  UIApplication.shared.applicationState == .active,
+                  !loadInFlight, !favoritesRevalidationInFlight
+            else { return nil }
+            return context
+        }
+        guard let context else {
+            // 取不到上下文：若是账号键已变或已不在前台，自停
+            // 本轮（新前台触发会以新上下文重启）；若只是 load/
+            // 重验在途，本 tick 跳过即可、不停轮询。
+            let stale = await MainActor.run { () -> Bool in
+                guard let current = favoritesPollContext
+                else { return false }
+                return current.key != lastAccountKey
+                    || UIApplication.shared.applicationState != .active
+            }
+            if stale { await stopFastPolling() }
+            return
+        }
+        let fingerprints = await context.api.favoritesFingerprints(
+            qqSession: context.qq, neteaseSession: context.netease,
+            qishuiSession: context.qishui
+        )
+        if Task.isCancelled { return }
+        await MainActor.run {
+            var diagnostic = Self.stampingLastCheck(
+                into: self.lastDiagnostic ?? "", at: Date()
+            )
+            diagnostic = Self.stampingFastPoll(into: diagnostic)
+            self.lastDiagnostic = diagnostic
+        }
+        let shouldRevalidate = await MainActor.run { () -> Bool in
+            if favoritesPollBaseline.isEmpty {
+                favoritesPollBaseline = fingerprints
+                favoritesPollTicksSinceFull = 0
+                return false
+            }
+            var changed = false
+            for (slot, fingerprint) in fingerprints {
+                if let base = favoritesPollBaseline[slot] {
+                    if base != fingerprint { changed = true }
+                } else {
+                    // 基线里还没有的槽（此前取指纹失败）：静默
+                    // 采纳，不单独触发——它对应的发布态刚由全
+                    // 量路确立过，下一 tick 起纳入比对。
+                    favoritesPollBaseline[slot] = fingerprint
+                }
+            }
+            if changed {
+                favoritesPollBaseline.merge(fingerprints) { _, new in new }
+                favoritesPollTicksSinceFull = 0
+                return true
+            }
+            favoritesPollTicksSinceFull += 1
+            let backstopTicks = Int(
+                Self.favoritesPollBackstopInterval
+                    / Self.favoritesPollInterval
+            )
+            if favoritesPollTicksSinceFull >= backstopTicks {
+                favoritesPollTicksSinceFull = 0
+                return true
+            }
+            return false
+        }
+        guard shouldRevalidate else { return }
+        await revalidateFavoritesIfStale(
+            api: context.api, qqSession: context.qq,
+            neteaseSession: context.netease,
+            qishuiSession: context.qishui
+        )
     }
 
     /// v44：给诊断串盖「收藏同步 HH:mm:ss 来源」戳——旧戳整段
@@ -703,6 +873,21 @@ final class RecommendationsService: ObservableObject {
             .map(String.init)
             .filter { !$0.hasPrefix("最近校验 ") }
         segments.append(stamp)
+        return segments.joined(separator: "；")
+    }
+
+    /// v56：给诊断串盖「快轮询 开」戳——前台指纹快轮询每
+    /// tick 盖一次（与「最近校验」同发），旧戳整段摘除后追加，
+    /// 永不累积。用户看页脚：戳在且「最近校验」按 2 秒推进，
+    /// 即轮询活着；轮询停了（退后台/自停）戳不再刷新。
+    private static func stampingFastPoll(
+        into diagnostic: String
+    ) -> String {
+        var segments = diagnostic
+            .split(separator: "；", omittingEmptySubsequences: true)
+            .map(String.init)
+            .filter { !$0.hasPrefix("快轮询 ") }
+        segments.append("快轮询 开")
         return segments.joined(separator: "；")
     }
 
