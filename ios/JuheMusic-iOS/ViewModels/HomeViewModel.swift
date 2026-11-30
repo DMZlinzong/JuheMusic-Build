@@ -207,16 +207,27 @@ final class HomeViewModel: ObservableObject {
     /// 两边会话都传给推荐服务合并加载。v28：三边会话（含汽水）。
     /// v28：缓存先行在 RecommendationsService.load 内（先渲染落盘
     /// 缓存、未过期不重拉）；force=true 供下拉刷新绕过 TTL。
+    /// v58：force=true（唯一调用点 = 首页下拉刷新）改走服务层
+    /// forceManualRefresh——手动 = 强制刷新：非托管任务承载、
+    /// 抢占自动路、必达发布，不再被 .refreshable 的托管取消
+    /// 顶成「手动未达 任务取消」；诊断戳仍记「手动」（v44）。
     func loadRecommendations(force: Bool = false) async {
+        if force {
+            await recommendationsService.forceManualRefresh(
+                api: api,
+                qqSession: sessionStore.session(for: .qq),
+                neteaseSession: sessionStore.session(for: .netease),
+                qishuiSession: sessionStore.session(for: .qishui)
+            )
+            return
+        }
         await recommendationsService.load(
             api: api,
             qqSession: sessionStore.session(for: .qq),
             neteaseSession: sessionStore.session(for: .netease),
             qishuiSession: sessionStore.session(for: .qishui),
-            force: force,
-            // v44：force=true 的唯一调用点是首页下拉刷新，诊断戳
-            // 记「手动」；.task 初次加载与登录变化重拉记「自动」。
-            syncSource: force ? "手动" : "自动"
+            force: false,
+            syncSource: "自动"
         )
     }
 
