@@ -122,6 +122,19 @@ struct PlayerView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, 8)
                 }
+                // v65（任务一）：后台对账失败提示（如 QQ 待定
+                // 删除超时回滚）——没有在等的调用，失败经共享
+                // 收藏态暂存，在本页同一个提示位展示。
+                if favoriteNotice == nil,
+                   let failureNotice = favorites.failureNotice {
+                    Text(failureNotice)
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 8)
+                }
                 LyricsView(onDarkBackground: true)
                     .frame(maxHeight: .infinity)
                 progressSection
@@ -229,6 +242,7 @@ struct PlayerView: View {
         let target = !favorites.contains(song)
         favorites.set(song, collected: target)
         favoriteNotice = nil
+        favorites.clearFailureNotice()
         Task {
             do {
                 try await favoriteAPI.setFavorite(song: song, collected: target)
