@@ -85,6 +85,15 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
     /// 第 4 发按它原样重发（见 QishuiClient.setCollected 接力）。
     /// 非歌单来源 / 旧数据解码为 nil。
     var qishuiEntryType: String? = nil
+    /// v67：汽水条目 track_entity 嵌套对象自身的 id（base_info.id
+    /// 优先、实体顶层 id 兜底，与 QishuiClient.song(from:) 的取
+    /// id 序一致）。条目解析此前只取 media_id（qishuiId 的来源
+    /// 即它），这个实体 id 从没被拿去发过 collect_action=0——
+    /// v66 实证 media_id 那发服务器无错回包却自报仍收藏，疑似
+    /// 取消认的是实体 id。解析喜欢歌单时顺手留下，取消接力第
+    /// 1 发先试它（见 QishuiClient.setCollected）。非歌单来源
+    /// 为 nil；旧数据解码为 nil。
+    var qishuiTrackID: String? = nil
     /// v35（ITEM K）：显示用来源覆盖标签（如「网易云盘」）——云盘歌
     /// 本体仍是网易源（取址走网易正路），只在合并列表里把来源标成
     /// 网易云盘。nil 时按 source.displayName 显示。
