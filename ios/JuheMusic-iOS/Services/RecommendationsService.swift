@@ -56,10 +56,37 @@ final class FavoritesState: ObservableObject {
         songs.contains { Self.key($0) == Self.key(song) }
     }
 
+    /// v65（任务一）：后台对账的失败提示暂存（如 QQ 待定
+    /// 删除超时回滚）——那时没有调用方在等结果，失败经这
+    /// 里由播放页 / 首页的提示位展示，新一次点按时清除。
+    @Published private(set) var failureNotice: String?
+
+    func noteFailureNotice(_ text: String) {
+        if Thread.isMainThread {
+            failureNotice = text
+        } else {
+            Task { @MainActor in self.failureNotice = text }
+        }
+    }
+
+    func clearFailureNotice() {
+        if Thread.isMainThread {
+            failureNotice = nil
+        } else {
+            Task { @MainActor in self.failureNotice = nil }
+        }
+    }
+
     /// 首页每次拿到真实合并收藏后整份替换（云盘歌滤掉：它们进
     /// 合并列表只是展示与排序口径，不代表已点赞）。
+    /// v65（任务一）：QQ 待定删除的歌服务端列表里仍在，但
+    /// 待定期内不得把爱心复活——发布时一并滤掉（对账落库
+    /// 后服务端列表自然不再含它；超时回滚摘待定后恢复）。
     func replace(_ merged: [Song]) {
-        let likes = merged.filter { $0.sourceLabel == nil }
+        let likes = merged.filter {
+            $0.sourceLabel == nil
+                && !DefaultMusicSourceAPI.isQQPendingDelete($0)
+        }
         if Thread.isMainThread {
             songs = likes
         } else {
@@ -338,7 +365,12 @@ final class RecommendationsService: ObservableObject {
             }
             let stateKeys = Set(likes.map(key))
             var patched = all.filter { song in
-                song.sourceLabel != nil || stateKeys.contains(key(song))
+                // v65（任务一）：待定删除的歌即使被某次发布
+                // 带回分区，也要在补丁口径里剔除（与
+                // FavoritesState.replace 的发布过滤同口径）。
+                song.sourceLabel != nil
+                    || (stateKeys.contains(key(song))
+                        && !DefaultMusicSourceAPI.isQQPendingDelete(song))
             }
             let presentKeys = Set(
                 patched.filter { $0.sourceLabel == nil }.map(key)
