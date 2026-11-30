@@ -2026,31 +2026,33 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// ids 空 / 详情批失败或解析 0）返回 nil，调用方整条回退
     /// 歌单路，不半路混用。likelist 无时间戳：补全的歌
     /// favoriteTime 为 nil，按既有合并规则以网易块序参与排序。
+    /// v51：失败不再吞成 nil——回 (nil, reason)，reason 一句
+    /// 话点名死在哪一环（uid / 请求 / code / ids / 详情），
+    /// 调用方拼进回退诊断，设备截图可直接判读；id 提取改走
+    /// neteaseLikelistIDs 多候选（顶层 ids / data.ids /
+    /// data.list / data 数组 / likelist 等键；元素认 NSNumber
+    /// / String / 对象取 id），别因键名猜错误判空。
     private func neteaseLikedViaLikelist(
         session: MusicSession
-    ) async -> [Song]? {
+    ) async -> (songs: [Song]?, reason: String) {
         let uid = session.accountID
-        guard !uid.isEmpty, uid != "netease" else { return nil }
+        guard !uid.isEmpty, uid != "netease" else {
+            return (nil, "uid空")
+        }
         guard let json = await neteaseEAPIJSON(
             apiPath: "/api/song/like/list",
             payload: ["uid": uid],
             session: session
-        ), (json["code"] as? Int) == 200,
-           let rawIDs = json["ids"] as? [Any], !rawIDs.isEmpty else {
-            return nil
+        ) else {
+            let problem = lastNeteaseEAPIProblem ?? "请求失败"
+            return (nil, String(problem.prefix(18)))
         }
-        var ids: [String] = []
-        var seenIDs: Set<String> = []
-        for raw in rawIDs {
-            let value: String?
-            if let number = raw as? NSNumber { value = number.stringValue }
-            else if let text = raw as? String { value = text }
-            else { value = nil }
-            if let value, !value.isEmpty, seenIDs.insert(value).inserted {
-                ids.append(value)
-            }
+        let code = json["code"] as? Int
+        guard code == 200 else {
+            return (nil, "code=\(code.map(String.init) ?? "无")")
         }
-        guard !ids.isEmpty else { return nil }
+        let ids = Self.neteaseLikelistIDs(from: json)
+        guard !ids.isEmpty else { return (nil, "ids空") }
         var byID: [String: Song] = [:]
         for start in stride(from: 0, to: ids.count, by: 500) {
             let chunk = Array(ids[start..<min(start + 500, ids.count)])
@@ -2062,9 +2064,14 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 apiPath: "/api/v3/song/detail",
                 payload: ["c": cValue],
                 session: session
-            ), (detail["code"] as? Int) == 200,
-               let songs = detail["songs"] as? [[String: Any]] else {
-                return nil
+            ) else {
+                return (nil, "详情请求失败")
+            }
+            let detailCode = detail["code"] as? Int
+            guard detailCode == 200,
+                  let songs = detail["songs"] as? [[String: Any]] else {
+                return (nil, "详情code="
+                    + "\(detailCode.map(String.init) ?? "无")")
             }
             for dict in songs {
                 if let song = Song(from: dict, source: .netease) {
@@ -2073,7 +2080,54 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
         }
         let ordered = ids.compactMap { byID[$0] }
-        return ordered.isEmpty ? nil : ordered
+        guard !ordered.isEmpty else {
+            return (nil, "补全0/\(ids.count)")
+        }
+        return (ordered, "")
+    }
+
+    /// v51：likelist 响应里 id 全集的多候选提取——候选数组按
+    /// 序：顶层 ids、data.ids、data.list、data 本身为数组、
+    /// 顶层 likelist/likeIds/songIds/songs；元素认 NSNumber /
+    /// String / 对象（取其 id 的 NSNumber/String），首个能提
+    /// 出非空集的候选胜出，保序去重。
+    private static func neteaseLikelistIDs(
+        from json: [String: Any]
+    ) -> [String] {
+        var arrays: [[Any]] = []
+        if let arr = json["ids"] as? [Any] { arrays.append(arr) }
+        if let data = json["data"] as? [String: Any] {
+            if let arr = data["ids"] as? [Any] { arrays.append(arr) }
+            if let arr = data["list"] as? [Any] { arrays.append(arr) }
+        }
+        if let arr = json["data"] as? [Any] { arrays.append(arr) }
+        for key in ["likelist", "likeIds", "songIds", "songs"] {
+            if let arr = json[key] as? [Any] { arrays.append(arr) }
+        }
+        for arr in arrays {
+            var out: [String] = []
+            var seen: Set<String> = []
+            for raw in arr {
+                let value: String?
+                if let number = raw as? NSNumber {
+                    value = number.stringValue
+                } else if let text = raw as? String {
+                    value = text
+                } else if let object = raw as? [String: Any] {
+                    if let number = object["id"] as? NSNumber {
+                        value = number.stringValue
+                    } else if let text = object["id"] as? String {
+                        value = text
+                    } else { value = nil }
+                } else { value = nil }
+                if let value, !value.isEmpty,
+                   seen.insert(value).inserted {
+                    out.append(value)
+                }
+            }
+            if !out.isEmpty { return out }
+        }
+        return []
     }
 
     /// v26（审计 §4.2）：网易音乐库一次取回——同一份
@@ -2092,7 +2146,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         session: MusicSession
     ) async -> (likedSongs: [Song], likedDiagnostic: String,
                 collectedItems: [RecommendationItem], collectedDiagnostic: String) {
-        let likelistSongs = await neteaseLikedViaLikelist(session: session)
+        let likelist = await neteaseLikedViaLikelist(session: session)
+        let likelistSongs = likelist.songs
         let (playlists, listFailure) = await neteaseUserPlaylists(session: session)
         guard let playlists else {
             if let likelistSongs {
@@ -2137,10 +2192,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         guard let songs = await neteaseEAPIPlaylistSongs(
             id: playlistID, session: session
         ) else {
-            return ([], "我喜欢失败：歌单详情未返回数据",
+            return ([], "我喜欢失败：歌单详情未返回数据"
+                    + "；likelist \(likelist.reason)",
                     collected, collectedDiagnostic)
         }
-        return (songs, "我喜欢成功：\(songs.count) 首（歌单回退 \(songs.count)）",
+        return (songs, "我喜欢成功：\(songs.count) 首（歌单回退 "
+                + "\(songs.count)；likelist \(likelist.reason)）",
                 collected, collectedDiagnostic)
     }
 
@@ -2183,6 +2240,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 摘要）。三条入口（qqUserSections / homeFeed /
     /// likedOnlyFeed）都只经本方法，重验/心跳自动走新源
     /// （选型考据见 V49-NOTES）。
+    /// v51：网页口条目瘦到只提得出 ID 时（解析 0、ID 非空），
+    /// 用 ID 全集对回退结果做成员/顺序对齐补全（ID 集定成员
+    /// 与顺序 = 强一致，DissInfo 供详情 = 现有全量解析，与
+    /// 网易 likelist 同构；仓内无已实证的 QQ 按 ID 详情口，
+    /// 不新造，考据见 V51-NOTES）。采纳门槛：对齐数 ≥ 回退
+    /// 数的 90%，防 ID 命名空间对不上时误伤整表。
     private func qqLikedSongs(
         session: MusicSession
     ) async -> (songs: [Song], diagnostic: String) {
@@ -2190,7 +2253,43 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         if let result = web.result {
             return result
         }
+        // v51 补全第一路：网页口 ID 全集 → CgiGetTrackInfo 按
+        // mid 批量补全（安卓 songDetail 实证口，见 V51-NOTES）。
+        // 采纳门槛：补全数 ≥ ID 数的 90%。
+        if !web.ids.isEmpty {
+            let completed = await qqSongsByMids(web.ids, session: session)
+            if completed.count >= 10,
+               completed.count * 10 >= web.ids.count * 9 {
+                return (completed, "我喜欢成功：\(completed.count) 首"
+                    + "（网页口ID补全 \(completed.count)；网页口："
+                    + "\(web.probe)）")
+            }
+        }
         let fallback = await qqLikedSongsViaDiss(session: session)
+        if !web.ids.isEmpty, !fallback.songs.isEmpty {
+            var byKey: [String: Song] = [:]
+            for song in fallback.songs {
+                if byKey[song.id] == nil { byKey[song.id] = song }
+                if let numeric = song.qqNumericId {
+                    let key = String(numeric)
+                    if byKey[key] == nil { byKey[key] = song }
+                }
+            }
+            var usedIDs: Set<String> = []
+            var ordered: [Song] = []
+            for id in web.ids {
+                if let song = byKey[id],
+                   usedIDs.insert(song.id).inserted {
+                    ordered.append(song)
+                }
+            }
+            if ordered.count >= 10,
+               ordered.count * 10 >= fallback.songs.count * 9 {
+                return (ordered, "我喜欢成功：\(ordered.count) 首"
+                    + "（网页口ID对齐 \(ordered.count)；网页口："
+                    + "\(web.probe)）")
+            }
+        }
         var diagnostic = fallback.diagnostic
         if diagnostic.contains("成功") {
             let marker = "（歌单回退 \(fallback.songs.count)）"
@@ -2212,6 +2311,53 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return (fallback.songs, diagnostic)
     }
 
+    /// v51：按 mid 批量补全 QQ 歌曲详情——musicu
+    /// music.trackInfo.UniformRuleCtrl / CgiGetTrackInfo，安卓
+    /// QqDirectMusicClient.songDetail 实证形状（smali 逐项核
+    /// 对，见 V51-NOTES）：param {ctx 0, client 1, mids,
+    /// types 全 0, modify_stamp 全 0}，100 一批；响应 data 按
+    /// 安卓通用取歌序 [tracks/songs/songlist/list] 找条目数组，
+    /// 逐条 Song(from:) / qqFallbackSong 解析、按 mid 建表，
+    /// 最后按入参 mid 顺序重排（不依赖服务端返回序）。任一批
+    /// 失败即停、返回已补全部分（采纳门槛在分发层把关）。
+    private func qqSongsByMids(
+        _ mids: [String], session: MusicSession
+    ) async -> [Song] {
+        guard !mids.isEmpty else { return [] }
+        var byMid: [String: Song] = [:]
+        for start in stride(from: 0, to: mids.count, by: 100) {
+            let chunk = Array(mids[start..<min(start + 100, mids.count)])
+            let result = await qqCGICall(
+                module: "music.trackInfo.UniformRuleCtrl",
+                method: "CgiGetTrackInfo",
+                param: [
+                    "ctx": 0, "client": 1,
+                    "mids": chunk,
+                    "types": [Int](repeating: 0, count: chunk.count),
+                    "modify_stamp": [Int](repeating: 0, count: chunk.count),
+                ],
+                session: session
+            )
+            guard let data = result.data else { break }
+            var entries: [[String: Any]]?
+            for key in ["tracks", "songs", "songlist", "songList", "list"] {
+                if let arr = data[key] as? [[String: Any]] {
+                    entries = arr
+                    break
+                }
+            }
+            guard let entries else { break }
+            for entry in entries {
+                let dict = (entry["song"] as? [String: Any]) ?? entry
+                if let song = Song(from: dict, source: .qq)
+                    ?? Self.qqFallbackSong(from: entry) {
+                    if byMid[song.id] == nil { byMid[song.id] = song }
+                }
+            }
+        }
+        return mids.compactMap { byMid[$0] }
+    }
+
     /// v49：QQ 我喜欢网页端强一致源——老 y.qq.com 个人主页的
     /// fav 资产口 fcg_get_profile_order_asset（读资产关系本身，
     /// 不经 DissInfo 的歌单物化；考据见 V49-NOTES）。reqtype
@@ -2221,45 +2367,55 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     private func qqLikedSongsViaWebAsset(
         session: MusicSession
     ) async -> (result: (songs: [Song], diagnostic: String)?,
-                probe: String) {
+                ids: [String], probe: String) {
         let uin = (session.qqUin ?? session.accountID)
             .filter { $0 >= "0" && $0 <= "9" }
         guard !uin.isEmpty else {
-            return (nil, "缺 uin，未发请求")
+            return (nil, [], "缺 uin，未发请求")
         }
         var probeParts: [String] = []
+        var bestIDs: [String] = []
         for reqtype in [0, 1] {
             let attempt = await qqWebAssetAttempt(
                 reqtype: reqtype, session: session
             )
             probeParts.append(attempt.probe)
+            if attempt.ids.count > bestIDs.count {
+                bestIDs = attempt.ids
+            }
             if let songs = attempt.songs {
                 return ((songs, "我喜欢成功：\(songs.count) 首"
                     + "（网页口 \(songs.count)；\(attempt.probe)）"),
-                    attempt.probe)
+                    attempt.ids, attempt.probe)
             }
         }
-        return (nil, probeParts.joined(separator: "；"))
+        return (nil, bestIDs, probeParts.joined(separator: "；"))
     }
 
     /// 网页口单档探测：sin/ein 窗口 100 分页（jsososo reqtype=3
     /// 实证语义），收满 total 或本页条数 < 窗口即停，上限 30
     /// 页；页首条 key 与上一页相同（服务端忽略 sin 重吐）即
     /// 停，防灌数。不下去重：同歌在「我喜欢」里合法出现两次
-    /// （v38 实证），保持服务端原序原数。条目解析复用 DissInfo
-    /// 路同款（Song(from:) 严形 + qqFallbackSong 松散形，后者
-    /// 已认老 fcg 的 songname 形）；无歌曲 id 的条目判异形
-    /// 跳过，有 id 却解析不成的计「仅 id」——仓内无已实证的
-    /// QQ 批量详情补全口，不新发明，形状由探针暴露。
+    /// （v38 实证），保持服务端原序原数。
+    /// v51 重写条目层（v50 设备实证：reqtype=1 原始 1125 活数、
+    /// 解析恒 0、无「仅id」——条目被旧 ID 门整页跳过）：容器
+    /// 多候选下钻（qqAssetEntries）、条目多候选包裹逐个试解析
+    /// （qqAssetParse）、ID 宽口径提取（qqAssetEntryID）；解析
+    /// 不成但提得出 ID 的收进 ids 供分发层补全（CgiGetTrackInfo
+    /// / DissInfo 对齐两路）；解析仍 0 时把第一条条目的键名
+    /// 清单写进探针定形。
     private func qqWebAssetAttempt(
         reqtype: Int, session: MusicSession
-    ) async -> (songs: [Song]?, probe: String) {
+    ) async -> (songs: [Song]?, ids: [String], probe: String) {
         let pageSize = 100
         var collected: [Song] = []
+        var ids: [String] = []
+        var seenIDs: Set<String> = []
         var rawTotal = 0
         var idOnlyTotal = 0
         var serverTotal: Int?
         var lastFirstKey: String?
+        var firstEntryKeys: String?
         var sin = 0
         for pageIndex in 0..<30 {
             let request: URLRequest
@@ -2269,56 +2425,37 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                     ein: sin + pageSize, session: session
                 )
             } catch {
-                return (nil, "reqtype=\(reqtype) 请求构造失败")
+                return (nil, ids, "reqtype=\(reqtype) 请求构造失败")
             }
             let data: Data
             do {
                 data = try await perform(request)
             } catch {
                 if !collected.isEmpty {
-                    return (collected, "reqtype=\(reqtype) 原始 "
+                    return (collected, ids, "reqtype=\(reqtype) 原始 "
                         + "\(rawTotal) 解析 \(collected.count)"
                         + "（第 \(pageIndex + 1) 页网络失败，部分成功）")
                 }
-                return (nil, "reqtype=\(reqtype) 请求失败："
+                return (nil, ids, "reqtype=\(reqtype) 请求失败："
                     + error.localizedDescription)
             }
             guard let json = try? JSONSerialization.jsonObject(
                 with: data
             ) as? [String: Any] else {
-                return (nil, "reqtype=\(reqtype) 响应不是 JSON")
+                return (nil, ids, "reqtype=\(reqtype) 响应不是 JSON")
             }
             if let code = json["code"] as? Int, code != 0 {
-                return (nil, "reqtype=\(reqtype) code=\(code)")
+                return (nil, ids, "reqtype=\(reqtype) code=\(code)")
             }
             guard let payload = json["data"] as? [String: Any] else {
-                return (nil, "reqtype=\(reqtype) 响应缺少 data")
+                return (nil, ids, "reqtype=\(reqtype) 响应缺少 data")
             }
-            // 条目容器：先认已知键名，再退到「data 里第一个歌曲
-            // 形条目数组」的通用扫描（键名未被公开文档实证，
-            // 靠形状认，不靠猜名）。
-            var entries: [[String: Any]]?
-            for key in ["songlist", "list", "songs", "songList"] {
-                if let arr = payload[key] as? [[String: Any]] {
-                    entries = arr
-                    break
-                }
-            }
-            if entries == nil {
-                for value in payload.values {
-                    if let arr = value as? [[String: Any]],
-                       let first = arr.first,
-                       Self.qqAssetEntryHasSongID(first) {
-                        entries = arr
-                        break
-                    }
-                }
-            }
-            guard let pageEntries = entries else {
+            guard let pageEntries = Self.qqAssetEntries(in: payload)
+            else {
                 if pageIndex == 0 {
                     let keys = payload.keys.sorted()
                         .joined(separator: "/")
-                    return (nil, "reqtype=\(reqtype) 无歌曲容器"
+                    return (nil, ids, "reqtype=\(reqtype) 无歌曲容器"
                         + "（data 键：\(keys)）")
                 }
                 break
@@ -2329,6 +2466,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 ?? (payload["songnum"] as? Int) {
                 serverTotal = total
             }
+            if pageIndex == 0, let first = pageEntries.first {
+                firstEntryKeys = first.keys.sorted()
+                    .joined(separator: ",")
+            }
             // 页首 key 重复 = 服务端没吃 sin 在重吐整页，停。
             if let first = pageEntries.first {
                 let key = Self.qqAssetEntryKey(first)
@@ -2337,16 +2478,16 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
             rawTotal += pageEntries.count
             for entry in pageEntries {
-                let dict = (entry["song"] as? [String: Any]) ?? entry
-                guard Self.qqAssetEntryHasSongID(dict)
-                    || Self.qqAssetEntryHasSongID(entry) else {
+                if let song = Self.qqAssetParse(entry) {
+                    collected.append(song)
                     continue
                 }
-                if let song = Song(from: dict, source: .qq)
-                    ?? Self.qqFallbackSong(from: entry) {
-                    collected.append(song)
-                } else {
+                let (mid, numeric) = Self.qqAssetEntryID(entry)
+                if let id = mid ?? numeric {
                     idOnlyTotal += 1
+                    if seenIDs.insert(id).inserted {
+                        ids.append(id)
+                    }
                 }
             }
             if pageEntries.count < pageSize { break }
@@ -2358,49 +2499,144 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         if idOnlyTotal > 0 { probe += " 仅id \(idOnlyTotal)" }
         if let serverTotal { probe += " 服务端共 \(serverTotal)" }
         if collected.isEmpty {
-            return (nil, probe)
+            if let firstEntryKeys {
+                probe += " 首条键："
+                    + String(firstEntryKeys.prefix(30))
+            }
+            return (nil, ids, probe)
         }
-        return (collected, probe)
+        return (collected, ids, probe)
     }
 
-    /// 网页口条目是否带歌曲 id（songmid/mid 字符串或 songid/
-    /// 数字 id）——资产口其他资产类型（歌单/专辑/歌手）的条目
-    /// 靠这一关与歌曲形区分，避免把歌单条目误当歌收下。
-    private static func qqAssetEntryHasSongID(
+    /// v51：网页口条目容器多候选下钻——已知键先在 data 层
+    /// 找、再下钻一层（data.<对象> 内的同名键）；仍无则通用
+    /// 扫描取最长的字典数组（data 层及其一层子对象内）。
+    private static func qqAssetEntries(
+        in payload: [String: Any]
+    ) -> [[String: Any]]? {
+        let knownKeys = ["songlist", "list", "songs", "songList",
+                         "song_list", "tracks", "items", "musiclist"]
+        for key in knownKeys {
+            if let arr = payload[key] as? [[String: Any]],
+               !arr.isEmpty {
+                return arr
+            }
+        }
+        for value in payload.values {
+            guard let dict = value as? [String: Any] else { continue }
+            for key in knownKeys {
+                if let arr = dict[key] as? [[String: Any]],
+                   !arr.isEmpty {
+                    return arr
+                }
+            }
+        }
+        var best: [[String: Any]]?
+        func consider(_ value: Any) {
+            if let arr = value as? [[String: Any]], !arr.isEmpty,
+               arr.count > (best?.count ?? 0) {
+                best = arr
+            }
+        }
+        for value in payload.values {
+            consider(value)
+            if let dict = value as? [String: Any] {
+                for inner in dict.values { consider(inner) }
+            }
+        }
+        return best
+    }
+
+    /// v51：网页口条目的候选包裹（歌曲本体可能直挂条目，也
+    /// 可能包在 song/songInfo/songinfo/track/musicData/info/
+    /// data 任一层里）。
+    private static func qqAssetCandidates(
         _ entry: [String: Any]
-    ) -> Bool {
-        for key in ["songmid", "mid", "qq_mid"] {
-            if let value = entry[key] as? String, !value.isEmpty {
-                return true
+    ) -> [[String: Any]] {
+        var out: [[String: Any]] = []
+        for key in ["song", "songInfo", "songinfo", "track",
+                    "musicData", "info", "data"] {
+            if let dict = entry[key] as? [String: Any] {
+                out.append(dict)
             }
         }
-        for key in ["songid", "id"] {
-            if entry[key] is Int { return true }
-            if let value = entry[key] as? String,
-               Int64(value) != nil {
-                return true
+        out.append(entry)
+        return out
+    }
+
+    /// v51：网页口条目逐候选试解析——每个候选包裹先走
+    /// Song(from:) 严形、再走 qqFallbackSong 松散形；最后对
+    /// 条目本体再试一次 qqFallbackSong（其自带容器扫描与候
+    /// 选表略有出入，互为兜底）。
+    private static func qqAssetParse(
+        _ entry: [String: Any]
+    ) -> Song? {
+        for dict in qqAssetCandidates(entry) {
+            if let song = Song(from: dict, source: .qq) {
+                return song
+            }
+            if let song = Self.qqFallbackSong(from: dict) {
+                return song
             }
         }
-        return false
+        return Self.qqFallbackSong(from: entry)
+    }
+
+    /// v51：网页口条目 ID 宽口径提取——跨全部候选包裹找：
+    /// mid 键 [qq_mid/mid/songmid/songMid/song_mid/track_mid/
+    /// musicMid]（非空字符串）、数字键 [songid/songId/songID/
+    /// musicid/musicId/id]（Int 或纯数字字符串）。资产口其他
+    /// 资产类型（歌单/专辑/歌手）的条目提不出歌曲 ID，靠这
+    /// 一关与歌曲形区分。
+    private static func qqAssetEntryID(
+        _ entry: [String: Any]
+    ) -> (mid: String?, numeric: String?) {
+        let midKeys = ["qq_mid", "mid", "songmid", "songMid",
+                       "song_mid", "track_mid", "musicMid"]
+        let numKeys = ["songid", "songId", "songID",
+                       "musicid", "musicId", "id"]
+        let candidates = qqAssetCandidates(entry)
+        for dict in candidates {
+            for key in midKeys {
+                if let value = dict[key] as? String,
+                   !value.isEmpty {
+                    return (value, nil)
+                }
+            }
+        }
+        for dict in candidates {
+            for key in numKeys {
+                if let value = dict[key] as? Int {
+                    return (nil, String(value))
+                }
+                if let value = dict[key] as? String,
+                   Int64(value) != nil {
+                    return (nil, value)
+                }
+            }
+        }
+        return (nil, nil)
     }
 
     /// 网页口条目的页首去重 key（与 DissInfo 路 fullKey 同
-    /// 口径：id|收藏时间|标题，三样都取不到时用条目键名拼）。
+    /// 口径：id|收藏时间|标题，ID 走 v51 宽口径提取）。
     private static func qqAssetEntryKey(
         _ entry: [String: Any]
     ) -> String? {
-        let dict = (entry["song"] as? [String: Any]) ?? entry
-        let id = (dict["songmid"] as? String)
-            ?? (dict["mid"] as? String)
-            ?? (dict["songid"] as? Int).map(String.init)
-            ?? (dict["id"] as? Int).map(String.init)
-            ?? (dict["songid"] as? String)
-            ?? (dict["id"] as? String)
-        guard let id, !id.isEmpty else { return nil }
-        let title = (dict["songname"] as? String)
-            ?? (dict["name"] as? String)
-            ?? (dict["title"] as? String) ?? ""
-        let favTime = Song.extractFavoriteTime(from: [entry, dict])
+        let (mid, numeric) = qqAssetEntryID(entry)
+        guard let id = mid ?? numeric, !id.isEmpty else { return nil }
+        var title = ""
+        for dict in qqAssetCandidates(entry) {
+            if let value = (dict["songname"] as? String)
+                ?? (dict["name"] as? String)
+                ?? (dict["title"] as? String), !value.isEmpty {
+                title = value
+                break
+            }
+        }
+        let favTime = Song.extractFavoriteTime(
+            from: qqAssetCandidates(entry)
+        )
         return "\(id)|\(favTime)|\(title)"
     }
 
