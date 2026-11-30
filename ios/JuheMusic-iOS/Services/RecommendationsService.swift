@@ -227,6 +227,17 @@ final class RecommendationsService: ObservableObject {
     /// 重验一发兜底，与 v47 心跳同 cadence、但只是兜底不是
     /// 主力。原阶梯与心跳链整段删除，不叠三套机制。
     private static let favoritesPollBackstopInterval: TimeInterval = 30
+    /// v57：指纹触发待补跑槽——tick 探到某槽指纹变化、但当时
+    /// 有全量 load / 重验在途（触发被让路）时把槽记在这里，
+    /// load / 重验收尾由 drainPendingSlotRefresh 立刻补跑，
+    /// 绝不静默丢弃（v56 楔住机制之一：tick 先采纳基线再触发、
+    /// 触发被早期返回吞掉后变化永不重检，见 V57-NOTES）。
+    private var favoritesPollPendingSlots: Set<String> = []
+    /// v57：load 结果被代际门取代 / 任务取消丢弃的累计计数——
+    /// 每次丢弃 +1 并盖进页脚「弃N」段，手动刷新未达另盖
+    /// 「手动未达」段。v56 时丢弃无痕：同步戳冻结、探针逐字
+    /// 不变，看起来像平台没更新，实为自家发布被静默吞掉。
+    private var loadDiscardCount = 0
 
     init() {
         // 启动即渲染缓存：用当前会话算账号键，键对得上就把落盘的
@@ -350,7 +361,7 @@ final class RecommendationsService: ObservableObject {
     /// 时后台静默拉取、原地替换（不清空已有内容）；整页 isLoading 只在
     /// 完全没有任何内容（首装/从未成功）时才置位。force 用于下拉刷新
     /// 与登录态变化后的显式刷新。
-    func load(api: MusicSourceAPI, qqSession: MusicSession?, neteaseSession: MusicSession?, qishuiSession: MusicSession?, force: Bool = false, syncSource: String = "自动") async {
+    func load(api: MusicSourceAPI, qqSession: MusicSession?, neteaseSession: MusicSession?, qishuiSession: MusicSession?, force: Bool = false, syncSource: String = "自动", retrying: Bool = false) async {
         let key = Self.accountKey(
             qq: qqSession, netease: neteaseSession, qishui: qishuiSession
         )
@@ -388,6 +399,8 @@ final class RecommendationsService: ObservableObject {
                 neteaseSession: neteaseSession,
                 qishuiSession: qishuiSession
             )
+            // v57：缓存直达也补跑被让路的指纹触发槽刷新。
+            await drainPendingSlotRefresh()
             return
         }
         // 3. 静默刷新：只有完全没内容时才亮整页加载态。
@@ -409,19 +422,91 @@ final class RecommendationsService: ObservableObject {
             favoritesBurstSeries += 1
             return loadGeneration
         }
-        let result = await api.homeFeed(qqSession: qqSession, neteaseSession: neteaseSession, qishuiSession: qishuiSession)
+        // v57：收藏先行——homeFeed 的喜欢槽先齐时经 onLiked
+        // 回调先把收藏分区发出去（代际门内、非空才发），不等
+        // 每日推荐/推荐歌单等慢槽；最终发布仍走下面整份路径，
+        // 内容同源（assembleLikedSection 同一 results 两次组装
+        // 结果一致）。回调任务先于 homeFeed 返回入队主线程，
+        // 恒在本 load 的最终发布之前落地。
+        let result = await api.homeFeed(
+            qqSession: qqSession, neteaseSession: neteaseSession,
+            qishuiSession: qishuiSession,
+            onLiked: { [weak self] section, likedDiagnostics in
+                guard let self else { return }
+                Task { @MainActor in
+                    guard generation == self.loadGeneration,
+                          !(section.allSongs ?? []).isEmpty
+                    else { return }
+                    if let index = self.sections.firstIndex(
+                        where: { $0.title == "收藏歌曲" }
+                    ) {
+                        self.sections[index] = section
+                    } else if self.sections.isEmpty {
+                        self.sections = [section]
+                    } else {
+                        self.sections.append(section)
+                    }
+                    FavoritesState.shared.replace(
+                        section.allSongs ?? []
+                    )
+                    var diagnostic = Self.mergingLikedDiagnostics(
+                        previous: self.lastDiagnostic,
+                        liked: likedDiagnostics
+                    )
+                    diagnostic = Self.stampingFavoritesSync(
+                        into: diagnostic, at: Date(), source: syncSource
+                    )
+                    diagnostic = Self.stampingLastCheck(
+                        into: diagnostic, at: Date()
+                    )
+                    self.lastDiagnostic = diagnostic
+                    self.lastFavoritesSyncAt = Date()
+                }
+            }
+        )
         let mayPublish = await MainActor.run {
             generation == loadGeneration
         }
         guard mayPublish, !Task.isCancelled else {
-            if mayPublish {
-                // 仍是最新一代但任务被取消：只收加载态，不发布。
-                await MainActor.run { isLoading = false }
+            // v57：丢弃必留痕（v56 楔住实证：手动下拉的结果被
+            // 静默丢弃、页脚逐字不变，用户无从判读）——计数 +1
+            // 盖「弃N」；手动刷新另盖「手动未达 + 原因」；被新
+            // 一代取代且此刻已无人接管在途时，手动刷新补跑一
+            // 次（retrying 封顶），保证手动必达。
+            let superseded = !mayPublish
+            let shouldRetry = await MainActor.run { () -> Bool in
+                loadDiscardCount += 1
+                var diagnostic = Self.stampingDiscard(
+                    into: self.lastDiagnostic ?? "",
+                    count: loadDiscardCount
+                )
+                if syncSource == "手动" {
+                    diagnostic = Self.stampingManualMiss(
+                        into: diagnostic, at: Date(),
+                        reason: superseded ? "被新加载接管" : "任务取消"
+                    )
+                }
+                self.lastDiagnostic = diagnostic
+                if mayPublish {
+                    // 仍是最新一代但任务被取消：只收加载态。
+                    self.isLoading = false
+                }
+                // v45：在途标记按代次清除——被更新一代顶替时
+                // 标记归后来者所有，本代不误清；仍是最新一代
+                // 则由本代清。
+                if loadGeneration == generation {
+                    loadInFlight = false
+                }
+                return syncSource == "手动" && superseded
+                    && !retrying && !loadInFlight
             }
-            // v45：在途标记按代次清除——被更新一代顶替时标记归
-            // 后来者所有，本代不误清；仍是最新一代则由本代清。
-            await MainActor.run {
-                if loadGeneration == generation { loadInFlight = false }
+            if shouldRetry {
+                await load(
+                    api: api, qqSession: qqSession,
+                    neteaseSession: neteaseSession,
+                    qishuiSession: qishuiSession,
+                    force: true, syncSource: "手动", retrying: true
+                )
             }
             return
         }
@@ -434,9 +519,18 @@ final class RecommendationsService: ObservableObject {
                 // v44：诊断盖「收藏同步 HH:mm:ss 自动/手动」戳，
                 // 用户截图可自证这份列表是哪一秒、由自动重验还是
                 // 手动下拉同步的（落盘也存带戳版）。
-                self.lastDiagnostic = Self.stampingFavoritesSync(
+                // v57：整份替换会冲掉「弃N」段，发布时按当前累计
+                // 计数补盖回来，丢弃史不因一次成功而消失。
+                var stampedDiagnostic = Self.stampingFavoritesSync(
                     into: result.diagnostic, at: Date(), source: syncSource
                 )
+                if loadDiscardCount > 0 {
+                    stampedDiagnostic = Self.stampingDiscard(
+                        into: stampedDiagnostic,
+                        count: loadDiscardCount
+                    )
+                }
+                self.lastDiagnostic = stampedDiagnostic
                 // v43（ITEM W2）：全量加载发布真实内容即一次完整
                 // 的收藏同步，前台重验的合并窗从此刻起算。
                 self.lastFavoritesSyncAt = Date()
@@ -477,6 +571,8 @@ final class RecommendationsService: ObservableObject {
             neteaseSession: neteaseSession,
             qishuiSession: qishuiSession
         )
+        // v57：load 在途期间被让路的指纹触发槽刷新在此补跑。
+        await drainPendingSlotRefresh()
     }
 
     /// v43（ITEM W2）立、v44 订正：前台重验——用户在 QQ/网易/汽水
@@ -590,25 +686,25 @@ final class RecommendationsService: ObservableObject {
         // 云盘快照：商店已加载用商店（云盘页刷新也会更新它，
         // 是最新的一份）；本会话还没加载过则从当前分区里取带
         // sourceLabel 的云盘行——那正是上次好数据中的云盘集合，
-        // 不重拉也不丢。
-        let cloudSnapshot: [Song] = await MainActor.run {
-            if NeteaseCloudStore.shared.loaded {
-                return NeteaseCloudStore.shared.songs
-            }
-            guard let section = sections.first(
-                where: { $0.title == "收藏歌曲" }
-            ) else { return [] }
-            return (section.allSongs
-                ?? section.items.compactMap { $0.song })
-                .filter { $0.sourceLabel != nil }
-        }
+        // 不重拉也不丢（v57 抽为 currentCloudSnapshot 共用）。
+        let cloudSnapshot = await currentCloudSnapshot()
         // 与 load() 共用代次闸：重验领新一代，在途的全量加载
         // 结果不得再覆盖这份更新的收藏；反之亦然。
-        let generation = await MainActor.run { () -> Int in
+        // v57（楔住修复）：领代次与 load 在途核对必须在同一
+        // MainActor 临界区——v56 只在入口快照里查一次
+        // loadInFlight，之后隔着云盘快照等 await 才 +1：手动
+        // load 若在窗口内启动（它领代次时 loadInFlight 刚置
+        // 位），会被这里的 +1 静默顶掉发布资格，页脚无痕
+        // （2026-11-30 11:35 实证手动下拉无戳、探针逐字不变）。
+        // 现原子核对：在途就让路收尾、不领代次、不置在途标记。
+        let generation = await MainActor.run { () -> Int? in
+            guard !loadInFlight, !favoritesRevalidationInFlight
+            else { return nil }
             favoritesRevalidationInFlight = true
             loadGeneration += 1
             return loadGeneration
         }
+        guard let generation else { return }
         let result = await api.likedOnlyFeed(
             qqSession: qqSession, neteaseSession: neteaseSession,
             qishuiSession: qishuiSession, cloudSongs: cloudSnapshot
@@ -675,6 +771,7 @@ final class RecommendationsService: ObservableObject {
                 neteaseSession: neteaseSession,
                 qishuiSession: qishuiSession
             )
+            await drainPendingSlotRefresh()
             return
         }
         // v56：持续追赶改由指纹快轮询承担（见 beginFastPolling
@@ -683,11 +780,280 @@ final class RecommendationsService: ObservableObject {
         // 2 秒比对指纹、变了立刻再走本函数全量发布，没变也有
         // 30 秒兜底。outcome.keysUnchanged 自此只作发布块的
         // 历史判据保留计算、不再驱动排程。
+        // v57：发布成功后用刚取回的新指纹重建轮询基线（基线
+        // 代表「已发布数据对应的指纹」，不再是触发前那一瞬
+        // 的快照），防取数期间传播继续推进造成基线错位。
+        await rebuildPollBaseline(
+            api: api, qqSession: qqSession,
+            neteaseSession: neteaseSession,
+            qishuiSession: qishuiSession
+        )
         await beginFastPolling(
             api: api, qqSession: qqSession,
             neteaseSession: neteaseSession,
             qishuiSession: qishuiSession
         )
+        await drainPendingSlotRefresh()
+    }
+
+    /// v57：云盘快照（全量重验与分平台槽刷新共用，口径与
+    /// v43 起重验内联版一致）：商店已加载用商店（云盘页刷新
+    /// 也会更新它，是最新的一份）；本会话还没加载过则从当前
+    /// 收藏分区里取带 sourceLabel 的云盘行——那正是上次好
+    /// 数据中的云盘集合，不重拉也不丢。
+    private func currentCloudSnapshot() async -> [Song] {
+        await MainActor.run {
+            if NeteaseCloudStore.shared.loaded {
+                return NeteaseCloudStore.shared.songs
+            }
+            guard let section = sections.first(
+                where: { $0.title == "收藏歌曲" }
+            ) else { return [] }
+            return (section.allSongs
+                ?? section.items.compactMap { $0.song })
+                .filter { $0.sourceLabel != nil }
+        }
+    }
+
+    /// v57：把已发布收藏分区按平台拆成列（单槽刷新时未拉
+    /// 槽的 carried 来源）：QQ 列、网易 liked 列（sourceLabel
+    /// 为空者；云盘行不入列、走 cloudSongs 快照）、汽水列。
+    private static func decomposeFavorites(
+        _ section: RecommendationSection?
+    ) -> [String: [Song]] {
+        let songs = section?.allSongs
+            ?? section?.items.compactMap { $0.song } ?? []
+        return [
+            "qq": songs.filter { $0.source == .qq },
+            "ne": songs.filter {
+                $0.source == .netease && $0.sourceLabel == nil
+            },
+            "qs": songs.filter { $0.source == .qishui },
+        ]
+    }
+
+    private static func slotDisplayName(_ slot: String) -> String {
+        switch slot {
+        case "qq": return "QQ"
+        case "ne": return "网易"
+        default: return "汽水"
+        }
+    }
+
+    /// v57：分平台收藏刷新（指纹触发专用）——只拉 slots 里
+    /// 平台的喜欢槽，其余平台用当前已发布分区拆出的列原样
+    /// 组装（likedOnlyFeed 的 onlySlot/carried），逐槽拉到
+    /// 即发布（与全量 load/重验同一把代际门），不等其他平台
+    /// （QQ 的慢补全不再拖住网易/汽水的对齐）。前置闸与全量
+    /// 重验同口径：无收藏分区/账号键变 → 不处理（那是全量
+    /// load 的事）；在途/合并窗（1 秒）→ 跳过（基线未动、
+    /// 下 tick 重检，不静默丢）。每槽结果盖「快刷 平台
+    /// HH:mm:ss ✓N/✗」进页脚，触发有无、成没成下一张截图
+    /// 直接判读。发布过任一槽后按刷新后实测重建轮询基线。
+    /// 返回实际发布的槽集合。
+    @discardableResult
+    func revalidateFavoritesSlots(
+        _ slots: [String],
+        api: MusicSourceAPI, qqSession: MusicSession?,
+        neteaseSession: MusicSession?, qishuiSession: MusicSession?
+    ) async -> Set<String> {
+        let ordered = ["qq", "ne", "qs"]
+            .filter { slots.contains($0) }
+        guard !ordered.isEmpty else { return [] }
+        let key = Self.accountKey(
+            qq: qqSession, netease: neteaseSession,
+            qishui: qishuiSession
+        )
+        let state = await MainActor.run {
+            (hasFavorites: sections.contains { $0.title == "收藏歌曲" },
+             lastKey: lastAccountKey,
+             lastSync: lastFavoritesSyncAt ?? lastRefreshAt,
+             inFlight: favoritesRevalidationInFlight,
+             loadInFlight: loadInFlight)
+        }
+        guard state.hasFavorites, state.lastKey == key,
+              !state.inFlight, !state.loadInFlight else { return [] }
+        if let lastSync = state.lastSync,
+           Date().timeIntervalSince(lastSync)
+               < Self.favoritesRevalidateThreshold {
+            return []
+        }
+        // 领代次与在途核对同一临界区（同全量重验的 v57 原子
+        // 领代次）：在途就收尾，绝不顶掉手动 load 的代次。
+        let generation = await MainActor.run { () -> Int? in
+            guard !loadInFlight, !favoritesRevalidationInFlight
+            else { return nil }
+            favoritesRevalidationInFlight = true
+            favoritesBurstSeries += 1
+            loadGeneration += 1
+            return loadGeneration
+        }
+        guard let generation else { return [] }
+        let cloudSnapshot = await currentCloudSnapshot()
+        var carried = await MainActor.run {
+            Self.decomposeFavorites(
+                sections.first { $0.title == "收藏歌曲" }
+            )
+        }
+        var published: Set<String> = []
+        for slot in ordered {
+            let sessionMissing = (slot == "qq" && qqSession == nil)
+                || (slot == "ne" && neteaseSession == nil)
+                || (slot == "qs" && qishuiSession == nil)
+            if sessionMissing { continue }
+            let result = await api.likedOnlyFeed(
+                qqSession: qqSession, neteaseSession: neteaseSession,
+                qishuiSession: qishuiSession,
+                cloudSongs: cloudSnapshot,
+                onlySlot: slot, carried: carried
+            )
+            let slotName = Self.slotDisplayName(slot)
+            let didPublish = await MainActor.run { () -> Bool in
+                guard generation == self.loadGeneration,
+                      !Task.isCancelled,
+                      result.anySuccess,
+                      let index = self.sections.firstIndex(
+                          where: { $0.title == "收藏歌曲" }
+                      ) else { return false }
+                self.sections[index] = result.section
+                FavoritesState.shared.replace(
+                    result.section.allSongs ?? []
+                )
+                var diagnostic = Self.mergingLikedDiagnostics(
+                    previous: self.lastDiagnostic,
+                    liked: result.likedDiagnostics
+                )
+                diagnostic = Self.stampingFavoritesSync(
+                    into: diagnostic, at: Date(),
+                    source: "自动·\(slotName)"
+                )
+                diagnostic = Self.stampingLastCheck(
+                    into: diagnostic, at: Date()
+                )
+                let count = (result.section.allSongs ?? [])
+                    .filter { song in
+                        switch slot {
+                        case "qq":
+                            return song.source == .qq
+                        case "ne":
+                            return song.source == .netease
+                                && song.sourceLabel == nil
+                        default:
+                            return song.source == .qishui
+                        }
+                    }.count
+                diagnostic = Self.stampingSlotMark(
+                    into: diagnostic, slot: slot, at: Date(),
+                    result: "✓\(count)"
+                )
+                self.lastDiagnostic = diagnostic
+                self.lastFavoritesSyncAt = Date()
+                HomeFeedCacheStore.save(
+                    sections: self.sections,
+                    diagnostic: diagnostic,
+                    accountKey: key
+                )
+                return true
+            }
+            if didPublish {
+                published.insert(slot)
+                carried = Self.decomposeFavorites(result.section)
+            } else {
+                // 被新一代取代/任务取消 → 整轮停（新一代自会
+                // 处理）；只是该槽取数失败 → 盖 ✗ 后继续下一槽
+                // （各槽独立成败，不再全有全无）。
+                let superseded = await MainActor.run {
+                    generation != self.loadGeneration
+                }
+                if superseded || Task.isCancelled { break }
+                await MainActor.run {
+                    self.lastDiagnostic = Self.stampingSlotMark(
+                        into: self.lastDiagnostic ?? "",
+                        slot: slot, at: Date(), result: "✗"
+                    )
+                }
+            }
+        }
+        await MainActor.run {
+            favoritesRevalidationInFlight = false
+        }
+        if published.isEmpty {
+            // 未发布也留校验时间（同全量重验未发布分支口径）。
+            await MainActor.run {
+                self.lastDiagnostic = Self.stampingLastCheck(
+                    into: self.lastDiagnostic ?? "", at: Date()
+                )
+            }
+        } else {
+            await rebuildPollBaseline(
+                api: api, qqSession: qqSession,
+                neteaseSession: neteaseSession,
+                qishuiSession: qishuiSession
+            )
+        }
+        await beginFastPolling(
+            api: api, qqSession: qqSession,
+            neteaseSession: neteaseSession,
+            qishuiSession: qishuiSession
+        )
+        return published
+    }
+
+    /// v57：补跑被让路的指纹触发槽刷新——load / 全量重验
+    /// 收尾调用。前置：队列非空、轮询上下文仍现行（账号键
+    /// 未变）、前台 active、无 load/重验在途；任一不满足就
+    /// 留队，等下一次收尾或下个 tick（基线未采纳、变化仍
+    /// 可重检，双保险不丢）。
+    private func drainPendingSlotRefresh() async {
+        let work = await MainActor.run {
+            () -> (slots: [String], api: MusicSourceAPI,
+                   qq: MusicSession?, netease: MusicSession?,
+                   qishui: MusicSession?)? in
+            guard !favoritesPollPendingSlots.isEmpty,
+                  let context = favoritesPollContext,
+                  context.key == lastAccountKey,
+                  !loadInFlight, !favoritesRevalidationInFlight,
+                  UIApplication.shared.applicationState == .active
+            else { return nil }
+            let slots = ["qq", "ne", "qs"]
+                .filter { favoritesPollPendingSlots.contains($0) }
+            favoritesPollPendingSlots = []
+            return (slots, context.api, context.qq,
+                    context.netease, context.qishui)
+        }
+        guard let work else { return }
+        _ = await revalidateFavoritesSlots(
+            work.slots, api: work.api, qqSession: work.qq,
+            neteaseSession: work.netease,
+            qishuiSession: work.qishui
+        )
+    }
+
+    /// v57：按刷新后的实测指纹重建轮询基线——发布成功后调：
+    /// 重新取三槽指纹、返回到的槽整份采纳为新基线（取不到
+    /// 的槽保留旧值）。基线自此代表「已发布数据对应的服务
+    /// 端现状」，不再停在触发前那一瞬的快照上（取数期间传
+    /// 播继续推进也不会让基线错位）。
+    private func rebuildPollBaseline(
+        api: MusicSourceAPI, qqSession: MusicSession?,
+        neteaseSession: MusicSession?, qishuiSession: MusicSession?
+    ) async {
+        let fresh = await api.favoritesFingerprints(
+            qqSession: qqSession, neteaseSession: neteaseSession,
+            qishuiSession: qishuiSession
+        )
+        guard !fresh.isEmpty else { return }
+        let key = Self.accountKey(
+            qq: qqSession, netease: neteaseSession,
+            qishui: qishuiSession
+        )
+        await MainActor.run {
+            guard favoritesPollContext?.key == key,
+                  lastAccountKey == key else { return }
+            for (slot, fingerprint) in fresh {
+                favoritesPollBaseline[slot] = fingerprint
+            }
+        }
     }
 
     /// v56：启动/刷新指纹快轮询——回前台全量重验（现行行为）
@@ -752,10 +1118,10 @@ final class RecommendationsService: ObservableObject {
     ///   load / 重验在途则跳过本 tick（它们本身就是全量同步，
     ///   且其收尾会重启轮询），不叠跑。
     /// - 基线为空（新一轮第一 tick）：本 tick 指纹只记基线。
-    /// - 任一槽指纹与基线不同：先把本 tick 指纹采纳为新基线
-    ///   （防同一变化反复触发），再走既有全量重验发布；发布
-    ///   后下一 tick 若指纹仍不同（传播还在追）会继续触发，
-    ///   形成 2 秒级追赶。
+    /// - 任一槽指纹与基线不同：走分平台槽刷新（只拉变了的
+    ///   槽）；v57 起不在触发前采纳新基线——发布后按刷新后
+    ///   实测重建，未发布则基线不动、下 tick 重检（v56 的
+    ///   预采纳 + 触发被吞 = 变化永不重检，是楔住机制之一）。
     /// - 攒满 15 个 tick（≈30 秒）无触发：无条件全量重验
     ///   一发兜底，防指纹漏检（等量换歌且头部/计数不变）。
     /// 每 tick 完成后盖「最近校验 + 快轮询 开」戳进页脚，
@@ -797,16 +1163,33 @@ final class RecommendationsService: ObservableObject {
             diagnostic = Self.stampingFastPoll(into: diagnostic)
             self.lastDiagnostic = diagnostic
         }
-        let shouldRevalidate = await MainActor.run { () -> Bool in
+        // v57：决策分两路——指纹变化走分平台槽刷新（只拉变了
+        // 的槽、立即发布），30 秒兜底仍走全量重验。基线采纳
+        // 规则改版（楔住修复核心）：v56 是触发前先把新指纹
+        // 整份采纳为基线、再触发全量重验——触发若被在途/失败
+        // 吞掉，变化已被基线「确认」，此后永不重检（11:34
+        // 取消三首全没跟上的机制之一）。现：变化槽的新指纹
+        // 不在此采纳；槽刷新发布后由 rebuildPollBaseline 按
+        // 刷新后实测重建基线，未发布（失败/让路）的槽基线
+        // 保持旧值，下一 tick 必然重检。无变化槽与基线外新
+        // 槽照旧静默采纳。
+        enum PollAction {
+            case none
+            case slots([String])
+            case full
+        }
+        let action = await MainActor.run { () -> PollAction in
             if favoritesPollBaseline.isEmpty {
                 favoritesPollBaseline = fingerprints
                 favoritesPollTicksSinceFull = 0
-                return false
+                return .none
             }
-            var changed = false
+            var changedSlots: [String] = []
             for (slot, fingerprint) in fingerprints {
                 if let base = favoritesPollBaseline[slot] {
-                    if base != fingerprint { changed = true }
+                    if base != fingerprint {
+                        changedSlots.append(slot)
+                    }
                 } else {
                     // 基线里还没有的槽（此前取指纹失败）：静默
                     // 采纳，不单独触发——它对应的发布态刚由全
@@ -814,10 +1197,9 @@ final class RecommendationsService: ObservableObject {
                     favoritesPollBaseline[slot] = fingerprint
                 }
             }
-            if changed {
-                favoritesPollBaseline.merge(fingerprints) { _, new in new }
+            if !changedSlots.isEmpty {
                 favoritesPollTicksSinceFull = 0
-                return true
+                return .slots(changedSlots)
             }
             favoritesPollTicksSinceFull += 1
             let backstopTicks = Int(
@@ -826,16 +1208,55 @@ final class RecommendationsService: ObservableObject {
             )
             if favoritesPollTicksSinceFull >= backstopTicks {
                 favoritesPollTicksSinceFull = 0
-                return true
+                return .full
             }
-            return false
+            return .none
         }
-        guard shouldRevalidate else { return }
-        await revalidateFavoritesIfStale(
-            api: context.api, qqSession: context.qq,
-            neteaseSession: context.netease,
-            qishuiSession: context.qishui
-        )
+        switch action {
+        case .none:
+            return
+        case .full:
+            await revalidateFavoritesIfStale(
+                api: context.api, qqSession: context.qq,
+                neteaseSession: context.netease,
+                qishuiSession: context.qishui
+            )
+        case .slots(let changedSlots):
+            // 待补跑队列里的旧账一并带上（合并、按平台序）。
+            let todo = await MainActor.run { () -> [String] in
+                let merged = favoritesPollPendingSlots
+                    .union(changedSlots)
+                favoritesPollPendingSlots = []
+                return ["qq", "ne", "qs"]
+                    .filter { merged.contains($0) }
+            }
+            // 指纹取回期间有 load/重验抢先开跑 → 不静默丢：
+            // 整队回队列并在页脚盖「快刷 ⏳排队」，load/重验
+            // 收尾的 drain 立刻补跑（基线未采纳，下 tick 亦
+            // 会重检，双保险）。
+            let busy = await MainActor.run {
+                loadInFlight || favoritesRevalidationInFlight
+            }
+            if busy {
+                await MainActor.run {
+                    favoritesPollPendingSlots.formUnion(todo)
+                    var diagnostic = self.lastDiagnostic ?? ""
+                    for slot in todo {
+                        diagnostic = Self.stampingSlotMark(
+                            into: diagnostic, slot: slot,
+                            at: Date(), result: "⏳排队"
+                        )
+                    }
+                    self.lastDiagnostic = diagnostic
+                }
+                return
+            }
+            _ = await revalidateFavoritesSlots(
+                todo, api: context.api, qqSession: context.qq,
+                neteaseSession: context.netease,
+                qishuiSession: context.qishui
+            )
+        }
     }
 
     /// v44：给诊断串盖「收藏同步 HH:mm:ss 来源」戳——旧戳整段
@@ -888,6 +1309,60 @@ final class RecommendationsService: ObservableObject {
             .map(String.init)
             .filter { !$0.hasPrefix("快轮询 ") }
         segments.append("快轮询 开")
+        return segments.joined(separator: "；")
+    }
+
+    /// v57：盖「弃N」戳——load 结果被代际门取代/任务取消
+    /// 丢弃的累计计数。旧段整段摘除后按当前计数追加，永不
+    /// 累积；计数 >0 后每次整份诊断替换（load 发布）都会
+    /// 补盖，楔住（反复丢弃）一眼可见。
+    private static func stampingDiscard(
+        into diagnostic: String, count: Int
+    ) -> String {
+        var segments = diagnostic
+            .split(separator: "；", omittingEmptySubsequences: true)
+            .map(String.init)
+            .filter { !$0.hasPrefix("弃") }
+        segments.append("弃\(count)")
+        return segments.joined(separator: "；")
+    }
+
+    /// v57：盖「手动未达 HH:mm:ss 原因」戳——手动下拉的
+    /// load 被丢弃时留下可见失败原因（手动必达的另一半：
+    /// 不发布就必须留因）。旧段整段摘除后追加，永不累积。
+    private static func stampingManualMiss(
+        into diagnostic: String, at date: Date, reason: String
+    ) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        let stamp = "手动未达 \(formatter.string(from: date)) \(reason)"
+        var segments = diagnostic
+            .split(separator: "；", omittingEmptySubsequences: true)
+            .map(String.init)
+            .filter { !$0.hasPrefix("手动未达 ") }
+        segments.append(stamp)
+        return segments.joined(separator: "；")
+    }
+
+    /// v57：盖单槽「快刷 平台 HH:mm:ss 结果」戳——指纹触发
+    /// 的分平台刷新每槽一枚：✓N = 已发布且该平台现 N 首，
+    /// ✗ = 取数失败未发布，⏳排队 = 被在途让路已入队待补跑。
+    /// 按平台整段替换（前缀「快刷 QQ 」等），三平台各留最近
+    /// 一次，下一张截图直接判读触发到底有没有发生、成没成。
+    private static func stampingSlotMark(
+        into diagnostic: String, slot: String, at date: Date,
+        result: String
+    ) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        let name = slotDisplayName(slot)
+        let stamp = "快刷 \(name) "
+            + "\(formatter.string(from: date)) \(result)"
+        var segments = diagnostic
+            .split(separator: "；", omittingEmptySubsequences: true)
+            .map(String.init)
+            .filter { !$0.hasPrefix("快刷 \(name) ") }
+        segments.append(stamp)
         return segments.joined(separator: "；")
     }
 
