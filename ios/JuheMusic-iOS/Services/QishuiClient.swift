@@ -421,6 +421,24 @@ struct QishuiSessionCandidate: Codable, Equatable {
     var meProfile: Bool = false
 }
 
+/// v88：网页登录验证逐发记录——候选身份（域名 / 名 /
+/// 值长，绝不记值本体）、头形状、主机、HTTP、字节数、
+/// 顶层键、判读、时刻。逐发落盘（qishui.weblogin.
+/// lastAttempts），登录页诊断小字照此渲染；回包原文
+/// 另存 lastMeRaw（见 QishuiClient 的 v88 诊断段）。
+struct QishuiMeAttemptRecord: Codable, Equatable {
+    var domain: String
+    var name: String
+    var valueLength: Int
+    var shape: String
+    var host: String
+    var httpStatus: Int
+    var byteCount: Int
+    var topKeys: [String]
+    var verdict: String
+    var at: String
+}
+
 /// 汽水 vault record（安卓落盘 JSON 的同名字段）：
 /// {device, key, ticket, ts(=服务端 ts_sign), cert, uid, nickname}。
 struct QishuiRecord {
@@ -771,6 +789,133 @@ final class QishuiClient: ObservableObject {
         }
     }
 
+    /// v88：胜者头形状（"S1" / "S2" / "S3"）——网页登
+    /// 录验证胜出那一发的头形状；原生面取头
+    /// （nativeWinningCookieHeader）按它复刻同一形状。
+    /// nil = 未知（按 S1 旧口径）。
+    private static let sessionWinnerShapeDefaultsKey =
+        "qishui.passport.sessionWinnerShape"
+
+    static var sessionWinnerShape: String? {
+        get {
+            UserDefaults.standard.string(
+                forKey: sessionWinnerShapeDefaultsKey)
+        }
+        set {
+            if let newValue {
+                UserDefaults.standard.set(
+                    newValue,
+                    forKey: sessionWinnerShapeDefaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(
+                    forKey: sessionWinnerShapeDefaultsKey)
+            }
+        }
+    }
+
+    /// 同域 sessionid_ss 取值（S2 头拼装用）：候选本人
+    /// 就是 sessionid_ss 时用本人值，否则同域名下首枚
+    /// 非空 sessionid_ss 候选；无则 nil（该候选不试
+    /// S2）。
+    static func sessionSSValue(
+        for candidate: QishuiSessionCandidate,
+        in all: [QishuiSessionCandidate]
+    ) -> String? {
+        if candidate.name == "sessionid_ss",
+           !candidate.value.isEmpty {
+            return candidate.value
+        }
+        return all.first {
+            $0.name == "sessionid_ss"
+                && $0.domain == candidate.domain
+                && !$0.value.isEmpty
+        }?.value
+    }
+
+    // MARK: v88 网页登录验证诊断（逐发落盘，登录页读）
+
+    private static let webLoginAttemptsDefaultsKey =
+        "qishui.weblogin.lastAttempts"
+    private static let webLoginRawDefaultsKey =
+        "qishui.weblogin.lastMeRaw"
+    private static let webLoginRawMetaDefaultsKey =
+        "qishui.weblogin.lastMeRawMeta"
+    private static let webLoginCensusDefaultsKey =
+        "qishui.weblogin.cookieCensus"
+
+    static func persistWebLoginAttempts(
+        _ records: [QishuiMeAttemptRecord]
+    ) {
+        if let data = try? JSONEncoder().encode(records) {
+            UserDefaults.standard.set(
+                data, forKey: webLoginAttemptsDefaultsKey)
+        }
+    }
+
+    static func loadWebLoginAttempts()
+        -> [QishuiMeAttemptRecord] {
+        guard let data = UserDefaults.standard.data(
+                forKey: webLoginAttemptsDefaultsKey),
+              let decoded = try? JSONDecoder().decode(
+                [QishuiMeAttemptRecord].self, from: data)
+        else { return [] }
+        return decoded
+    }
+
+    /// 登录页诊断小字逐发行：时刻 候选域/名 len值长
+    /// 形状 主机 HTTP 字节 键[顶层键] 判读。
+    static func webLoginAttemptLines() -> [String] {
+        loadWebLoginAttempts().map { record in
+            let http = record.httpStatus >= 0
+                ? "\(record.httpStatus)" : "—"
+            return "\(record.at) \(record.domain)/"
+                + "\(record.name) len\(record.valueLength)"
+                + " \(record.shape) \(record.host)"
+                + " HTTP\(http) \(record.byteCount)B"
+                + " 键[\(record.topKeys.joined(separator: ","))]"
+                + " \(record.verdict)"
+        }
+    }
+
+    /// 收割普查落盘（域名 → cookie 名数组，JSON；只记
+    /// 名与域、绝不记值）。登录页在每次验证前调用。
+    static func saveWebLoginCensus(
+        _ census: [String: [String]]
+    ) {
+        if let data = try? JSONEncoder().encode(census) {
+            UserDefaults.standard.set(
+                data, forKey: webLoginCensusDefaultsKey)
+        }
+    }
+
+    /// 普查摘要一行（域名 → [名,…]，域名序）。
+    static func webLoginCensusSummary() -> String? {
+        guard let data = UserDefaults.standard.data(
+                forKey: webLoginCensusDefaultsKey),
+              let census = try? JSONDecoder().decode(
+                [String: [String]].self, from: data),
+              !census.isEmpty else { return nil }
+        let parts = census.keys.sorted().map { domain in
+            "\(domain)→["
+                + census[domain, default: []]
+                    .joined(separator: ",")
+                + "]"
+        }
+        return "普查 " + parts.joined(separator: " ")
+    }
+
+    /// 诊断时刻格式（逐发行用 HH:mm:ss；原包元信息用
+    /// 全日期）。
+    static func webLoginTimeText(
+        _ date: Date, full: Bool = false
+    ) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = full
+            ? "yyyy-MM-dd HH:mm:ss" : "HH:mm:ss"
+        return formatter.string(from: date)
+    }
+
     /// 候选域名优先级：music.douyin.com 本尊先，douyin.com
     /// 家族次之，qishui.com 再次，其余垫底（登录弹窗跨
     /// music.douyin.com / douyin 系域名，sessionid 以本尊
@@ -962,6 +1107,8 @@ final class QishuiClient: ObservableObject {
         UserDefaults.standard.removeObject(
             forKey: Self.sessionCandidatesDefaultsKey)
         Self.sessionWinnerID = nil
+        // v88：胜者头形状一并清（同胜者 ID 口径）。
+        Self.sessionWinnerShape = nil
         // v86（汽水合并一行）：昵称一并清。
         UserDefaults.standard.removeObject(
             forKey: Self.passportNicknameDefaultsKey)
@@ -1024,6 +1171,14 @@ final class QishuiClient: ObservableObject {
     /// 出落盘（候选表 + 胜者 + 既有整罐照存），全败按
     /// 无档 > 被拒 > 不可达记探针、不落盘。旧签名保留
     /// 为空候选转发，调用面不变。
+    /// v88：诊断版——每候选按 S1（sessionid 单枚）→
+    /// S2（+ 同域 sessionid_ss）→ S3（整罐全量）三形
+    /// 状逐个试（同头去重，S3 只发一遍记首个候选名
+    /// 下），任一形状/主机见档案即胜出：落盘口径不变，
+    /// 另记胜者形状供原生面取头复刻；每一发（候选 ×
+    /// 形状 × 主机）经 nativeMeCapture 全量捕获、
+    /// recordMeAttempt 逐发落盘，回包原文整存
+    /// lastMeRaw。无候选旧路同理试 S1 → S3。
     func acceptWebLoginCookies(
         _ cookies: [String: String]
     ) async -> Bool {
@@ -1042,6 +1197,8 @@ final class QishuiClient: ObservableObject {
             .map { "\($0.key)=\($0.value)" }.sorted()
             .joined(separator: "; ")
         guard hasSession, !candidate.isEmpty else { return false }
+        var diagRecords: [QishuiMeAttemptRecord] = []
+        var attemptedHeaders: Set<String> = []
         let candidates = Self.orderedSessionCandidates(
             rawCandidates)
         if !candidates.isEmpty {
@@ -1049,24 +1206,52 @@ final class QishuiClient: ObservableObject {
             var sawNoProfile = false
             var rejection: WebLoginVerdict?
             for idx in working.indices {
-                let (verdict, hasProfile, nickname) =
-                    await nativeMeCheck(
-                        cookieHeader:
-                            "sessionid=\(working[idx].value);")
-                if verdict == .ok, hasProfile {
-                    working[idx].meProfile = true
-                    Self.saveSessionCandidates(working)
-                    Self.sessionWinnerID =
-                        Self.candidateID(working[idx])
-                    noteWebLoginProbe(.ok)
-                    savePassportCookie(candidate)
-                    savePassportNickname(nickname)
-                    Self.syncNativeSessionMarker(nickname: nickname)
-                    return true
+                let cand = working[idx]
+                var shapes: [(String, String)] = [
+                    ("S1", "sessionid=\(cand.value);")
+                ]
+                if let ss = Self.sessionSSValue(
+                    for: cand, in: working) {
+                    shapes.append((
+                        "S2",
+                        "sessionid=\(cand.value);"
+                            + " sessionid_ss=\(ss);"))
                 }
-                if verdict == .ok { sawNoProfile = true }
-                if case .rejected = verdict, rejection == nil {
-                    rejection = verdict
+                shapes.append(("S3", candidate))
+                for (shape, header) in shapes {
+                    guard attemptedHeaders.insert(header)
+                        .inserted else { continue }
+                    let result = await nativeMeCapture(
+                        cookieHeader: header)
+                    for capture in result.captures {
+                        recordMeAttempt(
+                            domain: cand.domain,
+                            name: cand.name,
+                            valueLength: cand.value.count,
+                            shape: shape, capture: capture,
+                            into: &diagRecords)
+                    }
+                    if result.verdict == .ok,
+                       result.hasProfile {
+                        working[idx].meProfile = true
+                        Self.saveSessionCandidates(working)
+                        Self.sessionWinnerID =
+                            Self.candidateID(working[idx])
+                        Self.sessionWinnerShape = shape
+                        noteWebLoginProbe(.ok)
+                        savePassportCookie(candidate)
+                        savePassportNickname(result.nickname)
+                        Self.syncNativeSessionMarker(
+                            nickname: result.nickname)
+                        return true
+                    }
+                    if result.verdict == .ok {
+                        sawNoProfile = true
+                    }
+                    if case .rejected = result.verdict,
+                       rejection == nil {
+                        rejection = result.verdict
+                    }
                 }
             }
             noteWebLoginProbe(
@@ -1074,26 +1259,50 @@ final class QishuiClient: ObservableObject {
                     : (rejection ?? .unreachable))
             return false
         }
-        // 无候选（旧路）：整罐摘 sessionid 验，同样须见档案。
-        guard let cookieHeader =
-                Self.nativeSessionCookieHeader(from: candidate)
-        else {
-            noteWebLoginProbe(.unreachable)
-            return false
+        // 无候选（旧路）：整罐摘 sessionid（S1）→ 整罐
+        // 全量（S3）依次验，同样须见档案、逐发落盘。
+        var flatShapes: [(String, String, Int)] = []
+        if let header = Self.nativeSessionCookieHeader(
+            from: candidate) {
+            // 值长按摘出的值计（头 = "sessionid=" + 值 +
+            // ";"，不记值本体）。
+            let valueLength = max(
+                0, header.count - "sessionid=".count - 1)
+            flatShapes.append(("S1", header, valueLength))
         }
-        let (verdict, hasProfile, nickname) = await nativeMeCheck(
-            cookieHeader: cookieHeader)
-        if verdict == .ok, !hasProfile {
-            noteWebLoginProbe(.noProfile)
-            return false
+        flatShapes.append(("S3", candidate, candidate.count))
+        var sawNoProfile = false
+        var rejection: WebLoginVerdict?
+        for (shape, header, valueLength) in flatShapes {
+            guard attemptedHeaders.insert(header).inserted
+            else { continue }
+            let result = await nativeMeCapture(
+                cookieHeader: header)
+            for capture in result.captures {
+                recordMeAttempt(
+                    domain: "整罐", name: "sessionid",
+                    valueLength: valueLength, shape: shape,
+                    capture: capture, into: &diagRecords)
+            }
+            if result.verdict == .ok, result.hasProfile {
+                Self.sessionWinnerShape = shape
+                noteWebLoginProbe(.ok)
+                savePassportCookie(candidate)
+                savePassportNickname(result.nickname)
+                Self.syncNativeSessionMarker(
+                    nickname: result.nickname)
+                return true
+            }
+            if result.verdict == .ok { sawNoProfile = true }
+            if case .rejected = result.verdict,
+               rejection == nil {
+                rejection = result.verdict
+            }
         }
-        noteWebLoginProbe(verdict)
-        if verdict == .ok {
-            savePassportCookie(candidate)
-            savePassportNickname(nickname)
-            Self.syncNativeSessionMarker(nickname: nickname)
-        }
-        return verdict == .ok
+        noteWebLoginProbe(
+            sawNoProfile ? .noProfile
+                : (rejection ?? .unreachable))
+        return false
     }
 
     /// v80：网页登录验证三态——ok = 信封全 0；
@@ -1132,20 +1341,54 @@ final class QishuiClient: ObservableObject {
             cookieHeader: cookieHeader).verdict
     }
 
-    /// v86：/luna/pc/me 验证核心——信封判读与旧
-    /// nativeEnvelopeValid 逐字同（双主机序不变），另
-    /// 回 hasProfile：信封 ok 时 data 内是否见真档案
-    /// （nativeMeHasProfile），及 nickname（设置页合
-    /// 并行显示用，nativeProfileNickname）。空信封
-    /// （仅 status_info、data 缺失）在旧口径下码全 0
-    /// 会判 .ok——正是 v85 存错域 sessionid 也能「验
-    /// 证通」的口子，落盘与否由调用方按 hasProfile
-    /// 再把一道关。
-    private func nativeMeCheck(
+    /// v88：/me 单主机一发的全量捕获——HTTP 状态、字
+    /// 节数、顶层键、回包原文、判读全留，供验证逐发落
+    /// 盘定因（v87 设备现场：候选全试遍仍没认，但旧探
+    /// 针只剩一句泛化结论，看不见每一发到底回了什么）。
+    private struct MeHostCapture {
+        var host: String
+        var httpStatus: Int?
+        var byteCount: Int
+        var topKeys: [String]
+        var rawBody: String
+        var outcome: WebLoginVerdict
+        var hasProfile: Bool
+        var profileKey: String?
+        var nickname: String?
+        var note: String
+
+        /// 逐发判读文案（具体原因原样，不许泛化顶替）：
+        /// 档案带命中键、被拒带码与消息、不可达带网络
+        /// 错 / HTTP 状态 / 不可解析。
+        var verdictText: String {
+            switch outcome {
+            case .ok:
+                return hasProfile
+                    ? "档案✓\(profileKey ?? "")" : "无档"
+            case .rejected(let code, let message):
+                return message.isEmpty
+                    ? "码\(code)" : "码\(code) \(message)"
+            case .unreachable, .noProfile:
+                return note
+            }
+        }
+    }
+
+    /// v88：/me 验证核心（捕获版）——判读与旧
+    /// nativeMeCheck 逐字同（双主机序、码提取、消息
+    /// 40 字截断全同），另把每主机的回包事实装进
+    /// captures 供调用方逐发落盘。空信封（仅
+    /// status_info、data 缺失）在旧口径下码全 0 会判
+    /// .ok——正是 v85 存错域 sessionid 也能「验证通」
+    /// 的口子，落盘与否由调用方按 hasProfile 再把一
+    /// 道关。
+    private func nativeMeCapture(
         cookieHeader: String
     ) async -> (verdict: WebLoginVerdict, hasProfile: Bool,
-                nickname: String?) {
+                nickname: String?,
+                captures: [MeHostCapture]) {
         var rejection: (code: Int64, message: String)?
+        var captures: [MeHostCapture] = []
         for host in Self.nativeReadHosts {
             guard let url = nativeWebURL(
                 host: host, path: "/luna/pc/me") else {
@@ -1159,10 +1402,36 @@ final class QishuiClient: ObservableObject {
                     headers: Self.nativeWebHeaders(
                         cookieHeader: cookieHeader, isPost: false))
             } catch {
+                captures.append(MeHostCapture(
+                    host: host, httpStatus: nil, byteCount: 0,
+                    topKeys: [], rawBody: "",
+                    outcome: .unreachable, hasProfile: false,
+                    profileKey: nil, nickname: nil,
+                    note: "网络错 \(error.localizedDescription)"))
                 continue
             }
-            guard (200..<300).contains(response.statusCode),
-                  let root = QishuiJSON.parse(data) else {
+            let rawBody = String(decoding: data, as: UTF8.self)
+            let root = QishuiJSON.parse(data)
+            let topKeys = root?.keys.sorted() ?? []
+            guard (200..<300).contains(response.statusCode) else {
+                captures.append(MeHostCapture(
+                    host: host,
+                    httpStatus: response.statusCode,
+                    byteCount: data.count, topKeys: topKeys,
+                    rawBody: rawBody, outcome: .unreachable,
+                    hasProfile: false, profileKey: nil,
+                    nickname: nil,
+                    note: "HTTP \(response.statusCode)"))
+                continue
+            }
+            guard let root else {
+                captures.append(MeHostCapture(
+                    host: host,
+                    httpStatus: response.statusCode,
+                    byteCount: data.count, topKeys: topKeys,
+                    rawBody: rawBody, outcome: .unreachable,
+                    hasProfile: false, profileKey: nil,
+                    nickname: nil, note: "不可解析"))
                 continue
             }
             let dataDict = QishuiJSON.obj(root, "data")
@@ -1174,8 +1443,20 @@ final class QishuiClient: ObservableObject {
                 if value != 0 { code = value; break }
             }
             if code == 0 {
-                return (.ok, Self.nativeMeHasProfile(root: root),
-                        Self.nativeProfileNickname(root: root))
+                let profileKey = Self.nativeProfileKey(
+                    root: root)
+                let nickname = Self.nativeProfileNickname(
+                    root: root)
+                captures.append(MeHostCapture(
+                    host: host,
+                    httpStatus: response.statusCode,
+                    byteCount: data.count, topKeys: topKeys,
+                    rawBody: rawBody, outcome: .ok,
+                    hasProfile: profileKey != nil,
+                    profileKey: profileKey, nickname: nickname,
+                    note: ""))
+                return (.ok, profileKey != nil, nickname,
+                        captures)
             }
             var message = QishuiJSON.str(root, "message")
             if message.isEmpty {
@@ -1187,13 +1468,112 @@ final class QishuiClient: ObservableObject {
             if message.isEmpty {
                 message = QishuiJSON.str(dataDict, "error_msg")
             }
-            rejection = (code, String(message.prefix(40)))
+            let truncated = String(message.prefix(40))
+            rejection = (code, truncated)
+            captures.append(MeHostCapture(
+                host: host, httpStatus: response.statusCode,
+                byteCount: data.count, topKeys: topKeys,
+                rawBody: rawBody,
+                outcome: .rejected(code: code,
+                                    message: truncated),
+                hasProfile: false, profileKey: nil,
+                nickname: nil, note: ""))
         }
         if let rejection {
             return (.rejected(code: rejection.code,
-                              message: rejection.message), false, nil)
+                              message: rejection.message),
+                    false, nil, captures)
         }
-        return (.unreachable, false, nil)
+        return (.unreachable, false, nil, captures)
+    }
+
+    /// v86：/luna/pc/me 验证核心——判读口径见
+    /// nativeMeCapture（v88 起本函数只剩转发，捕获丢
+    /// 弃；老会话补拉昵称等非诊断调用面不变）。
+    private func nativeMeCheck(
+        cookieHeader: String
+    ) async -> (verdict: WebLoginVerdict, hasProfile: Bool,
+                nickname: String?) {
+        let result = await nativeMeCapture(
+            cookieHeader: cookieHeader)
+        return (result.verdict, result.hasProfile,
+                result.nickname)
+    }
+
+    /// v88：逐发落盘——一发捕获按候选/形状盖戳追加并
+    /// 立即写盘（验证中途退出也不丢已发记录）；拿到
+    /// HTTP 回包的发同时把回包原文整存 lastMeRaw、元
+    /// 信息（时刻 · 主机 · 形状 · 候选 · HTTP · 字
+    /// 节）存 lastMeRawMeta。
+    private func recordMeAttempt(
+        domain: String, name: String, valueLength: Int,
+        shape: String, capture: MeHostCapture,
+        into records: inout [QishuiMeAttemptRecord]
+    ) {
+        let now = Date()
+        records.append(QishuiMeAttemptRecord(
+            domain: domain, name: name,
+            valueLength: valueLength, shape: shape,
+            host: capture.host,
+            httpStatus: capture.httpStatus ?? -1,
+            byteCount: capture.byteCount,
+            topKeys: capture.topKeys,
+            verdict: capture.verdictText,
+            at: Self.webLoginTimeText(now)))
+        Self.persistWebLoginAttempts(records)
+        if capture.httpStatus != nil {
+            UserDefaults.standard.set(
+                capture.rawBody,
+                forKey: Self.webLoginRawDefaultsKey)
+            let meta = Self.webLoginTimeText(now, full: true)
+                + " · \(capture.host) · \(shape)"
+                + " · \(domain)/\(name)"
+                + " · HTTP \(capture.httpStatus ?? -1)"
+                + " · \(capture.byteCount)B"
+            UserDefaults.standard.set(
+                meta, forKey: Self.webLoginRawMetaDefaultsKey)
+        }
+    }
+
+    /// v88：/me 档案命中键——与 nativeMeHasProfile 同
+    /// 判据同深度（data 内递归 ≤3 层），回首个命中的
+    /// 键名供逐发判读标注；无命中回 nil。
+    private static func nativeProfileKey(
+        root: [String: Any]
+    ) -> String? {
+        let data = QishuiJSON.obj(root, "data")
+        guard !data.isEmpty else { return nil }
+        return nativeProfileKeyHit(in: data, depth: 0)
+    }
+
+    private static func nativeProfileKeyHit(
+        in dict: [String: Any], depth: Int
+    ) -> String? {
+        let keys = ["uid", "user_id", "id", "nickname",
+                    "nick_name", "screen_name"]
+        for key in keys {
+            if let text = dict[key] as? String,
+               !text.isEmpty { return key }
+            if let number = dict[key] as? NSNumber,
+               number.int64Value != 0 { return key }
+        }
+        guard depth < 3 else { return nil }
+        for value in dict.values {
+            if let sub = value as? [String: Any],
+               let hit = nativeProfileKeyHit(
+                in: sub, depth: depth + 1) {
+                return hit
+            }
+            if let subs = value as? [[String: Any]] {
+                for sub in subs {
+                    if let hit = nativeProfileKeyHit(
+                        in: sub, depth: depth + 1) {
+                        return hit
+                    }
+                }
+            }
+        }
+        return nil
     }
 
     /// v86：/me 昵称提取——data 内（递归 ≤3 层，与档案
@@ -1683,12 +2063,25 @@ final class QishuiClient: ObservableObject {
     /// 整罐摘 sessionid → 传入罐摘头。全原生面（拉取 /
     /// 搜索 / 取址 / 歌词 / 歌单 / 写路）共用这一口；全
     /// 无返回 nil（调用方按无凭证失败）。
+    /// v88：先按胜者形状复刻——S3 胜出回存量整罐全量
+    /// （验证落盘的那罐即胜出罐）；S2 胜出回胜者值 +
+    /// 同域 sessionid_ss；S1 / 无形状记走旧口径。
     static func nativeWinningCookieHeader(
         fallbackJar: String? = nil
     ) -> String? {
+        if sessionWinnerShape == "S3",
+           let jar = loadPassportCookie(), !jar.isEmpty {
+            return jar
+        }
         let candidates = orderedSessionCandidates(
             loadSessionCandidates())
         if let first = candidates.first {
+            if sessionWinnerShape == "S2",
+               let ss = sessionSSValue(
+                for: first, in: candidates) {
+                return "sessionid=\(first.value);"
+                    + " sessionid_ss=\(ss);"
+            }
             return "sessionid=\(first.value);"
         }
         if let jar = loadPassportCookie(),
@@ -2027,6 +2420,9 @@ final class QishuiClient: ObservableObject {
             if let songs = outcome.songs {
                 Self.sessionWinnerID =
                     Self.candidateID(candidate)
+                // v88：该胜者以 S1 单枚头拉通，胜者形状
+                // 随之记 S1（与登录验证的形状账同口径）。
+                Self.sessionWinnerShape = "S1"
                 nativeFetchProbeSegment = Self
                     .probeWithCandidate(outcome.probe, candidate)
                 return songs
