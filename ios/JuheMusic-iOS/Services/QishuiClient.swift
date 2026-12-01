@@ -793,6 +793,25 @@ final class QishuiClient: ObservableObject {
                 newValue, forKey: mineradioWebPreferredDefaultsKey)
         }
     }
+
+    /// v99：auth-v6 扫码会话罐优先记——adoptAuthV6-
+    /// PassportCookie 落盘时置真；原生拉见此记且存量
+    /// 罐在场时，先以罐摘裸 sessionid 跑「罐·安卓形」
+    /// 「罐·PC」两发（passport 罐此前从未以这两形拉
+    /// 过），再落既有轮转兜底（见 V99-NOTES）。
+    private static let authV6JarPreferredDefaultsKey =
+        "qishui.authv6.jarPreferred"
+
+    static var authV6JarPreferred: Bool {
+        get {
+            UserDefaults.standard.bool(
+                forKey: authV6JarPreferredDefaultsKey)
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue, forKey: authV6JarPreferredDefaultsKey)
+        }
+    }
     /// v86（汽水合并一行）：原生档案昵称存储键——设置页
     /// 合并行显示它（无则退「已登录」）。
     private static let passportNicknameDefaultsKey =
@@ -1474,6 +1493,83 @@ final class QishuiClient: ObservableObject {
         }
     }
 
+    /// v99：auth-v6 扫码登录收口——passport 会话无条件
+    /// 落盘（设计见 V99-NOTES）。v98 设备实证：扫码全
+    /// 程走通、session_cookie 已到手，却被 acceptWeb-
+    /// LoginCookies 的网页口径 /me 验证（386088/web
+    /// 呈现 S1/S2/S3）判无档而整段丢弃——/me 在 web
+    /// 呈现认不认，与 passport 会话本身活不活是两回
+    /// 事（Min 拿到 session_cookie 即并进 config 直
+    /// 接用，从无见档门槛）。故本路落盘不设 /me 门
+    /// 槛，逐项复用 accept 成功支同款调用：候选存表
+    /// （meProfile 先置 false——本路未验过档，不许冒
+    /// 充；候选为空不存，避免整表覆盖清空）、整罐存
+    /// savePassportCookie、syncNativeSessionMarker、
+    /// noteWebLoginSuccess，另置 authV6JarPreferred
+    /// 记（原生拉据此先跑罐两发）。/me 只作诊断：落
+    /// 盘后以罐摘裸 sessionid 一枚为头，web 呈现
+    ///（nativeMeCapture）与 PC 呈现（nativeMe-
+    /// CapturePc）各跑一轮，每发经 recordMeAttempt
+    /// 逐发落盘（形状记「authv6网」/「authv6PC」），
+    /// 任一见档案补落昵称并返回；皆无档回 nil，已落
+    /// 盘不受影响。jar 空直接回 nil、不落盘。
+    func adoptAuthV6PassportCookie(
+        jar: String,
+        dict: [String: String],
+        candidates: [QishuiSessionCandidate]
+    ) async -> String? {
+        guard !jar.isEmpty else { return nil }
+        if !candidates.isEmpty {
+            var stored = candidates
+            for idx in stored.indices {
+                stored[idx].meProfile = false
+            }
+            Self.saveSessionCandidates(stored)
+        }
+        savePassportCookie(jar)
+        Self.syncNativeSessionMarker(nickname: nil)
+        noteWebLoginSuccess(nickname: nil)
+        Self.authV6JarPreferred = true
+        // 诊断 /me：摘不到 sessionid 就跳过（落盘已成）。
+        guard let header = Self.nativeSessionCookieHeader(
+            from: jar) else { return nil }
+        let recordDomain = candidates.first?.domain ?? "罐"
+        let recordName = candidates.first?.name ?? "sessionid"
+        let recordLength = candidates.first?.value.count
+            ?? (dict["sessionid"]?.count
+                ?? max(0, header.count
+                    - "sessionid=".count - 1))
+        var diagRecords: [QishuiMeAttemptRecord] = []
+        var nickname: String?
+        let webResult = await nativeMeCapture(
+            cookieHeader: header)
+        for capture in webResult.captures {
+            recordMeAttempt(
+                domain: recordDomain, name: recordName,
+                valueLength: recordLength, shape: "authv6网",
+                capture: capture, into: &diagRecords)
+        }
+        if webResult.hasProfile {
+            nickname = webResult.nickname
+        }
+        let pcResult = await nativeMeCapturePc(
+            cookieHeader: header)
+        for capture in pcResult.captures {
+            recordMeAttempt(
+                domain: recordDomain, name: recordName,
+                valueLength: recordLength, shape: "authv6PC",
+                capture: capture, into: &diagRecords)
+        }
+        if nickname == nil, pcResult.hasProfile {
+            nickname = pcResult.nickname
+        }
+        if let nickname {
+            savePassportNickname(nickname)
+            return nickname
+        }
+        return nil
+    }
+
     /// v80：网页登录验证三态——ok = 信封全 0；
     /// rejected = 拿到信封但业务码非 0（留最后一次
     /// 的码与原话供探针定因）；unreachable = 两主机
@@ -1570,6 +1666,123 @@ final class QishuiClient: ObservableObject {
                     url: url, method: "GET",
                     headers: Self.nativeWebHeaders(
                         cookieHeader: cookieHeader, isPost: false))
+            } catch {
+                captures.append(MeHostCapture(
+                    host: host, httpStatus: nil, byteCount: 0,
+                    topKeys: [], rawBody: "",
+                    outcome: .unreachable, hasProfile: false,
+                    profileKey: nil, nickname: nil,
+                    note: "网络错 \(error.localizedDescription)"))
+                continue
+            }
+            let rawBody = String(decoding: data, as: UTF8.self)
+            let root = QishuiJSON.parse(data)
+            let topKeys = root?.keys.sorted() ?? []
+            guard (200..<300).contains(response.statusCode) else {
+                captures.append(MeHostCapture(
+                    host: host,
+                    httpStatus: response.statusCode,
+                    byteCount: data.count, topKeys: topKeys,
+                    rawBody: rawBody, outcome: .unreachable,
+                    hasProfile: false, profileKey: nil,
+                    nickname: nil,
+                    note: "HTTP \(response.statusCode)"))
+                continue
+            }
+            guard let root else {
+                captures.append(MeHostCapture(
+                    host: host,
+                    httpStatus: response.statusCode,
+                    byteCount: data.count, topKeys: topKeys,
+                    rawBody: rawBody, outcome: .unreachable,
+                    hasProfile: false, profileKey: nil,
+                    nickname: nil, note: "不可解析"))
+                continue
+            }
+            let dataDict = QishuiJSON.obj(root, "data")
+            var code: Int64 = 0
+            for key in ["status_code", "error_code"] {
+                let value = QishuiJSON.num(root, key) != 0
+                    ? QishuiJSON.num(root, key)
+                    : QishuiJSON.num(dataDict, key)
+                if value != 0 { code = value; break }
+            }
+            if code == 0 {
+                let profileKey = Self.nativeProfileKey(
+                    root: root)
+                let nickname = Self.nativeProfileNickname(
+                    root: root)
+                captures.append(MeHostCapture(
+                    host: host,
+                    httpStatus: response.statusCode,
+                    byteCount: data.count, topKeys: topKeys,
+                    rawBody: rawBody, outcome: .ok,
+                    hasProfile: profileKey != nil,
+                    profileKey: profileKey, nickname: nickname,
+                    note: ""))
+                return (.ok, profileKey != nil, nickname,
+                        captures)
+            }
+            var message = QishuiJSON.str(root, "message")
+            if message.isEmpty {
+                message = QishuiJSON.str(root, "error_msg")
+            }
+            if message.isEmpty {
+                message = QishuiJSON.str(dataDict, "message")
+            }
+            if message.isEmpty {
+                message = QishuiJSON.str(dataDict, "error_msg")
+            }
+            let truncated = String(message.prefix(40))
+            rejection = (code, truncated)
+            captures.append(MeHostCapture(
+                host: host, httpStatus: response.statusCode,
+                byteCount: data.count, topKeys: topKeys,
+                rawBody: rawBody,
+                outcome: .rejected(code: code,
+                                    message: truncated),
+                hasProfile: false, profileKey: nil,
+                nickname: nil, note: ""))
+        }
+        if let rejection {
+            return (.rejected(code: rejection.code,
+                              message: rejection.message),
+                    false, nil, captures)
+        }
+        return (.unreachable, false, nil, captures)
+    }
+
+    /// v99：/me 的 PC 呈现捕获——nativeMeCapture 的
+    /// 同构副本，判读口径逐字相同（双主机回退、码提
+    /// 取、档案判据全同），只换呈现三件：主机序
+    /// pcAppFetchHosts（api5-lq 先行）、URL 走
+    /// nativePcAppURL（windows 参数 + device_id 本轮
+    /// 现生成）、头走 nativePcAppHeaders（LunaPC UA +
+    /// x-luna 三头）。专供 adoptAuthV6PassportCookie
+    /// 的诊断发（passport 会话在 web 呈现 /me 无档时，
+    /// 换 PC 呈现再验一轮定界），网页验证路不经此。
+    private func nativeMeCapturePc(
+        cookieHeader: String
+    ) async -> (verdict: WebLoginVerdict, hasProfile: Bool,
+                nickname: String?,
+                captures: [MeHostCapture]) {
+        var rejection: (code: Int64, message: String)?
+        var captures: [MeHostCapture] = []
+        let deviceID = String(
+            Int64(Date().timeIntervalSince1970 * 1000))
+        for host in Self.pcAppFetchHosts {
+            guard let url = nativePcAppURL(
+                host: host, path: "/luna/pc/me",
+                deviceID: deviceID) else {
+                continue
+            }
+            let data: Data
+            let response: HTTPURLResponse
+            do {
+                (data, response) = try await passportRawRequest(
+                    url: url, method: "GET",
+                    headers: Self.nativePcAppHeaders(
+                        cookieHeader: cookieHeader))
             } catch {
                 captures.append(MeHostCapture(
                     host: host, httpStatus: nil, byteCount: 0,
@@ -2991,6 +3204,42 @@ final class QishuiClient: ObservableObject {
         // 旧行为）。
         let candidates = Self.orderedSessionCandidates(
             Self.loadSessionCandidates())
+        // v99：auth-v6 罐优先两发（见 V99-NOTES）——扫
+        // 码落盘的 passport 罐此前在轮转里只以整罐
+        // 「PC全」形被拉过，罐摘裸 sessionid 的安卓形
+        // / PC 形从未试过。jarPreferred 在场且罐摘得
+        // 出 sessionid 时先跑这两发：成集按胜者口径
+        // 落对应优先记（安卓形胜 → mineradioWeb-
+        // Preferred，写路随 v97 同口径；PC 胜 →
+        // pcAppPreferred）；real（端点已认会话、真载
+        // 荷 0 首）同 pcAppLikedSongs 整罐支口径收口
+        // 回 nil；皆空信封/失败才落下方既有轮转兜底。
+        if Self.authV6JarPreferred,
+           let jar = Self.loadPassportCookie(), !jar.isEmpty,
+           let jarHeader = Self.nativeSessionCookieHeader(
+            from: jar) {
+            let jarAndroid = await nativeFetchAllHosts(
+                cookieHeader: jarHeader,
+                trailDomain: "罐",
+                trailShapeOverride: "安卓形",
+                hostsOverride: Self.nativeReadHosts)
+            if let songs = jarAndroid.songs {
+                Self.mineradioWebPreferred = true
+                return songs
+            }
+            if jarAndroid.real { return nil }
+            let jarDeviceID = String(
+                Int64(Date().timeIntervalSince1970 * 1000))
+            let jarPc = await nativeFetchAllHosts(
+                cookieHeader: jarHeader,
+                trailDomain: "罐",
+                pcAppDeviceID: jarDeviceID)
+            if let songs = jarPc.songs {
+                Self.pcAppPreferred = true
+                return songs
+            }
+            if jarPc.real { return nil }
+        }
         // v97：安卓形先行（见函数头注）。轨迹段由
         // recordFetchAttempt 逐发累积，与后续轮转同轨。
         let androidAttempt = await mineradioAndroidLikedSongs(
