@@ -513,11 +513,28 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                   SessionStore.shared.isLoggedIn(.qq) else { continue }
             let snapshot = await checker.qqFreshDissSongs(
                 session: session)
+            // v82：收割会话（无 encryptUin）DissInfo 永远拉
+            // 不到——快照缺席时每轮改取一次网页资产口快照
+            // 判全部待定条目，否则对账永远等不到落库信号、
+            // 约 2 分钟后误判失败回滚（设计单 A.4 对策，
+            // 与 qqFavoriteMembership 的回退同源）。
+            let webSnapshot = (snapshot == nil
+                && (session.qqEncryptUin ?? "").isEmpty)
+                ? await checker.qqWebAssetSnapshot(session: session)
+                : nil
+            let membershipOf: (Song) -> Bool? = { candidate in
+                if let snapshot {
+                    return checker.qqIsMember(candidate, in: snapshot)
+                }
+                if let webSnapshot {
+                    return checker.qqIsMember(
+                        candidate, in: webSnapshot)
+                }
+                return nil
+            }
             for entry in deleteEntries {
                 let key = qqWriteKey(entry.song)
-                let membership = snapshot.map {
-                    checker.qqIsMember(entry.song, in: $0)
-                }
+                let membership = membershipOf(entry.song)
                 let elapsed = Date().timeIntervalSince(entry.startedAt)
                 if membership == false {
                     qqWriteGateLock.lock()
@@ -552,9 +569,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
             for entry in addEntries {
                 let key = qqWriteKey(entry.song)
-                let membership = snapshot.map {
-                    checker.qqIsMember(entry.song, in: $0)
-                }
+                let membership = membershipOf(entry.song)
                 let elapsed = Date().timeIntervalSince(entry.startedAt)
                 if membership == true {
                     qqWriteGateLock.lock()
@@ -3100,14 +3115,59 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 存，另绑 bypassResponseCache 防 URLCache 端回旧响
     /// 应）按双键判成员：Song.id（mid）或数字 id 任一命中
     /// 即在收藏内（与交集裁剪的 lastDissSet 同口径）。拉
-    /// 不到 / 空集 / 缺 encryptUin → nil（未知，调用方不据
-    /// 此拦写、也不据此判失败）。
+    /// 不到 / 空集 → nil（未知，调用方不据此拦写、也不据
+    /// 此判失败）；v82 起缺 encryptUin（网页收割会话）改
+    /// 用网页资产口快照判成员（见函数内回退），不再恒 nil。
     private func qqFavoriteMembership(
         session: MusicSession, song: Song
     ) async -> Bool? {
-        guard let songs = await qqFreshDissSongs(session: session)
+        if let songs = await qqFreshDissSongs(session: session) {
+            return qqIsMember(song, in: songs)
+        }
+        // v82：encryptUin 缺失（网页收割会话，DissInfo 路
+        // 整体不可用）时改用网页资产口快照判成员——资产口
+        // 本就是强一致源（设计单 A.4 对策）。Diss 路保持
+        // 优先：encryptUin 在场但现拉失败仍回 nil（未知），
+        // 旧口径不变。
+        guard (session.qqEncryptUin ?? "").isEmpty,
+              let snapshot = await qqWebAssetSnapshot(
+                session: session)
         else { return nil }
-        return qqIsMember(song, in: songs)
+        return qqIsMember(song, in: snapshot)
+    }
+
+    /// v82：网页资产口成员快照——收割会话（无 encryptUin）
+    /// 的成员判定源：绕缓存现拉 qqLikedSongsViaWebAsset
+    /// （与 Diss 现拉同口径防旧响应），解析出的 songs 与
+    /// 条目 ID 全集一并带回（解析瘦身、只提得出 ID 时
+    /// ids 仍是强一致全集）。两样都空 → nil（未知）。
+    private func qqWebAssetSnapshot(
+        session: MusicSession
+    ) async -> (songs: [Song], ids: Set<String>)? {
+        let web = await Self.$bypassResponseCache.withValue(true) {
+            await qqLikedSongsViaWebAsset(session: session)
+        }
+        let ids = Set(web.ids)
+        if let result = web.result {
+            return (result.songs, ids)
+        }
+        guard !ids.isEmpty else { return nil }
+        return ([], ids)
+    }
+
+    /// v82：快照双口径成员判定——先 songs 双键（与
+    /// qqIsMember 原口径一致），再 ID 全集（Song.id /
+    /// 数字 id 任一命中）。
+    private func qqIsMember(
+        _ song: Song, in snapshot: (songs: [Song], ids: Set<String>)
+    ) -> Bool {
+        if qqIsMember(song, in: snapshot.songs) { return true }
+        if snapshot.ids.contains(song.id) { return true }
+        if let numeric = song.qqNumericId,
+           snapshot.ids.contains(String(numeric)) {
+            return true
+        }
+        return false
     }
 
     /// v65（任务一）：绕缓存 DissInfo 现拉快照——
