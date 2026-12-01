@@ -31,6 +31,11 @@ struct QishuiWebLoginView: View {
     /// tryOpenLogin 回 clicked/already 后置位停试；
     /// notfound 不置位，随现有 2.5 秒轮询下一拍重试。
     @State private var loginOpenAttempted = false
+    /// v84：fit 每拍诊断小字（fitZoom 回带：量没量到
+    /// 弹窗卡、dlgW/dlgL、pageZoom 读回、目标值、应用
+    /// 还是被差门跳过）。单开一行不占 hint——fit 2.5
+    /// 秒一拍，共用会把登录提示冲掉。
+    @State private var fitDebug: String?
 
     var body: some View {
         NavigationStack {
@@ -47,6 +52,12 @@ struct QishuiWebLoginView: View {
                         Text(hint)
                             .font(.caption)
                             .foregroundStyle(.orange)
+                            .multilineTextAlignment(.center)
+                    }
+                    if let fitDebug {
+                        Text(fitDebug)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
                     Button("完成登录 / 检测") {
@@ -79,11 +90,12 @@ struct QishuiWebLoginView: View {
                     try? await Task.sleep(nanoseconds: 2_500_000_000)
                     if Task.isCancelled { return }
                     await check(manual: false)
-                    // v76：同一拍贴合——弹窗开着缩到装下，
-                    // 弹窗不在（已登录/关闭）恢复 1.0；放
-                    // handedOff 判断之前，保证成功关页这拍
-                    // 也把脏 pageZoom 清掉。
-                    await store.fitZoom()
+                    // v76：同一拍贴合——弹窗开着缩到装下。
+                    // v84 追加修正：弹窗不在时 fit 不再复位
+                    // （漏检拍会跟用户捏住的缩放打架），复位
+                    // 只走离页 resetZoom；放 handedOff 判断
+                    // 之前，让关页这拍的诊断也留得下。
+                    fitDebug = await store.fitZoom()
                     if handedOff { return }
                     await autoOpenLoginIfNeeded()
                 }
@@ -243,10 +255,20 @@ final class QishuiWebViewStore: ObservableObject {
     /// 形已合屏、公式自然停手，不再跟手指打架（v79 的
     /// lw 公式量的是版面宽：该站版面宽≈设备宽得出
     /// ≈1.0，1000px 定宽弹窗居中溢出根本没被量到）。
-    /// 弹窗关闭：pageZoom 复位 1.0 且 contentOffset
-    /// 复位 .zero。JS 的 w/lw 字段本版一并删净。
-    func fitZoom() async {
-        guard let webView else { return }
+    /// 弹窗关闭的复位：v80 在无弹窗支，v84 追加修正
+    /// 已撤（见函数末段），只保留离页 resetZoom。JS
+    /// 的 w/lw 字段本版一并删净。
+    /// v84：行为逐字不变，只把每拍实测回带成一行诊断
+    /// 给页面小字（fit 真机仍未生效、用户仍须捏住扫码，
+    /// 先取证再动公式）：无 webView / JS 无回值 / 弹窗
+    /// 在但卡未找到（未找到标记）/ 无弹窗·不复位
+    /// / 量到卡（dlgW·dlgL·pageZoom 读回→应用后读回·
+    /// 目标·已应用还是差门跳过·是否挪位）。
+    /// v84 追加修正：无弹窗支停掉每拍无条件复位（判据
+    /// 漏检时正是它把用户捏住的缩放拉回，候选 1），只
+    /// 回诊断不动 pageZoom / contentOffset。
+    func fitZoom() async -> String {
+        guard let webView else { return "fit:无webView" }
         let js = """
         (function(){
           var dialog = false, dlgL = null, dlgW = null;
@@ -269,27 +291,45 @@ final class QishuiWebViewStore: ObservableObject {
         let raw = await evaluateJS(js)
         guard let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let dialog = obj["dialog"] as? Bool else { return }
+              let dialog = obj["dialog"] as? Bool else {
+            return "fit:JS无回值 pz\(Self.zoomText(webView.pageZoom))"
+        }
+        let pz0 = webView.pageZoom
         if dialog {
             // 弹窗在场却没量到卡片：本轮不动，等下一轮。
             guard let dlgW = obj["dlgW"] as? CGFloat, dlgW > 0,
-                  let dlgL = obj["dlgL"] as? CGFloat else { return }
+                  let dlgL = obj["dlgL"] as? CGFloat else {
+                return "fit:弹窗在·卡未找到 pz\(Self.zoomText(pz0))"
+            }
             let target = min(1, max(0.20,
-                webView.pageZoom * webView.bounds.width / dlgW))
-            if abs(webView.pageZoom - target) > 0.02 {
+                pz0 * webView.bounds.width / dlgW))
+            let applied = abs(pz0 - target) > 0.02
+            if applied {
                 webView.pageZoom = target
             }
+            var nudged = false
             if abs(dlgL) > 6 {
                 webView.scrollView.contentOffset.x += dlgL
+                nudged = true
             }
+            return "fit:卡 W\(Int(dlgW)) L\(Int(dlgL))"
+                + " pz\(Self.zoomText(pz0))→\(Self.zoomText(webView.pageZoom))"
+                + " 目标\(Self.zoomText(target))"
+                + (applied ? " 已应用" : " 差门跳过")
+                + (nudged ? " 挪位" : "")
         } else {
-            if webView.pageZoom != 1 {
-                webView.pageZoom = 1
-            }
-            if webView.scrollView.contentOffset != .zero {
-                webView.scrollView.contentOffset = .zero
-            }
+            // v84 追加修正：页面开着时无弹窗支不复位——
+            // 弹窗判据漏检的拍若无条件写回 1.0/.zero，会把
+            // 用户正捏住的缩放一松手就拉回去（失效候选 1）。
+            // 该支只回诊断、不动视图；复位只保留离页路径
+            // （onDisappear → resetZoom，逐字不变）。
+            return "fit:无弹窗·不复位 pz\(Self.zoomText(pz0))"
         }
+    }
+
+    /// v84：诊断小字用缩放值格式（两位小数）。
+    private static func zoomText(_ z: CGFloat) -> String {
+        String(format: "%.2f", z)
     }
 
     /// v76：离页复位——把 pageZoom 还回 1.0（同步，主线
