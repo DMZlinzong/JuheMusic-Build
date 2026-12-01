@@ -252,7 +252,7 @@ final class QishuiWebViewStore: ObservableObject {
     /// 弹窗消失连续拍数（≥2 才认真关，防判据漏检单拍
     /// 误判关弹窗）；fitDashboardRestored 关弹窗后已复
     /// 位 1.0（复位后不再走整页兜底缩放仪表盘）；
-    /// fitConverged 并集已合（快拍据此停手）；fitInFlight
+    /// fitConverged 码锚已合（快拍据此停手）；fitInFlight
     /// / lastFitLine 是 1 秒快拍与 2.5 秒主拍的并发护栏。
     private var fitDialogSeen = false
     private var fitAbsentStreak = 0
@@ -361,6 +361,8 @@ final class QishuiWebViewStore: ObservableObject {
     /// 窗卡且 CW 可信时才发。
     /// v90：fit 入口（并发护栏）——1 秒快拍与 2.5 秒主
     /// 拍可能同拍撞上，测量不重入：忙时回上次行。
+    /// v91：量法换码锚（见 fitZoomMeasured 注）：并集
+    /// 废除，弹窗卡片改由二维码元素向上爬祖先定位。
     func fitZoom() async -> String {
         guard let webView else { return "fit:无webView" }
         if fitInFlight { return lastFitLine }
@@ -371,122 +373,136 @@ final class QishuiWebViewStore: ObservableObject {
         return line
     }
 
-    /// v90：fit 实测——量法换并集矩形：JS 收集全部可见
-    /// 元素中「自身文本」含弹窗标记（登录汽水音乐合作
-    /// 平台 / 扫码登录 / 验证码登录 / 请输入手机号 /
-    /// 请输入验证码 / 获取验证码）的 getBoundingClient
-    /// Rect 求并集，再把与并集相交的可见 img / canvas
-    /// （二维码本体）并入，整体绕中心 ×1.12 外扩。Swift
-    /// 按并集宽算目标缩放（不再用整页宽——v89 的 CW=
-    /// 1280 把约 1000px 的弹窗压到 0.34 还偏左），同拍
-    /// 按并集左 / 上与目标位的差挪 contentOffset 居中，
-    /// 跨拍复测收敛；并集宽合目标 ±4% 内且居中 ±10pt
-    /// 内判「已合」停手，绝不跟手动捏合打架。并集不依
-    /// 赖 CW，横屏同样生效（v89 横屏 CW==IW 被判不可
-    /// 信、无贴合的缺口在此补上）。弹窗在→量不到并集
-    /// 时退 v89 整页兜底（CW 可信门不变）；弹窗开→关
-    /// （登录成功进仪表盘）连续 2 拍量不到才认关，复
-    /// 位 pageZoom 1.0 一次，之后不再兜底缩放仪表盘；
-    /// 其余无弹窗拍沿 v84 规矩不动缩放。
+    /// v91：fit 实测——并集量法废除（v90 真机实证：落地
+    /// 页正文里也有「扫码登录」等标记词，并集把全页元素
+    /// 并成巨型矩形、顶跑到 y=1224、目标缩放钳死 0.20、
+    /// 弹窗根本不在画面里）。改码锚量法：JS 先判弹窗在
+    /// 场（标记口径同 openLoginJS），在场才找二维码锚
+    /// 点——可见 canvas/img、布局宽高均在 100–280 且近
+    /// 方形（|w−h|≤30）、位于页面布局顶部 1000px 内；
+    /// 自锚点向上爬 ≤8 层，第一个 offsetWidth 在
+    /// 600–1400 的祖先即弹窗卡片。Swift 按卡片矩形贴
+    /// 合（v80 老公式：目标 = clamp(pz0 × 屏宽 / 卡宽,
+    /// 0.20, 1.0)；卡左缘偏离 >6pt 同拍挪
+    /// contentOffset.x；差门 0.02；跨拍复测收敛、合上
+    /// 停手不跟手动捏合打架）。弹窗在场但码锚量不到
+    /// （验证码页签无码 / 码未渲染）→ 退 v89 整页兜底；
+    /// 弹窗开→关迁移（连续 2 拍不在场才认关、复位 1.0
+    /// 一次）与 v84 无弹窗不复位规矩不变。
     private func fitZoomMeasured(
         webView: WKWebView
     ) async -> String {
         let js = """
         (function(){
           function vis(e){if(!e)return false;var r=e.getBoundingClientRect();var s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden';}
-          var markers=['登录汽水音乐合作平台','扫码登录','验证码登录','请输入手机号','请输入验证码','获取验证码'];
-          function ownText(e){
-            var t='';
-            for(var i=0;i<e.childNodes.length;i++){var n=e.childNodes[i];if(n.nodeType===3){t+=n.textContent;}}
-            if(e.value){t+=' '+e.value;}
-            if(e.placeholder){t+=' '+e.placeholder;}
-            return t;
-          }
-          function hit(e){
-            var t=ownText(e);
-            for(var m=0;m<markers.length;m++){if(t.indexOf(markers[m])>=0){return true;}}
-            var it=(e.innerText||'').trim();
-            if(it.length>0&&it.length<=30){for(var k=0;k<markers.length;k++){if(it.indexOf(markers[k])>=0){return true;}}}
-            return false;
-          }
-          var all=document.querySelectorAll('div,span,a,button,input,p,label,td,li,h1,h2,h3');
-          var u=null;
-          function ext(r){if(!u){u={l:r.left,t:r.top,r:r.right,b:r.bottom};}else{if(r.left<u.l)u.l=r.left;if(r.top<u.t)u.t=r.top;if(r.right>u.r)u.r=r.right;if(r.bottom>u.b)u.b=r.bottom;}}
-          for(var i=0;i<all.length;i++){var e=all[i];if(!vis(e)){continue;}if(hit(e)){ext(e.getBoundingClientRect());}}
-          var dialog=!!u;
-          if(u){
-            var ex={l:u.l-24,t:u.t-24,r:u.r+24,b:u.b+24};
-            var media=document.querySelectorAll('img,canvas');
-            for(var j=0;j<media.length;j++){var me=media[j];if(!vis(me)){continue;}var mr=me.getBoundingClientRect();if(mr.right>ex.l&&mr.left<ex.r&&mr.bottom>ex.t&&mr.top<ex.b){ext(mr);}}
-            var w=u.r-u.l,h=u.b-u.t,cx=(u.l+u.r)/2,cy=(u.t+u.b)/2,pw=w*1.12,ph=h*1.12;
-            u={l:cx-pw/2,t:cy-ph/2,r:cx+pw/2,b:cy+ph/2};
+          var marker=false;
+          var all=document.querySelectorAll('div,span,a,button,input');
+          for(var i=0;i<all.length;i++){var t=all[i].innerText||all[i].value||'';if(vis(all[i])&&(t.indexOf('获取验证码')>=0||t.indexOf('验证码登录')>=0||t.indexOf('登录汽水音乐合作平台')>=0)){marker=true;break;}}
+          var card=null;
+          if(marker){
+            var media=document.querySelectorAll('canvas,img');
+            for(var j=0;j<media.length&&!card;j++){
+              var e=media[j];
+              var w=e.offsetWidth||0,h=e.offsetHeight||0;
+              if(w<100||w>280||h<100||h>280||Math.abs(w-h)>30){continue;}
+              if(!vis(e)){continue;}
+              var r=e.getBoundingClientRect();
+              if(r.top+(window.pageYOffset||0)>=1000){continue;}
+              var node=e;
+              for(var lvl=0;lvl<8;lvl++){
+                node=node.parentElement;
+                if(!node){break;}
+                var ow=node.offsetWidth||0;
+                if(ow>=600&&ow<=1400){var cr=node.getBoundingClientRect();card={l:cr.left,t:cr.top,w:cr.width};break;}
+              }
+            }
           }
           var cw=Math.max(
             document.documentElement ? (document.documentElement.scrollWidth || 0) : 0,
             document.body ? (document.body.scrollWidth || 0) : 0);
-          return JSON.stringify({dialog:dialog, uniL:u?u.l:null, uniT:u?u.t:null, uniW:u?(u.r-u.l):null, cw:cw, iw:window.innerWidth});
+          return JSON.stringify({cardL:card?card.l:null, cardT:card?card.t:null, cardW:card?card.w:null, marker:marker, cw:cw, iw:window.innerWidth});
         })()
         """
         let raw = await evaluateJS(js)
         guard let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let dialog = obj["dialog"] as? Bool else {
+              let marker = obj["marker"] as? Bool else {
             return "fit:JS无回值 pz\(Self.zoomText(webView.pageZoom))"
         }
         let pz0 = webView.pageZoom
         let cw = obj["cw"] as? CGFloat ?? 0
         let iw = obj["iw"] as? CGFloat
             ?? webView.bounds.width
-        // v90：并集贴合（弹窗在且并集量到）——目标缩放只
-        // 按并集自身宽算；居中目标位 = 并集宽在当前拍尺
-        // 度下居中时的左缘，顶对齐 4pt。合判：缩放差在
-        // 目标 ±4% 内且左右 / 上下偏离 ≤10pt 即「已合」
-        // 停手（不跟手动捏合打架）；未合才写缩放（差门
-        // >0.02 同旧）与挪位（横差 >6 / 纵差 >10 才挪），
-        // 跨拍复测收敛。
-        if dialog,
-           let uniW = obj["uniW"] as? CGFloat, uniW > 0,
-           let uniL = obj["uniL"] as? CGFloat,
-           let uniT = obj["uniT"] as? CGFloat {
+        // v91：码锚贴合（弹窗在场且卡片量到）——v80 老
+        // 公式：目标只按卡宽算、卡左缘拉回屏左；缩放差
+        // ≤0.02 且左缘偏离 ≤6pt 判「已合」停手。
+        if marker,
+           let cardW = obj["cardW"] as? CGFloat, cardW > 0,
+           let cardL = obj["cardL"] as? CGFloat,
+           let cardT = obj["cardT"] as? CGFloat {
             fitDialogSeen = true
             fitAbsentStreak = 0
             fitDashboardRestored = false
             let target = min(1, max(0.20,
-                pz0 * webView.bounds.width / uniW))
-            let desiredL = (webView.bounds.width - uniW) / 2
-            let desiredT: CGFloat = 4
-            let sizeOK = abs(pz0 - target) <= 0.04 * target
-            let centerOK = abs(uniL - desiredL) <= 10
-                && abs(uniT - desiredT) <= 10
-            if sizeOK && centerOK {
+                pz0 * webView.bounds.width / cardW))
+            let applied = abs(pz0 - target) > 0.02
+            let needNudge = abs(cardL) > 6
+            if !applied && !needNudge {
                 fitConverged = true
-                return "fit:并集 W\(Int(uniW)) L\(Int(uniL))"
-                    + " T\(Int(uniT))"
+                return "fit:码锚 W\(Int(cardW)) L\(Int(cardL))"
+                    + " T\(Int(cardT))"
                     + " pz\(Self.zoomText(pz0))"
                     + " 目标\(Self.zoomText(target))"
-                    + " 已合 源并集 CW\(Int(cw)) IW\(Int(iw))"
+                    + " 已合 源码锚 CW\(Int(cw)) IW\(Int(iw))"
             }
             fitConverged = false
-            let applied = abs(pz0 - target) > 0.02
             if applied {
                 webView.pageZoom = target
             }
-            var centered = false
-            if abs(uniL - desiredL) > 6 {
-                webView.scrollView.contentOffset.x += uniL - desiredL
-                centered = true
+            var nudged = false
+            if needNudge {
+                webView.scrollView.contentOffset.x += cardL
+                nudged = true
             }
-            if abs(uniT - desiredT) > 10 {
-                webView.scrollView.contentOffset.y += uniT - desiredT
-                centered = true
-            }
-            return "fit:并集 W\(Int(uniW)) L\(Int(uniL))"
-                + " T\(Int(uniT))"
+            return "fit:码锚 W\(Int(cardW)) L\(Int(cardL))"
+                + " T\(Int(cardT))"
                 + " pz\(Self.zoomText(pz0))→\(Self.zoomText(webView.pageZoom))"
                 + " 目标\(Self.zoomText(target))"
                 + (applied ? " 已应用" : " 差门跳过")
-                + (centered ? " 居中" : "")
-                + " 源并集 CW\(Int(cw)) IW\(Int(iw))"
+                + (nudged ? " 挪位" : "")
+                + " 源码锚 CW\(Int(cw)) IW\(Int(iw))"
+        }
+        // v89：CW 可信门——根文档滚动宽正常应在数千以
+        // 内且大于可视宽；越界（>3000）或不大于 IW 都说明
+        // 量到的不是版面宽，兜底不许据此缩放（v88 的
+        // 21705 缩略图事故防线），fit 行记「CW不可信」带原值。
+        let cwSane = cw <= 3000 && cw > iw
+        // v91：弹窗在场但码锚没量到（验证码页签无码 /
+        // 码未渲染完）——在场先记下（关弹窗迁移据此判），
+        // 退 v89 整页兜底贴合；CW 不可信则本拍不动、等
+        // 码锚下一拍命中。
+        if marker {
+            fitDialogSeen = true
+            fitAbsentStreak = 0
+            fitDashboardRestored = false
+            fitConverged = false
+            if cwSane, cw > iw * 1.02, iw > 0 {
+                let target = min(1, max(0.20, iw / cw))
+                let applied = abs(pz0 - target) > 0.02
+                if applied {
+                    webView.pageZoom = target
+                }
+                return "fit:弹窗在·码未锚·兜底"
+                    + " CW\(Int(cw)) IW\(Int(iw))"
+                    + " pz\(Self.zoomText(pz0))→\(Self.zoomText(webView.pageZoom))"
+                    + " 目标\(Self.zoomText(target))"
+                    + (applied ? " 已应用" : " 差门跳过")
+                    + " 源兜底"
+            }
+            return "fit:弹窗在·码未锚 pz\(Self.zoomText(pz0))"
+                + " CW\(Int(cw)) IW\(Int(iw))"
+                + (cwSane ? "" : " CW不可信")
+                + " 源无"
         }
         // v90：弹窗开→关迁移——本会话量到过弹窗、现在连
         // 续量不到：第 1 拍只计数不动（防判据漏检单拍误
@@ -517,14 +533,9 @@ final class QishuiWebViewStore: ObservableObject {
             return "fit:无弹窗·已复位 pz\(Self.zoomText(pz0))"
                 + " CW\(Int(cw)) IW\(Int(iw)) 源无"
         }
-        // v89：CW 可信门——根文档滚动宽正常应在数千以
-        // 内且大于可视宽；越界（>3000）或不大于 IW 都说明
-        // 量到的不是版面宽，兜底不许据此缩放（v88 的
-        // 21705 缩略图事故防线），fit 行记 CW不可信 带原值。
-        let cwSane = cw <= 3000 && cw > iw
         // v88 兜底（v89 加可信门）：弹窗从未量到且整页内
         // 容宽可信地溢出可视宽时，按 iw / cw 贴合整页；
-        // 差门与并集路同（>0.02 才写），量值稳定后停手。
+        // 差门与码锚路同（>0.02 才写），量值稳定后停手。
         if cwSane, cw > iw * 1.02, iw > 0 {
             let target = min(1, max(0.20, iw / cw))
             let applied = abs(pz0 - target) > 0.02
