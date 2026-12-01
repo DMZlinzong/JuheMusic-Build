@@ -91,6 +91,27 @@ final class KugouClient {
     private static let lastUncollectProbeDefaultsKey =
         "juhe.kugou.lastUncollectProbe"
 
+    /// v90：最近一轮喜欢拉取的首条条目形状探针（键名 +
+    /// 时间类键原值，见 likedEntryProbe）——MusicSourceAPI
+    /// 拼进「酷狗 我喜欢」页脚段，定因 addtime 为何没
+    /// 映射上（v89 设备时戳 0/10）。诊断专用、无行为。
+    private(set) var lastLikedEntryProbe: String = ""
+
+    /// v90：最近一次收藏写（收 / 取消）的原始回包记录
+    /// ——时刻 · HTTP · 业务码 · 字节 · 原文前 200 字，
+    /// 落盘粘性（同 lastCollectionProbe 口径）：写发出去
+    /// 服务器到底回了什么，截图与事后都可核（探针规矩：
+    /// 原话留存、失败不丢）。
+    private(set) var lastWriteRawProbe: String = "" {
+        didSet {
+            UserDefaults.standard.set(
+                lastWriteRawProbe,
+                forKey: Self.lastWriteRawProbeDefaultsKey)
+        }
+    }
+    private static let lastWriteRawProbeDefaultsKey =
+        "juhe.kugou.lastWriteRawProbe"
+
     /// v89（二期）：hash（小写）→ fileid 缓存——喜欢单全量
     /// 拉取与 fileid 扫描时顺手填，删收藏时优先命中（同
     /// Mineradio kugouLikeFileIdByHash）；加/删成功后按
@@ -102,6 +123,8 @@ final class KugouClient {
             forKey: Self.lastCollectionProbeDefaultsKey) ?? ""
         lastUncollectProbe = UserDefaults.standard.string(
             forKey: Self.lastUncollectProbeDefaultsKey) ?? ""
+        lastWriteRawProbe = UserDefaults.standard.string(
+            forKey: Self.lastWriteRawProbeDefaultsKey) ?? ""
     }
 
     // MARK: - 常量区（签名细节单点收纳，盐轮换时只改这里，B.4）
@@ -410,13 +433,21 @@ final class KugouClient {
     /// v89（二期）：POST JSON 版（收藏网关专用）——与 GET 版
     /// 同口径（12 秒超时、非 2xx / 解析失败抛 KugouError）；
     /// body 是调用方拼好的有序 JSON 串，逐字节即签名串。
+    /// v90：bypassCache——写后复查专用，请求头明示绕缓存
+    /// （.reloadIgnoringLocalAndRemoteCacheData），不读任
+    /// 何缓存副本判生死。
     private func requestJSONPost(
-        url: URL, headers: [String: String], body: String
+        url: URL, headers: [String: String], body: String,
+        bypassCache: Bool = false
     ) async throws -> [String: Any] {
         var request = URLRequest(url: url)
         request.timeoutInterval = 12
         request.httpMethod = "POST"
         request.httpBody = body.data(using: .utf8)
+        if bypassCache {
+            request.cachePolicy =
+                .reloadIgnoringLocalAndRemoteCacheData
+        }
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
@@ -442,6 +473,48 @@ final class KugouClient {
             throw KugouError.invalidResponse
         }
         return json
+    }
+
+    /// v90：POST 捕获版（收藏写路专用）——与 requestJSONPost
+    /// 同口径，但把 HTTP 状态与回包原文一并带回：写请求服
+    /// 务器到底回了什么必须留原话（哪怕随后按 status==0
+    /// 抛错，原文已在调用方落盘）。非 2xx / 解析失败仍抛。
+    private func requestJSONPostCaptured(
+        url: URL, headers: [String: String], body: String
+    ) async throws -> (json: [String: Any], httpStatus: Int,
+                       rawBody: String) {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+        request.httpMethod = "POST"
+        request.httpBody = body.data(using: .utf8)
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        let data: Data
+        let httpStatus: Int
+        do {
+            let (raw, response) = try await URLSession.shared
+                .data(for: request)
+            httpStatus =
+                (response as? HTTPURLResponse)?.statusCode ?? -1
+            guard (200..<300).contains(httpStatus) else {
+                throw KugouError.network(
+                    "酷狗请求失败（HTTP \(httpStatus)）")
+            }
+            data = raw
+        } catch let error as KugouError {
+            throw error
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            throw KugouError.network(
+                "酷狗请求失败：\(error.localizedDescription)")
+        }
+        let rawBody = String(decoding: data, as: UTF8.self)
+        guard let json = try? JSONSerialization
+                .jsonObject(with: data) as? [String: Any] else {
+            throw KugouError.invalidResponse
+        }
+        return (json, httpStatus, rawBody)
     }
 
     private static func makeURL(
@@ -1014,7 +1087,8 @@ final class KugouClient {
     /// cloudlist；回包 status == 0 按失败抛（带服务端原话）。
     private func h5GatewayRequest(
         path: String, extraParams: [String: String],
-        bodyPairs: [(String, String)], auth: KugouAuth
+        bodyPairs: [(String, String)], auth: KugouAuth,
+        bypassCache: Bool = false
     ) async throws -> [String: Any] {
         guard auth.playbackReady else {
             throw KugouError.authRequired("酷狗收藏同步需完整登录")
@@ -1032,13 +1106,91 @@ final class KugouClient {
         headers["x-router"] = "cloudlist.service.kugou.com"
         headers["Content-Type"] = "application/json"
         let json = try await requestJSONPost(
-            url: url, headers: headers, body: bodyText)
+            url: url, headers: headers, body: bodyText,
+            bypassCache: bypassCache)
         if json["status"] != nil, QishuiJSON.num(json, "status") == 0 {
             let message = Self.firstText(json, ["error", "msg", "message"])
             throw KugouError.network(
                 message.isEmpty ? "酷狗网关返回失败" : message)
         }
         return json
+    }
+
+    /// v90：收藏写路网关请求（add_song / delete_songs 专
+    /// 用）——与 h5GatewayRequest 逐项同形（同参数、同签
+    /// 名、同头、同 status==0 判败），只多一步：拿到回包
+    /// 先把 HTTP 状态与原文交 capture 落盘再判败，写失败
+    /// 也不丢服务器原话。回紧凑形「写[码X 长N]」供调用方
+    /// 拼进页脚探针。
+    private func h5GatewayWriteRequest(
+        path: String, extraParams: [String: String],
+        bodyPairs: [(String, String)], auth: KugouAuth,
+        isAdd: Bool
+    ) async throws -> String {
+        guard auth.playbackReady else {
+            throw KugouError.authRequired("酷狗收藏同步需完整登录")
+        }
+        let bodyText = Self.jsonObject(bodyPairs)
+        var params = Self.buildH5Params(auth: auth, extra: extraParams)
+        params["signature"] = Self.signatureH5Params(
+            params, bodyJSON: bodyText)
+        guard let url = Self.makeURL(
+            Self.gatewayBase + path,
+            query: params.keys.sorted().map { ($0, params[$0] ?? "") })
+        else { throw KugouError.invalidResponse }
+        var headers = Self.baseHeaders(auth: auth)
+        headers["User-Agent"] = Self.h5UA
+        headers["x-router"] = "cloudlist.service.kugou.com"
+        headers["Content-Type"] = "application/json"
+        let (json, httpStatus, rawBody) =
+            try await requestJSONPostCaptured(
+                url: url, headers: headers, body: bodyText)
+        let compact = noteWriteReply(
+            isAdd: isAdd, httpStatus: httpStatus, rawBody: rawBody)
+        if json["status"] != nil, QishuiJSON.num(json, "status") == 0 {
+            let message = Self.firstText(json, ["error", "msg", "message"])
+            throw KugouError.network(
+                message.isEmpty ? "酷狗网关返回失败" : message)
+        }
+        return compact
+    }
+
+    /// v90：写回包落盘——全量记录（时刻 · HTTP · 业务码
+    /// · 字节 · 原文前 200 字）写 lastWriteRawProbe（粘
+    /// 性落盘）；回紧凑形「写[码X 长N]」进页脚。业务码
+    /// 取顶层 status / error_code / err_code / code 首个
+    /// 在场者，无则下钻 data 层同序。
+    private func noteWriteReply(
+        isAdd: Bool, httpStatus: Int, rawBody: String
+    ) -> String {
+        var code = "-"
+        if let data = rawBody.data(using: .utf8),
+           let json = QishuiJSON.parse(data) {
+            let codeKeys = ["status", "error_code", "err_code", "code"]
+            for key in codeKeys {
+                if let value = json[key] {
+                    code = String("\(value)")
+                    break
+                }
+            }
+            if code == "-" {
+                let inner = QishuiJSON.obj(json, "data")
+                for key in codeKeys {
+                    if let value = inner[key] {
+                        code = String("\(value)")
+                        break
+                    }
+                }
+            }
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        lastWriteRawProbe =
+            "\(isAdd ? "收" : "删")写 \(formatter.string(from: Date()))"
+            + " HTTP\(httpStatus) 码\(code) 长\(rawBody.count)"
+            + " \(String(rawBody.prefix(200)))"
+        return "写[码\(code) 长\(rawBody.count)]"
     }
 
     /// extractKugouGatewayPlaylistLists 移植：data.info 是
@@ -1191,7 +1343,8 @@ final class KugouClient {
     /// 取 data.info || songs || lists || file（file 可为
     /// {file:[…]}）。
     private func fetchLikedPage(
-        auth: KugouAuth, listId: String, page: Int
+        auth: KugouAuth, listId: String, page: Int,
+        bypassCache: Bool = false
     ) async throws -> (items: [[String: Any]], total: Int) {
         let json = try await h5GatewayRequest(
             path: "/v4/get_list_all_file",
@@ -1208,7 +1361,7 @@ final class KugouClient {
                 ("token", Self.jsonString(auth.token)),
                 ("page", String(page)),
             ],
-            auth: auth)
+            auth: auth, bypassCache: bypassCache)
         let data = (json["data"] as? [String: Any]) ?? [:]
         let chunk: Any? = data["info"] ?? data["songs"]
             ?? data["lists"] ?? data["file"]
@@ -1335,6 +1488,37 @@ final class KugouClient {
         return song
     }
 
+    /// v90：喜欢单首条条目形状探针（纯诊断）——首条顶层
+    /// 键名全列 + 时间类键（键名含 time / ctime / *_at）
+    /// 的原值：v89 设备时戳 0/10，addtime 到底以什么键名
+    /// /形态在场，靠这一行定因（songFromPlaylistItem 的
+    /// 映射口径不动）。
+    private static func likedEntryProbe(
+        _ item: [String: Any]?
+    ) -> String {
+        guard let item, !item.isEmpty else { return "首条[无]" }
+        let keys = item.keys.sorted()
+        var times: [String] = []
+        for key in keys {
+            let lowered = key.lowercased()
+            guard lowered.contains("time") || lowered == "ctime"
+                || lowered.hasSuffix("_at"),
+                  let raw = item[key] else { continue }
+            let text: String
+            if let number = raw as? NSNumber {
+                text = number.stringValue
+            } else if let string = raw as? String {
+                text = String(string.prefix(20))
+            } else {
+                text = String("\(raw)").prefix(20).description
+            }
+            times.append("\(key)=\(text)")
+        }
+        return "首条[键:\(keys.joined(separator: ","))]"
+            + " 时间[\(times.isEmpty ? "无"
+                        : times.joined(separator: " "))]"
+    }
+
     /// 拉喜欢单全量：认领 → 分页拉全 → 整表反转（服务端
     /// 旧→新、发布新→旧，同 Mineradio）。回带服务端总数
     /// （get_list_all_file 的 count，作收敛对账权威）与认领
@@ -1354,6 +1538,8 @@ final class KugouClient {
         }
         let fetched = try await fetchAllLikedEntries(
             auth: auth, listId: claim.listId)
+        lastLikedEntryProbe = Self.likedEntryProbe(
+            fetched.items.first)
         var songs = fetched.items.compactMap { item in
             self.songFromPlaylistItem(item)
         }
@@ -1437,11 +1623,19 @@ final class KugouClient {
     }
 
     /// 加收藏一发（add_song，形状照 B.1.4 / Mineradio
-    /// handleKugouAddSongToList）。
+    /// handleKugouAddSongToList——v90 与 Mineradio 2.2.0
+    /// 明文逐字段复核：端点 / POST / x-router / 公共参数
+    /// / 签名输入 / body 字段序与类型 / resource 字段全
+    /// 同，无差异；见 V90-NOTES）。v90：改走写路请求，
+    /// 回紧凑回包形（原文已落盘 lastWriteRawProbe）。
+    /// album_id / mixsongid 取歌曲自带的酷狗字段——搜索
+    /// 条目映射时已按 Mineradio 同链落盘（AlbumID /
+    /// MixSongID 优先纯数字），与 Mineradio 从 track 对
+    /// 象现取同源；两者皆缺时 Mineradio 同样发 0。
     private func addSong(
         auth: KugouAuth, claim: FavoriteListClaim,
         song: Song, hash: String
-    ) async throws {
+    ) async throws -> String {
         let durationMs: Int64 = song.duration > 1000
             ? Int64(song.duration.rounded())
             : Int64((song.duration * 1000).rounded())
@@ -1457,7 +1651,7 @@ final class KugouClient {
             ("mixsongid",
              String(Int64(song.kugouAlbumAudioID ?? "") ?? 0)),
         ])
-        _ = try await h5GatewayRequest(
+        return try await h5GatewayWriteRequest(
             path: "/v6/add_song",
             extraParams: [
                 "last_time": String(
@@ -1476,18 +1670,19 @@ final class KugouClient {
                 ("scene", Self.jsonString("false;null")),
                 ("data", "[" + resource + "]"),
             ],
-            auth: auth)
+            auth: auth, isAdd: true)
     }
 
     /// 删收藏一发（delete_songs，按 fileid 删，形状照
-    /// Mineradio handleKugouRemoveSongFromList）。
+    /// Mineradio handleKugouRemoveSongFromList）。v90：
+    /// 同 addSong 改走写路请求、回紧凑回包形。
     private func deleteSong(
         auth: KugouAuth, claim: FavoriteListClaim, fileId: String
-    ) async throws {
+    ) async throws -> String {
         let entry = Self.jsonObject([
             ("fileid", Self.jsonID(fileId)),
         ])
-        _ = try await h5GatewayRequest(
+        return try await h5GatewayWriteRequest(
             path: "/v4/delete_songs",
             extraParams: [:],
             bodyPairs: [
@@ -1498,7 +1693,64 @@ final class KugouClient {
                 ("list_ver", "0"),
                 ("data", "[" + entry + "]"),
             ],
-            auth: auth)
+            auth: auth, isAdd: false)
+    }
+
+    /// v90：写后复查（硬化版，替代旧单发 scanFileId 判读）
+    /// ——绕缓存、全量分页扫（按总数 / 短页收口，不设 6
+    /// 页上限）、按 hash 在不在判；首查不符隔约 2 秒、
+    /// 3 秒各复查一次（写落库可能迟到，QQ 教训），三查
+    /// 皆不符才判未生效。单页拉取失败按「不在」计入当查
+    /// （重试兜瞬时失败）。
+    private func verifyCollectedState(
+        auth: KugouAuth, listId: String, hash: String,
+        wantPresent: Bool
+    ) async -> Bool {
+        for attempt in 0..<3 {
+            if attempt == 1 {
+                try? await Task.sleep(
+                    nanoseconds: 2_000_000_000)
+            } else if attempt == 2 {
+                try? await Task.sleep(
+                    nanoseconds: 3_000_000_000)
+            }
+            let present = await likedListContains(
+                auth: auth, listId: listId, hash: hash)
+            if present == wantPresent { return true }
+        }
+        return false
+    }
+
+    /// 全量扫喜欢单判 hash 在不在（绕缓存）：逐页拉全，
+    /// 命中即回 true 并顺手回填 fileid 缓存（matchFileId
+    /// 副作用）；hash 在但 fileid 空的条目再裸比一遍兜底。
+    private func likedListContains(
+        auth: KugouAuth, listId: String, hash: String
+    ) async -> Bool {
+        let target = hash.lowercased()
+        var total = 0
+        for page in 1...500 {
+            guard let chunk = try? await fetchLikedPage(
+                auth: auth, listId: listId, page: page,
+                bypassCache: true) else {
+                return false
+            }
+            if page == 1 { total = chunk.total }
+            if matchFileId(in: chunk.items, hash: target) != nil {
+                return true
+            }
+            if chunk.items.contains(where: {
+                Self.firstText($0, ["hash", "FileHash"])
+                    .lowercased() == target
+            }) {
+                return true
+            }
+            if chunk.items.isEmpty || chunk.items.count < 50 {
+                break
+            }
+            if total > 0, page * 50 >= total { break }
+        }
+        return false
     }
 
     private static func shortError(_ error: Error) -> String {
@@ -1535,8 +1787,9 @@ final class KugouClient {
         let claimText = "认领「\(claim.name)」#\(claim.listId)"
             + " 总数\(claim.total)"
         if collected {
+            let compact: String
             do {
-                try await addSong(
+                compact = try await addSong(
                     auth: auth, claim: claim, song: song, hash: hash)
             } catch {
                 lastCollectionProbe = "上次收：\(claimText)"
@@ -1544,13 +1797,19 @@ final class KugouClient {
                 throw error
             }
             fileIdByHash[hash] = nil
-            let found = (await scanFileId(
+            // v90：复查硬化——绕缓存、全量扫、三查（即时 /
+            // +2s / +3s）皆不在才判未生效（旧版单发即时扫
+            // ≤6 页，写迟到或读到旧副本都会误杀，v89 设备
+            // 实证收藏被误判回滚）。
+            let found = await verifyCollectedState(
                 auth: auth, listId: claim.listId, hash: hash,
-                totalHint: claim.total)) != nil
+                wantPresent: true)
             if found {
-                lastCollectionProbe = "上次收：\(claimText) 发OK 复查在"
+                lastCollectionProbe = "上次收：\(claimText)"
+                    + " 发OK \(compact) 复查在"
             } else {
-                lastCollectionProbe = "上次收：\(claimText) 发OK 复查不在"
+                lastCollectionProbe = "上次收：\(claimText)"
+                    + " 发OK \(compact) 复查不在"
                 throw KugouError.network(
                     "酷狗收藏未生效（复查不在喜欢单内）")
             }
@@ -1561,8 +1820,9 @@ final class KugouClient {
                 lastUncollectProbe = "上次取消：\(claimText) 已不在列表"
                 return
             }
+            let compact: String
             do {
-                try await deleteSong(
+                compact = try await deleteSong(
                     auth: auth, claim: claim, fileId: fileId)
             } catch {
                 lastUncollectProbe = "上次取消：\(claimText)"
@@ -1570,15 +1830,18 @@ final class KugouClient {
                 throw error
             }
             fileIdByHash[hash] = nil
-            let stillThere = (await scanFileId(
+            // v90：删后复查同硬化（绕缓存、全量、三查）。
+            let gone = await verifyCollectedState(
                 auth: auth, listId: claim.listId, hash: hash,
-                totalHint: claim.total)) != nil
-            if stillThere {
-                lastUncollectProbe = "上次取消：\(claimText) 发OK 复查仍在"
+                wantPresent: false)
+            if !gone {
+                lastUncollectProbe = "上次取消：\(claimText)"
+                    + " 发OK \(compact) 复查仍在"
                 throw KugouError.network(
                     "酷狗取消收藏未生效（复查仍在喜欢单内）")
             }
-            lastUncollectProbe = "上次取消：\(claimText) 发OK 复查已删"
+            lastUncollectProbe = "上次取消：\(claimText)"
+                + " 发OK \(compact) 复查已删"
         }
     }
 }
