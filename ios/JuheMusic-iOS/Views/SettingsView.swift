@@ -8,6 +8,7 @@ struct SettingsView: View {
     @StateObject private var qishuiClient = QishuiClient.shared
     @State private var showLoginSheet = false
     @State private var showPassportLogin = false
+    @State private var showAuthV6Login = false
     @State private var loginSource: MusicSource = .qq
     @State private var cacheSizeText = ""
     @State private var cacheCleared = false
@@ -19,7 +20,7 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v97")
+                        Text("iOS 版 v98")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
@@ -80,14 +81,25 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.borderless)
                         } else {
+                            // v98：仍是一行两个入口——网页
+                            // 登录（既有收割）+ 扫码登录
+                            // （auth-v6 passport 签名扫码，
+                            // 见 QishuiAuthV6.swift）。
                             Button("网页登录") {
                                 showPassportLogin = true
+                            }
+                            .buttonStyle(.borderless)
+                            Button("扫码登录") {
+                                showAuthV6Login = true
                             }
                             .buttonStyle(.borderless)
                         }
                     }
                     .sheet(isPresented: $showPassportLogin) {
                         QishuiWebLoginView()
+                    }
+                    .sheet(isPresented: $showAuthV6Login) {
+                        QishuiAuthV6LoginView()
                     }
                     // v96：PC 码型探针（最后一查）——逐字复刻
                     // Mineradio 的 PC 取码请求，只判回包码型，
