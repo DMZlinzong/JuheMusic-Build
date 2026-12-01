@@ -136,34 +136,37 @@ protocol MusicSourceAPI {
     /// v57：onLiked 先行回调——喜欢相关槽（QQ 喜欢 / 网易资料库 +
     /// 云盘 / 汽水喜欢）先于其他槽齐时，先组装「收藏歌曲」分区
     /// 回调一次（收藏先行发布，见 V57-NOTES），最终返回值不变。
+    /// v89：喜欢槽扩为四槽（+ 酷狗 kgLiked）。
     func homeFeed(
         qqSession: MusicSession?, neteaseSession: MusicSession?,
-        qishuiSession: MusicSession?,
+        qishuiSession: MusicSession?, kugouSession: MusicSession?,
         onLiked: ((RecommendationSection, [String]) -> Void)?
     ) async -> (sections: [RecommendationSection], diagnostic: String,
                 slotStatus: [String: LikedSlotStatus])
-    /// v43（ITEM W2）：前台重验专用——只拉三平台喜欢槽，组装新的
+    /// v43（ITEM W2）：前台重验专用——只拉四平台喜欢槽，组装新的
     /// 「收藏歌曲」分区（云盘不重拉，调用方传上次快照并入网易列）；
     /// 任一已登录槽失败且无上次好数据时 anySuccess=false。
-    /// v57：onlySlot 非空时只拉该槽（"qq"/"ne"/"qs"），其余槽用
+    /// v57：onlySlot 非空时只拉该槽（"qq"/"ne"/"qs"/"kg"），其余槽用
     /// carried 里调用方给的当前已发布列原样组装（网易列为 liked
     /// 本体、云盘仍走 cloudSongs 入参），诊断只回被拉槽一行；
     /// anySuccess 只看被拉槽（失败且无上次好数据才为 false）。
     func likedOnlyFeed(
         qqSession: MusicSession?, neteaseSession: MusicSession?,
-        qishuiSession: MusicSession?, cloudSongs: [Song],
+        qishuiSession: MusicSession?, kugouSession: MusicSession?,
+        cloudSongs: [Song],
         onlySlot: String?, carried: [String: [Song]]
     ) async -> (section: RecommendationSection,
                 likedDiagnostics: [String], anySuccess: Bool,
                 slotStatus: [String: LikedSlotStatus])
-    /// v56：三槽收藏指纹（前台快轮询专用）——每槽一次便宜调用，
+    /// v56：四槽收藏指纹（前台快轮询专用）——每槽一次便宜调用，
     /// 指纹串只判等/不等（QQ 网页口第一窗的总数+头部 ID 序 /
     /// 网易我喜欢歌单 trackCount+updateTime / 汽水喜欢歌单详情
-    /// 第一页 ID 序+has_more）；未登录或该槽取指纹失败时不入
-    /// 字典，轮询方跳过该槽。槽键固定 "qq" / "ne" / "qs"。
+    /// 第一页 ID 序+has_more / 酷狗认领喜欢单 id+自报总数）；
+    /// 未登录或该槽取指纹失败时不入字典，轮询方跳过该槽。
+    /// 槽键固定 "qq" / "ne" / "qs" / "kg"。
     func favoritesFingerprints(
         qqSession: MusicSession?, neteaseSession: MusicSession?,
-        qishuiSession: MusicSession?
+        qishuiSession: MusicSession?, kugouSession: MusicSession?
     ) async -> [String: String]
     /// v23（工作流 D）：拉一个推荐歌单的全部歌曲（点开推荐歌单时用）。
     /// v28：汽水歌单走 QishuiClient（需 qishuiSession）。
@@ -185,27 +188,31 @@ protocol MusicSourceAPI {
 
 extension MusicSourceAPI {
     /// v57：旧签名兼容壳（无先行回调的全量首页）。
+    /// v89：四会话签名（+ 酷狗）。
     func homeFeed(
         qqSession: MusicSession?, neteaseSession: MusicSession?,
-        qishuiSession: MusicSession?
+        qishuiSession: MusicSession?, kugouSession: MusicSession?
     ) async -> (sections: [RecommendationSection], diagnostic: String,
                 slotStatus: [String: LikedSlotStatus]) {
         await homeFeed(
             qqSession: qqSession, neteaseSession: neteaseSession,
-            qishuiSession: qishuiSession, onLiked: nil
+            qishuiSession: qishuiSession, kugouSession: kugouSession,
+            onLiked: nil
         )
     }
 
-    /// v57：旧签名兼容壳（三槽全量喜欢 feed）。
+    /// v57：旧签名兼容壳（四槽全量喜欢 feed）。
     func likedOnlyFeed(
         qqSession: MusicSession?, neteaseSession: MusicSession?,
-        qishuiSession: MusicSession?, cloudSongs: [Song]
+        qishuiSession: MusicSession?, kugouSession: MusicSession?,
+        cloudSongs: [Song]
     ) async -> (section: RecommendationSection,
                 likedDiagnostics: [String], anySuccess: Bool,
                 slotStatus: [String: LikedSlotStatus]) {
         await likedOnlyFeed(
             qqSession: qqSession, neteaseSession: neteaseSession,
-            qishuiSession: qishuiSession, cloudSongs: cloudSongs,
+            qishuiSession: qishuiSession, kugouSession: kugouSession,
+            cloudSongs: cloudSongs,
             onlySlot: nil, carried: [:]
         )
     }
@@ -1593,7 +1600,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// v36（ITEM P2）：homeFeed 并发槽位与结果。
     private enum HomeSlotID: Hashable {
         case qqDaily, neDaily, qqPlaylists, nePlaylists
-        case neLibrary, cloud, qqLiked, qsLiked
+        case neLibrary, cloud, qqLiked, qsLiked, kgLiked
     }
 
     private enum HomeSlotValue {
@@ -1622,6 +1629,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         var cloud: [Song]?
         var qqLiked: [Song]?
         var qsLiked: [Song]?
+        var kgLiked: [Song]?
     }
 
     /// v36（ITEM P2）：槽内取数 + 失败自动重试一次。只重试网络类
@@ -1655,7 +1663,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 需登录而未登录的平台在对应区放占位行明示，不拿别的内容冒充。
     func homeFeed(
         qqSession: MusicSession?, neteaseSession: MusicSession?,
-        qishuiSession: MusicSession?,
+        qishuiSession: MusicSession?, kugouSession: MusicSession?,
         onLiked: ((RecommendationSection, [String]) -> Void)? = nil
     ) async -> (sections: [RecommendationSection], diagnostic: String,
                 slotStatus: [String: LikedSlotStatus]) {
@@ -1675,7 +1683,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         //    时整份替换，失败不动商店歌曲（仅商店为空时记原因），
         //    徽标计数与合并列表里的云盘歌永远同源同数。
         let accountKey = RecommendationsService.accountKey(
-            qq: qqSession, netease: neteaseSession, qishui: qishuiSession
+            qq: qqSession, netease: neteaseSession, qishui: qishuiSession,
+            kugou: kugouSession
         )
         if homeLastGood.accountKey != accountKey {
             homeLastGood = HomeFeedLastGood()
@@ -1801,6 +1810,25 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                         diagnostic: "汽水 " + r.diagnostic, failed: r.failed)
                 }
             }
+            if let kugouSession {
+                group.addTask {
+                    let r = await Self.homeAttempt(
+                        { let x = await Self.$bypassResponseCache
+                              .withValue(true) {
+                                  await Self.$bustServerCache
+                                      .withValue(true) {
+                                          await self.kugouLikedSongs(session: kugouSession)
+                                      }
+                              }
+                          return (x.songs, x.diagnostic) },
+                        isFailed: { songs, diag in
+                            songs.isEmpty && !diag.contains("成功") }
+                    )
+                    return HomeSlotResult(
+                        id: .kgLiked, value: .songs(r.value),
+                        diagnostic: "酷狗 " + r.diagnostic, failed: r.failed)
+                }
+            }
             // v57：收藏先行——喜欢相关槽（qqLiked / neLibrary +
             // cloud / qsLiked）齐了就先组装收藏分区回调一次，
             // 不等每日推荐/推荐歌单等慢槽。组装走与最终组装
@@ -1817,15 +1845,19 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                                 && results[.cloud] != nil))
                         && (qishuiSession == nil
                             || results[.qsLiked] != nil)
+                        && (kugouSession == nil
+                            || results[.kgLiked] != nil)
                     let anyLikedSession = qqSession != nil
                         || neteaseSession != nil
                         || qishuiSession != nil
+                        || kugouSession != nil
                     if ready, anyLikedSession {
                         likedFired = true
                         let assembled = assembleLikedSection(
                             results: results, qqSession: qqSession,
                             neteaseSession: neteaseSession,
-                            qishuiSession: qishuiSession
+                            qishuiSession: qishuiSession,
+                            kugouSession: kugouSession
                         )
                         onLiked(
                             assembled.section,
@@ -1899,7 +1931,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         let likedAssembled = assembleLikedSection(
             results: results, qqSession: qqSession,
             neteaseSession: neteaseSession,
-            qishuiSession: qishuiSession
+            qishuiSession: qishuiSession,
+            kugouSession: kugouSession
         )
         diagnostics.append(contentsOf: likedAssembled.diagnostics)
 
@@ -1962,11 +1995,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             RecommendationSection(title: "推荐歌单", items: playlistItems),
             likedAssembled.section,
         ]
-        // v59：回带本程三喜欢槽的收敛对账（没会话的槽不入表）。
+        // v59：回带本程四喜欢槽的收敛对账（没会话的槽不入表）。
         var statusSlots: [String] = []
         if qqSession != nil { statusSlots.append("qq") }
         if neteaseSession != nil { statusSlots.append("ne") }
         if qishuiSession != nil { statusSlots.append("qs") }
+        if kugouSession != nil { statusSlots.append("kg") }
         return (sections, diagnostics.joined(separator: "；"),
                 slotStatusSnapshot(since: fetchStart, slots: statusSlots))
     }
@@ -1985,7 +2019,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     private func assembleLikedSection(
         results: [HomeSlotID: HomeSlotResult],
         qqSession: MusicSession?, neteaseSession: MusicSession?,
-        qishuiSession: MusicSession?
+        qishuiSession: MusicSession?, kugouSession: MusicSession?
     ) -> (section: RecommendationSection, diagnostics: [String],
           likedDiagnostics: [String]) {
         var diagnostics: [String] = []
@@ -2058,8 +2092,22 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
             qsLikedDiagIndex = diagnostics.count - 1
         }
+        var kgLikedList: [Song] = []
+        var kgLikedDiagIndex: Int?
+        if kugouSession != nil, let r = results[.kgLiked],
+           case .songs(let songs) = r.value {
+            if r.failed, let good = homeLastGood.kgLiked {
+                kgLikedList = good
+                diagnostics.append(r.diagnostic + "（已保留上次数据）")
+            } else {
+                kgLikedList = songs
+                if !r.failed { homeLastGood.kgLiked = songs }
+                diagnostics.append(r.diagnostic)
+            }
+            kgLikedDiagIndex = diagnostics.count - 1
+        }
 
-        // 收藏歌曲：三平台先各自成列，再按收藏时间交错合并
+        // 收藏歌曲：四平台先各自成列，再按收藏时间交错合并
         // （v28，用户 11-29 11:33：对标安卓 FavoriteTime——按各条目
         // favoriteTime 降序、新收藏在前；拿不到时间的条目以该平台
         // 列表自身顺序兜底，见 mergeFavoritesByTime）。
@@ -2074,8 +2122,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         if qishuiSession == nil {
             likedItems.append(Self.loginPlaceholder(source: .qishui, area: "收藏歌曲"))
         }
+        if kugouSession == nil {
+            likedItems.append(Self.loginPlaceholder(source: .kugou, area: "收藏歌曲"))
+        }
         let mergedLikedSongs = Self.mergeFavoritesByTime(
-            [qqLikedList, neLikedList, qsLikedList]
+            [qqLikedList, neLikedList, qsLikedList, kgLikedList]
         )
         // v65（任务一追加①）：待定过滤发布——本组装与
         // likedOnlyFeed 组装是所有发布路（全量 / 先行 /
@@ -2109,7 +2160,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             let inSection = likedSongs.filter { $0.source == .qq }.count
             diagnostics[idx] += "（分区 \(inSection) 首）"
         }
-        // v58（任务二审计）：三平台时间戳覆盖率追加到各自
+        // v58（任务二审计）：四平台时间戳覆盖率追加到各自
         // 喜欢诊断行尾（赶在 likedDiagnostics 过滤之前）。
         if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
             diagnostics[idx] += Self.favoriteTimeCoverage(qqLikedList)
@@ -2120,8 +2171,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         if let idx = qsLikedDiagIndex, diagnostics.indices.contains(idx) {
             diagnostics[idx] += Self.favoriteTimeCoverage(qsLikedList)
         }
+        if let idx = kgLikedDiagIndex, diagnostics.indices.contains(idx) {
+            diagnostics[idx] += Self.favoriteTimeCoverage(kgLikedList)
+        }
         // v60（任务四）：含名次估算时间的平台行尾拼「估时排序」。
-        let mergeLists = [qqLikedList, neLikedList, qsLikedList]
+        // v89：酷狗条目带真实 addtime，正常全覆盖、不拼估时标记。
+        let mergeLists = [qqLikedList, neLikedList, qsLikedList, kgLikedList]
         if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
             diagnostics[idx] += Self.estimateSortMarker(
                 lists: mergeLists, index: 0)
@@ -2134,10 +2189,14 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             diagnostics[idx] += Self.estimateSortMarker(
                 lists: mergeLists, index: 2)
         }
+        if let idx = kgLikedDiagIndex, diagnostics.indices.contains(idx) {
+            diagnostics[idx] += Self.estimateSortMarker(
+                lists: mergeLists, index: 3)
+        }
         // （QQ 写段已前移到分区段之前，见上方 v63 注。）
         likedDiagnostics = diagnostics.filter {
             $0.hasPrefix("QQ 我喜欢") || $0.hasPrefix("网易 我喜欢")
-                || $0.hasPrefix("汽水 我喜欢")
+                || $0.hasPrefix("汽水 我喜欢") || $0.hasPrefix("酷狗 我喜欢")
         }
         let section = RecommendationSection(
             title: "收藏歌曲", items: likedItems,
@@ -2159,7 +2218,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 不算洞）；anySuccess 只由被拉槽决定。
     func likedOnlyFeed(
         qqSession: MusicSession?, neteaseSession: MusicSession?,
-        qishuiSession: MusicSession?, cloudSongs: [Song],
+        qishuiSession: MusicSession?, kugouSession: MusicSession?,
+        cloudSongs: [Song],
         onlySlot: String? = nil, carried: [String: [Song]] = [:]
     ) async -> (section: RecommendationSection,
                 likedDiagnostics: [String], anySuccess: Bool,
@@ -2168,7 +2228,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         // 过的槽；carried 槽不入表）。
         let fetchStart = Date()
         let accountKey = RecommendationsService.accountKey(
-            qq: qqSession, netease: neteaseSession, qishui: qishuiSession
+            qq: qqSession, netease: neteaseSession, qishui: qishuiSession,
+            kugou: kugouSession
         )
         if homeLastGood.accountKey != accountKey {
             homeLastGood = HomeFeedLastGood()
@@ -2234,6 +2295,25 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                     return HomeSlotResult(
                         id: .qsLiked, value: .songs(r.value),
                         diagnostic: "汽水 " + r.diagnostic, failed: r.failed)
+                }
+            }
+            if let kugouSession, onlySlot == nil || onlySlot == "kg" {
+                group.addTask {
+                    let r = await Self.homeAttempt(
+                        { let x = await Self.$bypassResponseCache
+                              .withValue(true) {
+                                  await Self.$bustServerCache
+                                      .withValue(true) {
+                                          await self.kugouLikedSongs(session: kugouSession)
+                                      }
+                              }
+                          return (x.songs, x.diagnostic) },
+                        isFailed: { songs, diag in
+                            songs.isEmpty && !diag.contains("成功") }
+                    )
+                    return HomeSlotResult(
+                        id: .kgLiked, value: .songs(r.value),
+                        diagnostic: "酷狗 " + r.diagnostic, failed: r.failed)
                 }
             }
             for await result in group {
@@ -2304,6 +2384,25 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         } else if onlySlot == "qs" {
             anyHole = true
         }
+        var kgLikedList: [Song] = []
+        var kgLikedDiagIndex: Int?
+        if onlySlot != nil, onlySlot != "kg" {
+            kgLikedList = carried["kg"] ?? []
+        } else if kugouSession != nil, let r = results[.kgLiked],
+           case .songs(let songs) = r.value {
+            if r.failed, let good = homeLastGood.kgLiked {
+                kgLikedList = good
+                diagnostics.append(r.diagnostic + "（已保留上次数据）")
+            } else {
+                kgLikedList = songs
+                if !r.failed { homeLastGood.kgLiked = songs }
+                else { anyHole = true }
+                diagnostics.append(r.diagnostic)
+            }
+            kgLikedDiagIndex = diagnostics.count - 1
+        } else if onlySlot == "kg" {
+            anyHole = true
+        }
 
         var likedItems: [RecommendationItem] = []
         if qqSession == nil {
@@ -2315,8 +2414,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         if qishuiSession == nil {
             likedItems.append(Self.loginPlaceholder(source: .qishui, area: "收藏歌曲"))
         }
+        if kugouSession == nil {
+            likedItems.append(Self.loginPlaceholder(source: .kugou, area: "收藏歌曲"))
+        }
         let mergedLikedSongs = Self.mergeFavoritesByTime(
-            [qqLikedList, neLikedList, qsLikedList]
+            [qqLikedList, neLikedList, qsLikedList, kgLikedList]
         )
         // v65（任务一追加①）：待定过滤发布（口径同
         // homeFeed 组装路）：待定删除滤掉、待定收藏并回。
@@ -2353,8 +2455,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         if let idx = qsLikedDiagIndex, diagnostics.indices.contains(idx) {
             diagnostics[idx] += Self.favoriteTimeCoverage(qsLikedList)
         }
+        if let idx = kgLikedDiagIndex, diagnostics.indices.contains(idx) {
+            diagnostics[idx] += Self.favoriteTimeCoverage(kgLikedList)
+        }
         // v60（任务四）：估时排序标记，口径同 homeFeed 组装路。
-        let mergeLists = [qqLikedList, neLikedList, qsLikedList]
+        let mergeLists = [qqLikedList, neLikedList, qsLikedList, kgLikedList]
         if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
             diagnostics[idx] += Self.estimateSortMarker(
                 lists: mergeLists, index: 0)
@@ -2367,14 +2472,18 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             diagnostics[idx] += Self.estimateSortMarker(
                 lists: mergeLists, index: 2)
         }
+        if let idx = kgLikedDiagIndex, diagnostics.indices.contains(idx) {
+            diagnostics[idx] += Self.estimateSortMarker(
+                lists: mergeLists, index: 3)
+        }
         // （QQ 写段已前移到分区段之前，见上方 v63 注。）
         let section = RecommendationSection(
             title: "收藏歌曲", items: likedItems,
             allSongs: likedSongs.isEmpty ? nil : likedSongs
         )
         let anySession = qqSession != nil || neteaseSession != nil
-            || qishuiSession != nil
-        // v59：回带本程收敛对账——全量模式三槽都拉过、按会话
+            || qishuiSession != nil || kugouSession != nil
+        // v59：回带本程收敛对账——全量模式四槽都拉过、按会话
         // 入表；单槽模式只入被拉的那一槽。
         var statusSlots: [String] = []
         if let onlySlot {
@@ -2383,6 +2492,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             if qqSession != nil { statusSlots.append("qq") }
             if neteaseSession != nil { statusSlots.append("ne") }
             if qishuiSession != nil { statusSlots.append("qs") }
+            if kugouSession != nil { statusSlots.append("kg") }
         }
         return (section, diagnostics, anySession && !anyHole,
                 slotStatusSnapshot(since: fetchStart, slots: statusSlots))
@@ -2482,13 +2592,13 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return hasUntimed ? " 估时排序" : ""
     }
 
-    /// v56：三槽收藏指纹——三槽并发各发一次便宜调用，与
+    /// v56：四槽收藏指纹——四槽并发各发一次便宜调用，与
     /// likedOnlyFeed 同绑 v46/v47 TaskLocal（绕本地缓存 +
     /// _juhe_ts 破服务端边缘缓存），否则指纹会被旧响应钉住、
     /// 变化永远探不到。单槽失败只缺该槽，不拖垮整轮。
     func favoritesFingerprints(
         qqSession: MusicSession?, neteaseSession: MusicSession?,
-        qishuiSession: MusicSession?
+        qishuiSession: MusicSession?, kugouSession: MusicSession?
     ) async -> [String: String] {
         var result: [String: String] = [:]
         await withTaskGroup(of: (String, String?).self) { group in
@@ -2529,6 +2639,20 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                                 }
                         }
                     return ("qs", fp)
+                }
+            }
+            if let kugouSession {
+                group.addTask {
+                    let fp = await Self.$bypassResponseCache
+                        .withValue(true) {
+                            await Self.$bustServerCache
+                                .withValue(true) {
+                                    await KugouClient.shared
+                                        .likedFingerprint(
+                                            session: kugouSession)
+                                }
+                        }
+                    return ("kg", fp)
                 }
             }
             for await (slot, fp) in group {
@@ -2650,6 +2774,49 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         } catch {
             let probe = QishuiClient.shared.lastCollectionProbe
             return ([], Self.qishuiFailureDiagnostic(error, area: "我喜欢")
+                + (probe.isEmpty ? "" : "（\(probe)）")
+                + uncollectSuffix)
+        }
+    }
+
+    /// v89（二期）：酷狗我喜欢——对标 qishuiLikedSongs：拉
+    /// KugouClient 喜欢单全量（认领 + 分页拉全 + addtime 真
+    /// 时间），LikedSlotStatus 落 "kg"，authority = 服务端
+    /// 总数（get_list_all_file 的 count，与 QQ/网易同走权威
+    /// 对账收敛）；诊断带认领结果（单名 + 单 id + 该单自报
+    /// 总数——认领错单是设计点名风险，截图可核）与粘性写
+    /// 探针。半登录（会话在、无 token）：不发请求、如实报
+    /// 「收藏同步需完整登录」，不写成功状态、不假成功。
+    private func kugouLikedSongs(
+        session: MusicSession
+    ) async -> (songs: [Song], diagnostic: String) {
+        let uncollectProbe = KugouClient.shared.lastUncollectProbe
+        let uncollectSuffix = uncollectProbe.isEmpty
+            ? "" : "；\(uncollectProbe)"
+        let auth = KugouClient.auth(for: session)
+        guard auth.playbackReady else {
+            return ([], "我喜欢失败：收藏同步需完整登录"
+                + "（缺 token），请重新登录酷狗" + uncollectSuffix)
+        }
+        do {
+            let result = try await KugouClient.shared.likedSongs(
+                session: session)
+            lastLikedSlotStatus["kg"] = LikedSlotStatus(
+                fetched: result.songs.count, authority: result.total,
+                idHash: Self.idSetHash(result.songs), at: Date()
+            )
+            let probe = KugouClient.shared.lastCollectionProbe
+            return (result.songs, "我喜欢成功：\(result.songs.count) 首"
+                + "（认领「\(result.claim.name)」#\(result.claim.listId)"
+                + " 单报总数\(result.claim.total) 拉到总数\(result.total)"
+                + (probe.isEmpty ? "" : " \(probe)")
+                + "）"
+                + uncollectSuffix
+                + (Self.bypassResponseCache ? " 绕缓存✓" : ""))
+        } catch {
+            let probe = KugouClient.shared.lastCollectionProbe
+            return ([], "我喜欢失败："
+                + String(error.localizedDescription.prefix(60))
                 + (probe.isEmpty ? "" : "（\(probe)）")
                 + uncollectSuffix)
         }
@@ -3152,15 +3319,22 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 song: song, collected: collected
             )
         case .kugou:
-            // v83（一期）：酷狗收藏全同步（喜欢单认领/拉/加/删）
-            // 是二期，本期只占位抛错——走既有回滚 + NoticeToast
-            // 如实提示，绝不假成功。二期在此接
-            // KugouClient.setCollected。
-            throw SourceError.network(NSError(
-                domain: "JuheMusic.kugouLike", code: -9,
-                userInfo: [NSLocalizedDescriptionKey:
-                    "酷狗收藏同步将在下一版接入，本次没有写入"]
-            ))
+            // v89（二期）：酷狗收藏真写——KugouClient.setCollected
+            // （认领喜欢单 → add_song / 按 fileid delete_songs →
+            // 写后复查判成败），与汽水同走 favInstant 乐观发布 +
+            // 对账 + 失败回滚/提示通路，不进 QQ 写门闩。半登录
+            // （无 token）在 client 内如实抛「需完整登录」。
+            guard let session = SessionStore.shared.session(for: .kugou),
+                  SessionStore.shared.isLoggedIn(.kugou) else {
+                throw SourceError.network(NSError(
+                    domain: "JuheMusic.favorite", code: -3,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "未登录\(song.source.displayName)，请先在设置页登录"]
+                ))
+            }
+            try await KugouClient.shared.setCollected(
+                song: song, collected: collected, session: session
+            )
         }
     }
 
