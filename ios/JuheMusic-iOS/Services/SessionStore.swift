@@ -312,6 +312,64 @@ final class SessionStore: ObservableObject {
     }
 }
 
+/// v86：QQ encryptUin 按账号保险库——DissInfo（enc_host_uin）的硬前提
+/// 只在扫码登录（QQ 音乐码路）的 Login 响应里出现，网页收割会话天生
+/// 没有；v82 的「同账号旧会话继承」在用户先退出再网页登录时继承源已
+/// 毁、尾补永久死亡（v85 设备定因）。故另设与会话槽分离的账号级存
+/// 储：扫码落盘时顺手存一份（键 = uin 归一数字串），收割落盘与喜欢
+/// 拉取时按 uin 回填。存 UserDefaults（JSON Data），不进 Keychain
+/// 会话项——退出登录清会话槽时保险库不跟着死，这正是它存在的意义。
+enum QQEncryptUinVault {
+    private static let defaultsKey = "juhe.qq.encryptUinVault"
+
+    private struct Entry: Codable {
+        var encryptUin: String
+        var loginType: Int?
+    }
+
+    /// uin 归一：只留数字（微信 wxuin 的 "o" 前缀等一律剥掉），
+    /// 与 LoginService.qqWebUin 的取值口径一致。
+    static func normalizedUin(_ raw: String) -> String {
+        raw.filter { $0 >= "0" && $0 <= "9" }
+    }
+
+    private static func loadAll() -> [String: Entry] {
+        guard let data = UserDefaults.standard.data(
+                forKey: defaultsKey),
+              let decoded = try? JSONDecoder().decode(
+                [String: Entry].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    static func store(
+        uin: String, encryptUin: String, loginType: Int?
+    ) {
+        let key = normalizedUin(uin)
+        guard !key.isEmpty, !encryptUin.isEmpty else { return }
+        var all = loadAll()
+        all[key] = Entry(
+            encryptUin: encryptUin, loginType: loginType)
+        if let data = try? JSONEncoder().encode(all) {
+            UserDefaults.standard.set(data, forKey: defaultsKey)
+        }
+    }
+
+    static func entry(
+        forUin uin: String
+    ) -> (encryptUin: String, loginType: Int?)? {
+        let key = normalizedUin(uin)
+        guard !key.isEmpty, let entry = loadAll()[key],
+              !entry.encryptUin.isEmpty else { return nil }
+        return (entry.encryptUin, entry.loginType)
+    }
+
+    static func encryptUin(forUin uin: String) -> String? {
+        entry(forUin: uin)?.encryptUin
+    }
+}
+
 /// 小工具：SHA-256 十六进制摘要（CryptoKit，iOS 13+ 系统库）。
 enum SHA256 {
     static func hex(of string: String) -> String {
