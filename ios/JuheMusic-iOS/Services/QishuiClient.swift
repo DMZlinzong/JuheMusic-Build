@@ -683,6 +683,12 @@ final class QishuiClient: ObservableObject {
         "com.example.juhemusic.ios.qishui-passport"
     private static let passportCookieAccount = "qishuiPassportCookie"
     private static let passportDeviceDefaultsKey = "qishui.passport.device"
+    /// v84：passport Cookie 的 UserDefaults 备份键——重签
+    /// 重装后 Keychain 项可能读不到（访问组丢失），故存时
+    /// 同值双写一份到此键，load 时 Keychain 读空才回落
+    /// 读它；内容与 Keychain 完全同值。
+    private static let passportCookieDefaultsKey =
+        "qishui.passport.cookieBackup"
     /// passport 会话判据键（任一非空即算登录成功，照 ly
     /// http.js 的 SESSION_COOKIE_KEYS）。
     private static let passportSessionKeys =
@@ -754,12 +760,20 @@ final class QishuiClient: ObservableObject {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result)
+        if SecItemCopyMatching(query as CFDictionary, &result)
                 == errSecSuccess,
-              let data = result as? Data,
-              let cookie = String(data: data, encoding: .utf8),
-              !cookie.isEmpty else { return nil }
-        return cookie
+           let data = result as? Data,
+           let cookie = String(data: data, encoding: .utf8),
+           !cookie.isEmpty {
+            return cookie
+        }
+        // v84：Keychain 读空回落 UserDefaults 备份（重签
+        // 重装丢 Keychain 访问时会话不至于整段消失）。
+        if let backup = UserDefaults.standard.string(
+            forKey: passportCookieDefaultsKey), !backup.isEmpty {
+            return backup
+        }
+        return nil
     }
 
     private func savePassportCookie(_ cookie: String) {
@@ -779,6 +793,9 @@ final class QishuiClient: ObservableObject {
             addQuery[kSecValueData as String] = data
             SecItemAdd(addQuery as CFDictionary, nil)
         }
+        // v84：同值再写一份 UserDefaults 备份（见 load 回落）。
+        UserDefaults.standard.set(
+            cookie, forKey: Self.passportCookieDefaultsKey)
         setPassportLoggedIn(true)
     }
 
@@ -791,6 +808,9 @@ final class QishuiClient: ObservableObject {
             kSecAttrAccount as String: Self.passportCookieAccount,
         ]
         SecItemDelete(query as CFDictionary)
+        // v84：UserDefaults 备份一并清。
+        UserDefaults.standard.removeObject(
+            forKey: Self.passportCookieDefaultsKey)
         setPassportLoggedIn(false)
     }
 
@@ -1490,7 +1510,9 @@ final class QishuiClient: ObservableObject {
             (String(data: data, encoding: .utf8) ?? "")
                 .prefix(60))
         guard let root = QishuiJSON.parse(data) else {
-            return .retryable(probe: "原生拉[原话\(rawHead)]")
+            // v84：解析失败探针补包体总长（原话仍留前 60 字）。
+            return .retryable(
+                probe: "原生拉[原话 长\(data.count) \(rawHead)]")
         }
         // 业务 err 防御判读：顶层 / data 层的 error_code /
         // err_no / status_code 任一非 0 即按失败换主机。
@@ -1523,16 +1545,47 @@ final class QishuiClient: ObservableObject {
         if !dataDict.isEmpty {
             absorb(collectionEntriesAll(from: dataDict))
         }
+        var scanned: [[String: Any]] = []
         if songs.isEmpty {
-            var scanned: [[String: Any]] = []
             Self.allDictArrays(in: root, depth: 0, into: &scanned)
             absorb(scanned)
         }
         guard !songs.isEmpty else {
             // v81：信封 0 但解析 0 首不再判死——第一家回
             // 形异/空页时换第二家再试，双主机都空才回
-            // nil 落开放面（探针格式原样）。
-            return .retryable(probe: "原生拉[原话\(rawHead)]")
+            // nil 落开放面。
+            // v84：探针升级——旧「原话前 60 字」全是
+            // log_id 无从定因，0 首出口改记结构摘要：顶层
+            // / data 层码键值、两层键名（各前 8）、包体
+            // 总长、全树扫描首条目键名（有命中时）。只改
+            // 探针，判读逻辑不动。
+            func keyNames(_ dict: [String: Any]) -> String {
+                if dict.isEmpty { return "-" }
+                return dict.keys.sorted().prefix(8)
+                    .joined(separator: ",")
+            }
+            func codeNames(_ dict: [String: Any]) -> String {
+                var parts: [String] = []
+                for key in ["status_code", "code", "err_no",
+                            "error_code"] {
+                    if let value = dict[key] {
+                        parts.append(
+                            "\(key)=\(String("\(value)").prefix(12))")
+                    }
+                }
+                return parts.isEmpty
+                    ? "-" : parts.joined(separator: ",")
+            }
+            var probe = "原生拉[空 顶码[\(codeNames(root))]"
+                + " 数码[\(codeNames(dataDict))]"
+                + " 顶键[\(keyNames(root))]"
+                + " 数键[\(keyNames(dataDict))]"
+                + " 长\(data.count)"
+            if let first = scanned.first {
+                probe += " 扫首[\(keyNames(first))]"
+            }
+            probe += "]"
+            return .retryable(probe: probe)
         }
         return .success(songs)
     }
