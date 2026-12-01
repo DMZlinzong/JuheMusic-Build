@@ -363,6 +363,9 @@ final class QishuiWebViewStore: ObservableObject {
     /// 拍可能同拍撞上，测量不重入：忙时回上次行。
     /// v91：量法换码锚（见 fitZoomMeasured 注）：并集
     /// 废除，弹窗卡片改由二维码元素向上爬祖先定位。
+    /// v92：弹窗居中（见 fitZoomMeasured 注）：兜底只
+    /// 贴宽不居中、弹窗钉左缘被切，按弹窗标题中心逐
+    /// 拍挪 contentOffset.x 居中。
     func fitZoom() async -> String {
         guard let webView else { return "fit:无webView" }
         if fitInFlight { return lastFitLine }
@@ -389,6 +392,14 @@ final class QishuiWebViewStore: ObservableObject {
     /// （验证码页签无码 / 码未渲染）→ 退 v89 整页兜底；
     /// 弹窗开→关迁移（连续 2 拍不在场才认关、复位 1.0
     /// 一次）与 v84 无弹窗不复位规矩不变。
+    /// v92：居中步——弹窗在场期间（码锚 / 兜底两路都
+    /// 走），JS 另定位弹窗标题（自有文本含「登录汽水
+    /// 音乐合作平台」的可见元素、取最短匹配）回其
+    /// getBoundingClientRect 中心；Swift 按 (中心差)
+    /// / 当前缩放逐拍修 contentOffset.x，|偏差| ≤6pt
+    /// 判已居中，fit 行缀「·已居中」或「·中差N」；本
+    /// 拍已改缩放/挪卡时只报余差不叠加位移。标题量不
+    /// 到则不缀、行为与 v91 逐字同。
     private func fitZoomMeasured(
         webView: WKWebView
     ) async -> String {
@@ -417,10 +428,23 @@ final class QishuiWebViewStore: ObservableObject {
               }
             }
           }
+          var titleCX=null;
+          if(marker){
+            var tEls=document.querySelectorAll('div,span,p,h1,h2,h3,h4');
+            var tBest=null;
+            for(var k=0;k<tEls.length;k++){
+              var te=tEls[k];
+              if(!vis(te)){continue;}
+              var tt=te.innerText||'';
+              if(tt.indexOf('登录汽水音乐合作平台')<0){continue;}
+              if(!tBest||tt.length<(tBest.innerText||'').length){tBest=te;}
+            }
+            if(tBest){var tr=tBest.getBoundingClientRect();titleCX=tr.left+tr.width/2;}
+          }
           var cw=Math.max(
             document.documentElement ? (document.documentElement.scrollWidth || 0) : 0,
             document.body ? (document.body.scrollWidth || 0) : 0);
-          return JSON.stringify({cardL:card?card.l:null, cardT:card?card.t:null, cardW:card?card.w:null, marker:marker, cw:cw, iw:window.innerWidth});
+          return JSON.stringify({cardL:card?card.l:null, cardT:card?card.t:null, cardW:card?card.w:null, marker:marker, titleCX:titleCX, cw:cw, iw:window.innerWidth});
         })()
         """
         let raw = await evaluateJS(js)
@@ -433,6 +457,27 @@ final class QishuiWebViewStore: ObservableObject {
         let cw = obj["cw"] as? CGFloat ?? 0
         let iw = obj["iw"] as? CGFloat
             ?? webView.bounds.width
+        // v92：弹窗居中评估——整页兜底只贴宽、从不居中，
+        // 弹窗恒钉左缘被切（v91 竖屏设备实证）。标题元素
+        // （JS 按「登录汽水音乐合作平台」自有文本定位、
+        // 取最短匹配）在场时，按 (标题中心 − 视口中心)
+        // / 当前缩放换算 contentOffset 口径的横向偏差：
+        // |偏差| ≤6pt 判已居中；本拍若已改缩放或挪了卡
+        // 片，居中只报余差不叠加位移（防两套位移同拍打
+        // 架），下一拍再施加，跨拍收敛。标题量不到则无
+        // 后缀、行为与 v91 逐字同。
+        let titleCX = obj["titleCX"] as? CGFloat
+        let centerDelta: CGFloat? = titleCX.map {
+            ($0 - iw / 2) / max(pz0, 0.01)
+        }
+        func centerSuffix(apply: Bool) -> String {
+            guard let delta = centerDelta else { return "" }
+            if abs(delta) <= 6 { return "·已居中" }
+            if apply {
+                webView.scrollView.contentOffset.x += delta
+            }
+            return "·中差\(Int(delta))"
+        }
         // v91：码锚贴合（弹窗在场且卡片量到）——v80 老
         // 公式：目标只按卡宽算、卡左缘拉回屏左；缩放差
         // ≤0.02 且左缘偏离 ≤6pt 判「已合」停手。
@@ -447,13 +492,16 @@ final class QishuiWebViewStore: ObservableObject {
                 pz0 * webView.bounds.width / cardW))
             let applied = abs(pz0 - target) > 0.02
             let needNudge = abs(cardL) > 6
-            if !applied && !needNudge {
+            let needCenter = centerDelta.map { abs($0) > 6 } ?? false
+            if !applied && !needNudge && !needCenter {
                 fitConverged = true
                 return "fit:码锚 W\(Int(cardW)) L\(Int(cardL))"
                     + " T\(Int(cardT))"
                     + " pz\(Self.zoomText(pz0))"
                     + " 目标\(Self.zoomText(target))"
-                    + " 已合 源码锚 CW\(Int(cw)) IW\(Int(iw))"
+                    + " 已合"
+                    + centerSuffix(apply: false)
+                    + " 源码锚 CW\(Int(cw)) IW\(Int(iw))"
             }
             fitConverged = false
             if applied {
@@ -464,12 +512,16 @@ final class QishuiWebViewStore: ObservableObject {
                 webView.scrollView.contentOffset.x += cardL
                 nudged = true
             }
+            // 本拍动过缩放/卡片时居中只报余差，下一拍再施加。
+            let centerText = centerSuffix(
+                apply: !applied && !nudged)
             return "fit:码锚 W\(Int(cardW)) L\(Int(cardL))"
                 + " T\(Int(cardT))"
                 + " pz\(Self.zoomText(pz0))→\(Self.zoomText(webView.pageZoom))"
                 + " 目标\(Self.zoomText(target))"
                 + (applied ? " 已应用" : " 差门跳过")
                 + (nudged ? " 挪位" : "")
+                + centerText
                 + " 源码锚 CW\(Int(cw)) IW\(Int(iw))"
         }
         // v89：CW 可信门——根文档滚动宽正常应在数千以
@@ -497,11 +549,13 @@ final class QishuiWebViewStore: ObservableObject {
                     + " pz\(Self.zoomText(pz0))→\(Self.zoomText(webView.pageZoom))"
                     + " 目标\(Self.zoomText(target))"
                     + (applied ? " 已应用" : " 差门跳过")
+                    + centerSuffix(apply: !applied)
                     + " 源兜底"
             }
             return "fit:弹窗在·码未锚 pz\(Self.zoomText(pz0))"
                 + " CW\(Int(cw)) IW\(Int(iw))"
                 + (cwSane ? "" : " CW不可信")
+                + centerSuffix(apply: true)
                 + " 源无"
         }
         // v90：弹窗开→关迁移——本会话量到过弹窗、现在连
