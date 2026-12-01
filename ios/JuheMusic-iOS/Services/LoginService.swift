@@ -1252,6 +1252,15 @@ final class LoginService: NSObject, ObservableObject {
         )
         sessionStore.save(session)
         await MainActor.run { self.state = .success }
+        // v90：登录成功全局提示——官网登录页在收割到
+        // MUSIC_U 时已先行关页，校验落盘在这里才完成，
+        // 不给浮层提示用户无从知道登没登上（v89 设备
+        // 实证）。带昵称确认（无昵称只报成功）。
+        if let nickname, !nickname.isEmpty {
+            AppNotice.shared.show("网易云登录成功：\(nickname)")
+        } else {
+            AppNotice.shared.show("网易云登录成功")
+        }
     }
 
     /// v33：官网页登录的收割入口（NeteaseWebLoginView 调用）。网页里
@@ -1636,6 +1645,13 @@ final class LoginService: NSObject, ObservableObject {
             self.statusDetail = partial
                 ? "酷狗已按半登录保存：可以搜索、播放免费歌曲；收藏同步需要完整登录（拿到播放授权），请稍后再打开登录页补全。"
                 : nil
+        }
+        // v90：登录成功全局提示（同网易口径——落盘成功
+        // 才报，半登录也如实报成功并在设置页留半登录说明）。
+        if auth.nickname.isEmpty {
+            AppNotice.shared.show("酷狗登录成功")
+        } else {
+            AppNotice.shared.show("酷狗登录成功：\(auth.nickname)")
         }
         return true
     }
