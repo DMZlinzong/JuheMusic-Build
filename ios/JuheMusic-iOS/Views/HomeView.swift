@@ -426,9 +426,12 @@ struct HomeView: View {
     /// v27：收藏英雄区，镜像安卓版「全部喜欢」——caps 小标签、大标题、
     /// 总数、平台分项、动作行（播放全部 / 搜索 / 推荐）。
     /// v28：汽水接通后分项变三项（网易云 / QQ音乐 / 汽水）。
+    /// v90：酷狗二期同步已通，分项补酷狗（网易云 / QQ音乐 /
+    /// 酷狗 / 汽水四项，与合并总数同口径按 source 数）。
     private func favoritesHero(songs: [Song]) -> some View {
         let neteaseCount = songs.filter { $0.source == .netease }.count
         let qqCount = songs.filter { $0.source == .qq }.count
+        let kugouCount = songs.filter { $0.source == .kugou }.count
         let qishuiCount = songs.filter { $0.source == .qishui }.count
         return VStack(alignment: .leading, spacing: 8) {
             Text("YOUR FAVORITES")
@@ -442,7 +445,7 @@ struct HomeView: View {
             Text("\(songs.count) 首歌曲")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            Text("网易云：\(neteaseCount) 首 · QQ音乐：\(qqCount) 首 · 汽水：\(qishuiCount) 首")
+            Text("网易云：\(neteaseCount) 首 · QQ音乐：\(qqCount) 首 · 酷狗：\(kugouCount) 首 · 汽水：\(qishuiCount) 首")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack(spacing: 10) {
