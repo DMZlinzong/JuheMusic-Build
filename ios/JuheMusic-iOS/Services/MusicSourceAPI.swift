@@ -245,6 +245,9 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         songs: [Song], diagnostic: String
     )?
     private static let qqDissCacheTTL: TimeInterval = 60
+    /// v86（设计变更·统一 QQ 登录）：显示名回填记账——已对
+    /// 哪个账号回填过昵称（成功才记；一程内不重复拉）。
+    private var qqDisplayNameBackfilledFor: String?
 
     /// v59：收敛对账状态——三喜欢槽函数各自只写自己槽键（与
     /// qqCompletionCache / QishuiClient.lastCollectionProbe 同
@@ -724,13 +727,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             return try await KugouClient.shared.search(
                 keyword: keyword, session: session)
         }
-        // v28：汽水搜索走 QishuiClient（/search/ 未签名 + client_token，
-        // 游标翻页在 client 内）。已存汽水会话时带上 record（换证失败
-        // 会顺带点亮过期标记，见 QishuiClient.ticketExpired）。
+        // v87：汽水搜索走 QishuiClient 原生面（/luna/pc/search/track
+        // + passport 会话，游标翻页在 client 内），不再经开放面
+        // client_token。
         if source == .qishui {
-            let session = SessionStore.shared.session(for: .qishui)
-            let record = session.map { QishuiRecord(session: $0) }
-            return try await QishuiClient.shared.search(keyword: keyword, record: record)
+            return try await QishuiClient.shared.search(keyword: keyword)
         }
         // v25（审计 C）：网易搜索改直连官方 EAPI /api/cloudsearch/pc
         // （安卓网关同款端点，游客可读），不再经中继 ncm/cloudsearch
@@ -819,14 +820,14 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 session: session
             )
         }
-        // v28：汽水取址走 QishuiClient（guard 签名 mget →
-        // video_model_info 候选 + 域名白名单）。汽水只有一条直链、
-        // 无档位概念，quality 固定 standard；成败写播放诊断。
+        // v87：汽水取址走 QishuiClient 原生面（track_v2 →
+        // play_info_list / video_model / url_player_info 二跳 +
+        // 域名白名单）。汽水只有一条直链、无档位概念，quality
+        // 固定 standard；成败写播放诊断。
         if song.source == .qishui {
-            let record = session.map { QishuiRecord(session: $0) }
             do {
                 let urlString = try await QishuiClient.shared.resolvePlayURL(
-                    song: song, record: record
+                    song: song
                 )
                 guard let url = URL(string: urlString) else {
                     throw SourceError.noURLReturned
@@ -1489,12 +1490,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
             return text
         }
-        // v28：汽水歌词走 QishuiClient（实体 lyric_entity；lrc 直回、
-        // krc 转行级 LRC）。未签名 mget，有会话时带 record 供换证。
+        // v87：汽水歌词走 QishuiClient 原生面（track_v2 回包
+        // 全树找词，seo_track 公开口兜底；lrc 直回、krc 转行级
+        // LRC），不再经开放面 mget。
         if song.source == .qishui {
-            let session = SessionStore.shared.session(for: .qishui)
-            let record = session.map { QishuiRecord(session: $0) }
-            return try await QishuiClient.shared.lyrics(song: song, record: record)
+            return try await QishuiClient.shared.lyrics(song: song)
         }
         // v25（审计 F.2）：网易歌词改直连官方 EAPI /api/song/lyric
         // （安卓网关同款，游客可读），不再经中继 ncm/lyric（中继
@@ -2525,9 +2525,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                             await Self.$bustServerCache
                                 .withValue(true) {
                                     await QishuiClient.shared
-                                        .likedFingerprint(
-                                            record: QishuiRecord(
-                                                session: qishuiSession))
+                                        .likedFingerprint()
                                 }
                         }
                     return ("qs", fp)
@@ -2633,9 +2631,9 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         let uncollectSuffix = uncollectProbe.isEmpty
             ? "" : "；\(uncollectProbe)"
         do {
-            let songs = try await QishuiClient.shared.likedSongs(
-                record: QishuiRecord(session: session)
-            )
+            // v87：喜欢拉取改纯原生（passport 会话），session
+            // 形参只作装配闸口令、不再解开放面 record。
+            let songs = try await QishuiClient.shared.likedSongs()
             // v59：汽水收敛对账——authority 恒 nil（列表计数
             // 滞后于官方 App、不可靠，12:31 设备实证），收敛
             // 只看 idHash 连续两次相同（见 Recommendations
@@ -3141,19 +3139,17 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 }
             }
         case .qishui:
-            guard let session = SessionStore.shared.session(for: .qishui),
-                  SessionStore.shared.isLoggedIn(.qishui) else {
+            // v87：收藏写改纯原生——唯一凭证是合并登录的
+            // passport 会话，不再要求开放面 SessionStore 记录。
+            guard QishuiClient.shared.passportLoggedIn else {
                 throw SourceError.network(NSError(
                     domain: "JuheMusic.favorite", code: -3,
                     userInfo: [NSLocalizedDescriptionKey:
                         "未登录\(song.source.displayName)，请先在设置页登录"]
                 ))
             }
-            // v43（ITEM W1）：传整首歌——取消时除 track id 外还要
-            // 歌上挂的条目 media_id 补发一发（见 QishuiClient）。
             try await QishuiClient.shared.setCollected(
-                song: song, collected: collected,
-                record: QishuiRecord(session: session)
+                song: song, collected: collected
             )
         case .kugou:
             // v83（一期）：酷狗收藏全同步（喜欢单认领/拉/加/删）
@@ -3234,11 +3230,15 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// qqFavoriteMembership 与待定删除对账循环共用（循环
     /// 每轮只拉一次、判全部待定条目）。拉不到 / 空集 /
     /// 缺 encryptUin → nil（未知）。
+    /// v86：放行口径改认 qqDissEncryptUin 解析结果——会话
+    /// 直存或保险库回填任一有值即可（收割会话靠保险库
+    /// 复活 Diss 路）；无 enc 裸拉备路只在喜欢拉取本路，
+    /// 本快照不跟。
     private func qqFreshDissSongs(
         session: MusicSession
     ) async -> [Song]? {
-        guard let encryptUin = session.qqEncryptUin,
-              !encryptUin.isEmpty else { return nil }
+        guard qqDissEncryptUin(session: session).value != nil
+        else { return nil }
         let fresh = await Self.$bypassResponseCache.withValue(true) {
             await qqLikedSongsViaDissFresh(session: session)
         }
@@ -3481,15 +3481,15 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 id: ref.id, session: neteaseSession
             ) ?? []
         case .qishui:
-            // v28：汽水歌单详情（/playlist/detail/ 签名分页）。
-            // v30（B 审计④）：不再 try? 吞掉错误——失败原文已由
-            // QishuiClient 记进 lastPlaylistError（含 HTTP 状态 +
-            // 服务端 message 摘要），HomeViewModel 拉空时据此显示。
+            // v87：汽水歌单详情改原生面（/luna/pc/playlist/detail
+            // 分页）。不再 try? 吞掉错误——失败原文已由
+            // QishuiClient 记进 lastPlaylistError，HomeViewModel
+            // 拉空时据此显示。qishuiSession 只是装配闸口令
+            //（原生登录标记会话即可），端点不再用开放面 record。
             guard let qishuiSession else { return [] }
             do {
                 return try await QishuiClient.shared.playlistSongs(
-                    playlistID: ref.id, ownerID: ref.ownerID ?? "",
-                    record: QishuiRecord(session: qishuiSession)
+                    playlistID: ref.id, ownerID: ref.ownerID ?? ""
                 )
             } catch {
                 return []
@@ -4077,6 +4077,61 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return (songs, "每日推荐成功：\(songs.count) 首（歌单 \(dissid)）")
     }
 
+    /// v86（设计变更·统一 QQ 登录）：存量会话显示名回填——
+    /// displayName 为空或纯数字（老扫码登录只存了 uin）时，
+    /// 在同步程里拉一次资料页昵称并写回存储会话；已有非数字
+    /// 名不动手，成功后记账不再重复拉。失败静默（下程再试）。
+    private func qqBackfillDisplayNameIfNeeded(
+        session: MusicSession
+    ) async {
+        let current = (session.displayName ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        let needsFill = current.isEmpty
+            || current.allSatisfy({ $0.isNumber })
+        guard needsFill,
+              qqDisplayNameBackfilledFor != session.accountID
+        else { return }
+        let uin = session.qqUin ?? session.accountID
+        var components = URLComponents(
+            string: "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg")
+        components?.queryItems = [
+            URLQueryItem(name: "cid", value: "205360838"),
+            URLQueryItem(name: "userid", value: uin),
+            URLQueryItem(name: "reqfrom", value: "1"),
+            URLQueryItem(name: "g_tk", value: Self.qqGTk(from: session)),
+            URLQueryItem(name: "loginUin", value: uin),
+            URLQueryItem(name: "hostUin", value: "0"),
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "inCharset", value: "utf8"),
+            URLQueryItem(name: "outCharset", value: "utf-8"),
+            URLQueryItem(name: "notice", value: "0"),
+            URLQueryItem(name: "platform", value: "yqq.json"),
+            URLQueryItem(name: "needNewCode", value: "0"),
+        ]
+        guard let url = components?.url else { return }
+        var request = URLRequest(url: url)
+        request.setValue(session.credential,
+                         forHTTPHeaderField: "Cookie")
+        request.setValue(QQDevice.userAgent,
+                         forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await self.session
+                .data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let json = try? JSONSerialization
+                .jsonObject(with: data) as? [String: Any],
+              json["code"] as? Int != 1000,
+              json["result"] as? Int != 301,
+              let creator = (json["data"] as? [String: Any])?["creator"]
+                as? [String: Any],
+              let nick = creator["nick"] as? String,
+              !nick.isEmpty else { return }
+        qqDisplayNameBackfilledFor = session.accountID
+        var stored = SessionStore.shared.session(for: .qq) ?? session
+        stored.displayName = nick
+        SessionStore.shared.save(stored)
+    }
+
     /// v59：qqLikedSongs 外壳——本体（qqLikedSongsImpl）之上
     /// 做三件事：① 交集裁剪（任务四，删除加速）；② 收敛对账
     /// 记账（任务一）；③ 诊断拼「绕缓存✓」与 Diss 首条键名
@@ -4084,6 +4139,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     private func qqLikedSongs(
         session: MusicSession
     ) async -> (songs: [Song], diagnostic: String) {
+        await qqBackfillDisplayNameIfNeeded(session: session)
         let result = await qqLikedSongsImpl(session: session)
         var songs = result.songs
         var diagnostic = result.diagnostic
@@ -5128,6 +5184,22 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return fresh
     }
 
+    /// v86：DissInfo 用的 encryptUin 解析——会话直存优先，
+    /// 其次按账号保险库（键 = session.qqUin ?? accountID，
+    /// 归一数字）。fromVault 供诊断标注来源、区分状态。
+    private func qqDissEncryptUin(
+        session: MusicSession
+    ) -> (value: String?, fromVault: Bool) {
+        if let enc = session.qqEncryptUin, !enc.isEmpty {
+            return (enc, false)
+        }
+        let key = session.qqUin ?? session.accountID
+        if let enc = QQEncryptUinVault.encryptUin(forUin: key) {
+            return (enc, true)
+        }
+        return (nil, false)
+    }
+
     /// 我喜欢歌单路（v49 起为回退）：DissInfo 的固定目录
     /// dirid=201 就是“我喜欢”，disstid=0；enc_host_uin 必须
     /// 带 encryptUin，缺失时按安卓同款文案报错，不发注定
@@ -5136,12 +5208,38 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// offset/limit=100 分页、读第一页的 total（DissInfo data.total_song_num）
     /// 直到收满，最多 100 页。v21 只拉第一页 100 首，真机上用户歌单超过
     /// 100 首时永远只显示 99 首。
+    /// v86：拆为解析层（本函数）+ qqDissFetch 本体——enc
+    /// 来源改「会话直存 ‖ 保险库回填」；两者均无时不带 enc
+    /// 直拉一次作备路（与 qqDissSongs 既有口径同），成功
+    /// 即用，再败才回缺失文案，且文案标明「保险库也无」，
+    /// 尾补诊断（40 字截断）内即可区分两态。
     private func qqLikedSongsViaDissFresh(
         session: MusicSession
     ) async -> (songs: [Song], diagnostic: String) {
-        guard let encryptUin = session.qqEncryptUin, !encryptUin.isEmpty else {
-            return ([], "我喜欢失败：会话缺少加密账号标识（encryptUin），请退出 QQ 后重新扫码登录")
+        let resolved = qqDissEncryptUin(session: session)
+        if let enc = resolved.value {
+            let result = await qqDissFetch(
+                session: session, encryptUin: enc)
+            if resolved.fromVault, !result.songs.isEmpty {
+                return (result.songs,
+                        result.diagnostic + "（保险库回填）")
+            }
+            return result
         }
+        let bare = await qqDissFetch(
+            session: session, encryptUin: nil)
+        if !bare.songs.isEmpty {
+            return (bare.songs, bare.diagnostic + "（无enc直拉）")
+        }
+        return ([], "我喜欢失败：会话缺少加密账号标识（encryptUin·保险库也无），请退出 QQ 后重新扫码登录")
+    }
+
+    /// DissInfo 我喜欢分页拉全本体（v86 前的
+    /// qqLikedSongsViaDissFresh 函数体逐字）：encryptUin
+    /// 有值才带 enc_host_uin，nil 即裸拉（v86 备路专用）。
+    private func qqDissFetch(
+        session: MusicSession, encryptUin: String?
+    ) async -> (songs: [Song], diagnostic: String) {
         let pageSize = 100
         var collected: [Song] = []
         var total: Int?
@@ -5169,14 +5267,17 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             "\(song.id)|\(song.favoriteTime ?? -1)|\(song.title)"
         }
         for _ in 0..<100 {
+            var param: [String: Any] = [
+                "disstid": 0, "dirid": 201, "tag": true,
+                "song_begin": begin, "song_num": pageSize,
+                "userinfo": true, "orderlist": true, "onlysonglist": true,
+            ]
+            if let encryptUin {
+                param["enc_host_uin"] = encryptUin
+            }
             let result = await qqCGICall(
                 module: "music.srfDissInfo.DissInfo", method: "CgiGetDiss",
-                param: [
-                    "disstid": 0, "dirid": 201, "tag": true,
-                    "song_begin": begin, "song_num": pageSize,
-                    "userinfo": true, "orderlist": true, "onlysonglist": true,
-                    "enc_host_uin": encryptUin,
-                ],
+                param: param,
                 session: session
             )
             guard let data = result.data else {
