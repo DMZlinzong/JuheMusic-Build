@@ -319,15 +319,24 @@ final class QishuiWebViewStore: ObservableObject {
     /// 只在主帧执行、WKWebView 无公开的全帧枚举
     /// API；pageZoom 缩的是整页（含 iframe），主帧
     /// 量到的整页宽已够定目标，故兜底只靠主帧。
+    /// v89：兜底 CW 口径修正——v88 真机实证 CW=21705：
+    /// 「全元素最大 offsetWidth」项逮到一个离屏巨型元
+    /// 素，目标缩放被钳到 0.20、整页缩成左上角小缩略
+    /// 图，比不贴合还糟。本版 CW 只取根文档滚动宽
+    /// （documentElement.scrollWidth 与 body.scrollWidth
+    /// 取大），删最大元素宽项与 iframe 宽项；再加可信
+    /// 门：CW > 3000 或 CW ≤ IW 一律判不可信——不做兜
+    /// 底贴合、fit 行记「CW不可信」带原值。弹窗量到卡
+    /// 时仍走弹窗贴合优先（不变），兜底只在没量到弹
+    /// 窗卡且 CW 可信时才发。
     func fitZoom() async -> String {
         guard let webView else { return "fit:无webView" }
         let js = """
         (function(){
-          var dialog = false, dlgL = null, dlgW = null, maxW = 0;
+          var dialog = false, dlgL = null, dlgW = null;
           var all = document.querySelectorAll('div,span,a,button,input');
           for (var i = 0; i < all.length; i++) {
             var e = all[i];
-            if (e.offsetWidth && e.offsetWidth > maxW) { maxW = e.offsetWidth; }
             if (dialog) { continue; }
             var r = e.getBoundingClientRect();
             var t = e.innerText || e.value || '';
@@ -340,16 +349,7 @@ final class QishuiWebViewStore: ObservableObject {
           }
           var cw = Math.max(
             document.documentElement ? (document.documentElement.scrollWidth || 0) : 0,
-            document.body ? (document.body.scrollWidth || 0) : 0,
-            maxW);
-          var frames = document.querySelectorAll('iframe');
-          for (var j = 0; j < frames.length; j++) {
-            if (frames[j].offsetWidth && frames[j].offsetWidth > cw) { cw = frames[j].offsetWidth; }
-            try {
-              var d = frames[j].contentDocument;
-              if (d && d.documentElement && d.documentElement.scrollWidth > cw) { cw = d.documentElement.scrollWidth; }
-            } catch (err) {}
-          }
+            document.body ? (document.body.scrollWidth || 0) : 0);
           return JSON.stringify({dialog: dialog, dlgL: dlgL, dlgW: dlgW, cw: cw, iw: window.innerWidth});
         })()
         """
@@ -384,11 +384,17 @@ final class QishuiWebViewStore: ObservableObject {
                 + (nudged ? " 挪位" : "")
                 + " 源弹窗 CW\(Int(cw)) IW\(Int(iw))"
         }
-        // v88 兜底：弹窗没量到（不在场 / 在场但卡未找
-        // 到）且整页内容宽溢出可视宽时，按 iw / cw 贴
-        // 合整页（含弹窗与二维码），不必手捏；差门与
-        // 弹窗路同（>0.02 才写），量值稳定后自然停手。
-        if cw > iw * 1.02, iw > 0 {
+        // v89：CW 可信门——根文档滚动宽正常应在数千以
+        // 内且大于可视宽；越界（>3000）或不大于 IW 都说明
+        // 量到的不是版面宽，兜底不许据此缩放（v88 的
+        // 21705 缩略图事故防线），fit 行记 CW不可信 带原值。
+        let cwSane = cw <= 3000 && cw > iw
+        // v88 兜底（v89 加可信门）：弹窗没量到（不在场 /
+        // 在场但卡未找到）且整页内容宽可信地溢出可视宽
+        // 时，按 iw / cw 贴合整页（含弹窗与二维码），不
+        // 必手捏；差门与弹窗路同（>0.02 才写），量值稳
+        // 定后自然停手。
+        if cwSane, cw > iw * 1.02, iw > 0 {
             let target = min(1, max(0.20, iw / cw))
             let applied = abs(pz0 - target) > 0.02
             if applied {
@@ -403,10 +409,13 @@ final class QishuiWebViewStore: ObservableObject {
                 + " 源兜底"
         }
         if dialog {
-            // 弹窗在场却没量到卡片、整页又不溢出：本轮
-            // 不动，等下一轮（旧口径保留）。
+            // 弹窗在场却没量到卡片：兜底未发（CW 不可信
+            // 或整页不溢出），本轮不动，等下一轮（旧口径
+            // 保留）；CW 不可信时行内明记。
             return "fit:弹窗在·卡未找到 pz\(Self.zoomText(pz0))"
-                + " CW\(Int(cw)) IW\(Int(iw)) 源无"
+                + " CW\(Int(cw)) IW\(Int(iw))"
+                + (cwSane ? "" : " CW不可信")
+                + " 源无"
         }
         // v84 追加修正：页面开着时无弹窗支不复位——
         // 弹窗判据漏检的拍若无条件写回 1.0/.zero，会把
@@ -414,7 +423,9 @@ final class QishuiWebViewStore: ObservableObject {
         // 该支只回诊断、不动视图；复位只保留离页路径
         // （onDisappear → resetZoom，逐字不变）。
         return "fit:无弹窗·不复位 pz\(Self.zoomText(pz0))"
-            + " CW\(Int(cw)) IW\(Int(iw)) 源无"
+            + " CW\(Int(cw)) IW\(Int(iw))"
+            + (cwSane ? "" : " CW不可信")
+            + " 源无"
     }
 
     /// v84：诊断小字用缩放值格式（两位小数）。
