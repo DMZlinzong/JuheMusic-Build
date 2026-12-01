@@ -1,6 +1,7 @@
 import Foundation
 
 /// 音源。v28 起三个平台：QQ、网易、汽水（QishuiClient，抖音扫码登录）。
+/// v83 起四个平台：加酷狗（KugouClient，官网登录页收割登录）。
 enum MusicSource: String, Codable, CaseIterable, Identifiable {
     /// LX 内部代号 tx
     case qq = "tx"
@@ -8,6 +9,9 @@ enum MusicSource: String, Codable, CaseIterable, Identifiable {
     case netease = "wy"
     /// 汽水音乐（安卓 sourceKey = QISHUI）
     case qishui = "qishui"
+    /// 酷狗音乐（rawValue "kg" 与 RecommendationsService 槽键、
+    /// 安卓 sourceKey 口径一致）
+    case kugou = "kg"
 
     var id: String { rawValue }
 
@@ -16,6 +20,7 @@ enum MusicSource: String, Codable, CaseIterable, Identifiable {
         case .qq: return "QQ音乐"
         case .netease: return "网易云音乐"
         case .qishui: return "汽水音乐"
+        case .kugou: return "酷狗音乐"
         }
     }
 }
@@ -94,6 +99,19 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
     /// 1 发先试它（见 QishuiClient.setCollected）。非歌单来源
     /// 为 nil；旧数据解码为 nil。
     var qishuiTrackID: String? = nil
+    /// v83：酷狗歌曲的专辑 id 与 album_audio_id（mixsongid）——
+    /// 取址三路（H5 网关 / 移动口 / Web 口）都要带 album_id，
+    /// Web 口与歌词还要 album_audio_id。Song.id 本身存 FileHash
+    /// （酷狗主键）。非酷狗来源 / 旧数据解码为 nil。
+    var kugouAlbumID: String? = nil
+    var kugouAlbumAudioID: String? = nil
+    /// v83：酷狗音质链 hash（极高 HQFileHash / 无损 SQFileHash /
+    /// Hi-Res ResFileHash）——取址按链自请求档位起向下逐个试，
+    /// 缺了链就只剩 FileHash 一档。搜索解析时顺手留下；
+    /// 非酷狗来源 / 旧数据解码为 nil。
+    var kugouHQHash: String? = nil
+    var kugouSQHash: String? = nil
+    var kugouResHash: String? = nil
     /// v35（ITEM K）：显示用来源覆盖标签（如「网易云盘」）——云盘歌
     /// 本体仍是网易源（取址走网易正路），只在合并列表里把来源标成
     /// 网易云盘。nil 时按 source.displayName 显示。
