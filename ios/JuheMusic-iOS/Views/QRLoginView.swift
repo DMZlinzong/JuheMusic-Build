@@ -22,17 +22,25 @@ struct QRLoginView: View {
     /// v82：QQ 网页收割备用登录（扫码之外的第二条路，
     /// 内嵌 y.qq.com 收割凭证，见 QQWebLoginView）。
     @State private var showQQWebLogin = false
+    /// v83：酷狗官网登录页（内嵌 www.kugou.com 收割凭证，
+    /// 见 KugouWebLoginView）。
+    @State private var showKugouWebLogin = false
 
     var body: some View {
         NavigationStack {
             Group {
                 if loginService.source == .netease {
                     neteaseBody
+                } else if loginService.source == .kugou {
+                    kugouBody
                 } else {
                     qrBody
                 }
             }
-            .navigationTitle(loginService.source == .netease ? "网易云音乐登录" : "扫码登录")
+            .navigationTitle(loginService.source == .netease
+                             ? "网易云音乐登录"
+                             : (loginService.source == .kugou
+                                ? "酷狗音乐登录" : "扫码登录"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -60,6 +68,12 @@ struct QRLoginView: View {
             .sheet(isPresented: $showQQWebLogin) {
                 QQWebLoginView(loginService: loginService)
             }
+            // v83：酷狗官网登录页（收割落盘后 LoginService
+            // 状态变 .success，本页既有的 onChange 会跟着
+            // 自动关闭）。
+            .sheet(isPresented: $showKugouWebLogin) {
+                KugouWebLoginView(loginService: loginService)
+            }
         }
     }
 
@@ -75,6 +89,46 @@ struct QRLoginView: View {
                 .multilineTextAlignment(.center)
             Button("用官网登录页登录") {
                 showNeteaseWebLogin = true
+            }
+            .buttonStyle(.borderedProminent)
+            switch loginService.state {
+            case .success:
+                Label("登录成功", systemImage: "checkmark.circle.fill")
+                    .font(.headline)
+                    .foregroundStyle(.green)
+                    .padding(.vertical, 20)
+            case .failed(let message):
+                Label(message, systemImage: "exclamationmark.triangle")
+                    .font(.subheadline)
+                    .multilineTextAlignment(.center)
+                    .padding(.vertical, 20)
+            default:
+                EmptyView()
+            }
+            if let detail = loginService.statusDetail {
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            Spacer()
+        }
+        .padding()
+    }
+
+    /// v83：酷狗唯一登录形态——官网登录页入口 + 结果态
+    /// （照 neteaseBody）。startLogin 对酷狗是待命（见
+    /// LoginService），打开本页即 idle。
+    private var kugouBody: some View {
+        VStack(spacing: 20) {
+            Text("酷狗音乐登录")
+                .font(.headline)
+            Text("打开酷狗官网登录页，在网页里完成登录，App 自动接上账号。登录态只存本机。收藏同步需要完整登录（拿到播放授权），半登录可以先搜索、播放免费歌曲。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button("用官方登录页登录") {
+                showKugouWebLogin = true
             }
             .buttonStyle(.borderedProminent)
             switch loginService.state {
