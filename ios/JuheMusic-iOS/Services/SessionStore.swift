@@ -49,6 +49,17 @@ struct MusicSession: Codable, Equatable {
     var qishuiCert: String? = nil
     var qishuiTsSign: String? = nil
     var qishuiDevice: String? = nil
+    /// v83：酷狗凭证三件（官网登录页收割，见 KugouClient /
+    /// LoginService.kugouAcceptWebLoginCookies）。credential 存
+    /// 收割整串 cookie；kugouToken 直存 token 原值——网关参数
+    /// 与 H5 签名只认这个直存字段，不从 credential 反解（同
+    /// qqMusicKey 的 v24 教训：反解失败会静默退化）。kugouMid
+    /// 是签名 key 绑定的设备 id：首登生成 MD5(UUID) 后落盘、
+    /// 永不重掷（乱变会让已签地址全废）；kugouDfid 为 cookie
+    /// 的 kg_dfid，无则存 "-"。旧会话解码兼容为 nil。
+    var kugouToken: String? = nil
+    var kugouMid: String? = nil
+    var kugouDfid: String? = nil
 
     var isExpired: Bool {
         guard let expiresAt else { return false }
@@ -64,6 +75,8 @@ struct MusicSession: Codable, Equatable {
         case .netease:
             return ""
         case .qishui:
+            return ""
+        case .kugou:
             return ""
         }
     }
