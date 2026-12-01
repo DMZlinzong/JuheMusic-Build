@@ -19,6 +19,9 @@ struct QRLoginView: View {
     @Environment(\.dismiss) private var dismiss
     /// v33：网易官网页登录（内嵌官网真实登录页收割凭证）。
     @State private var showNeteaseWebLogin = false
+    /// v82：QQ 网页收割备用登录（扫码之外的第二条路，
+    /// 内嵌 y.qq.com 收割凭证，见 QQWebLoginView）。
+    @State private var showQQWebLogin = false
 
     var body: some View {
         NavigationStack {
@@ -51,6 +54,11 @@ struct QRLoginView: View {
             // .success，本页既有的 onChange 会跟着自动关闭）。
             .sheet(isPresented: $showNeteaseWebLogin) {
                 NeteaseWebLoginView(loginService: loginService)
+            }
+            // v82：QQ 网页登录（收割成功后 LoginService 状态
+            // 变 .success，本页既有的 onChange 会跟着自动关闭）。
+            .sheet(isPresented: $showQQWebLogin) {
+                QQWebLoginView(loginService: loginService)
             }
         }
     }
@@ -220,6 +228,14 @@ struct QRLoginView: View {
                 default:
                     EmptyView()
                 }
+            }
+            // v82：QQ 备用登录入口（扫码页底部次级按钮）——
+            // 扫码走不通时改走 y.qq.com 网页登录收割。
+            if loginService.source == .qq {
+                Button("网页登录（备用）") {
+                    showQQWebLogin = true
+                }
+                .buttonStyle(.bordered)
             }
             if loginService.source == .qq {
                 Text("若 QQ 音乐的扫一扫也扫不了相册里的二维码，同机登录需等 QQ SDK 接入（在 connect.qq.com 注册应用拿 appid 后开通）。")
