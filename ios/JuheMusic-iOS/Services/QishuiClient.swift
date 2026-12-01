@@ -787,9 +787,11 @@ final class QishuiClient: ObservableObject {
     /// 只判信封（2xx + 可解析 + 顶层/data 层 status_
     /// code / error_code 全 0，照 Mineradio 的验证口
     /// 径）。验证通才调 savePassportCookie 落 Keychain
-    /// 同键并记探针「网页登录[验证通]」；未通只记「网
-    /// 页登录[未认]」——已存的 passport Cookie 一概不
-    /// 覆盖。空串/无会话键直接 false。
+    /// 同键并记探针「网页登录[验证通]」；未通记「网
+    /// 页登录[未认 …]」（v80 起带服务器码/原话或网
+    /// 络式，见 noteWebLoginProbe）——已存的
+    /// passport Cookie 一概不覆盖。空串/无会话键直接
+    /// false。
     func acceptWebLoginCookies(
         _ cookies: [String: String]
     ) async -> Bool {
@@ -801,12 +803,23 @@ final class QishuiClient: ObservableObject {
             .map { "\($0.key)=\($0.value)" }.sorted()
             .joined(separator: "; ")
         guard hasSession, !candidate.isEmpty else { return false }
-        let ok = await nativeEnvelopeValid(cookie: candidate)
-        noteWebLoginProbe(ok: ok)
-        if ok {
+        let verdict = await nativeEnvelopeValid(cookie: candidate)
+        noteWebLoginProbe(verdict)
+        if verdict == .ok {
             savePassportCookie(candidate)
         }
-        return ok
+        return verdict == .ok
+    }
+
+    /// v80：网页登录验证三态——ok = 信封全 0；
+    /// rejected = 拿到信封但业务码非 0（留最后一次
+    /// 的码与原话供探针定因）；unreachable = 两主机
+    /// 都没拿到可用信封（摘不到 sessionid / 网络错 /
+    /// 非 2xx / 不可解析）。
+    private enum WebLoginVerdict: Equatable {
+        case ok
+        case rejected(code: Int64, message: String)
+        case unreachable
     }
 
     /// v79：候选 Cookie 信封验证——改 Mineradio 的验
@@ -814,12 +827,17 @@ final class QishuiClient: ObservableObject {
     /// sessionid 一枚、四项 web 参数、Electron UA）；
     /// 读双主机（api5-lq 先、api 退后）：网络失败 /
     /// 非 2xx / 不可解析 / 信封非 0 先退下一主机，两
-    /// 主机都未通才算未认。只判信封不取歌。
-    private func nativeEnvelopeValid(cookie: String) async -> Bool {
+    /// 主机都未通才算未认。只判信封不取歌。v80：结
+    /// 论改回三态（见 WebLoginVerdict），请求形态与
+    /// v79 逐项同。
+    private func nativeEnvelopeValid(
+        cookie: String
+    ) async -> WebLoginVerdict {
         guard let cookieHeader =
                 Self.nativeSessionCookieHeader(from: cookie) else {
-            return false
+            return .unreachable
         }
+        var rejection: (code: Int64, message: String)?
         for host in Self.nativeReadHosts {
             guard let url = nativeWebURL(
                 host: host, path: "/luna/pc/me") else {
@@ -840,23 +858,51 @@ final class QishuiClient: ObservableObject {
                 continue
             }
             let dataDict = QishuiJSON.obj(root, "data")
-            var envelopeOK = true
+            var code: Int64 = 0
             for key in ["status_code", "error_code"] {
-                let code = QishuiJSON.num(root, key) != 0
+                let value = QishuiJSON.num(root, key) != 0
                     ? QishuiJSON.num(root, key)
                     : QishuiJSON.num(dataDict, key)
-                if code != 0 { envelopeOK = false }
+                if value != 0 { code = value; break }
             }
-            if envelopeOK { return true }
+            if code == 0 { return .ok }
+            var message = QishuiJSON.str(root, "message")
+            if message.isEmpty {
+                message = QishuiJSON.str(root, "error_msg")
+            }
+            if message.isEmpty {
+                message = QishuiJSON.str(dataDict, "message")
+            }
+            if message.isEmpty {
+                message = QishuiJSON.str(dataDict, "error_msg")
+            }
+            rejection = (code, String(message.prefix(40)))
         }
-        return false
+        if let rejection {
+            return .rejected(code: rejection.code,
+                             message: rejection.message)
+        }
+        return .unreachable
     }
 
     /// v74：网页登录验证结果记进粘性收藏探针尾（随
     /// lastCollectionProbe 的 didSet 落盘）；同结果连记
-    /// 只留一条，避免自动轮询把探针刷长。
-    private func noteWebLoginProbe(ok: Bool) {
-        let segment = ok ? "网页登录[验证通]" : "网页登录[未认]"
+    /// 只留一条，避免自动轮询把探针刷长。v80：未认
+    /// 分两式留原话——「网页登录[未认 code=<码> <消
+    /// 息>]」（消息截断 40 字、无消息只留码）与「网
+    /// 页登录[未认 网络]」；成功式不变。
+    private func noteWebLoginProbe(_ verdict: WebLoginVerdict) {
+        let segment: String
+        switch verdict {
+        case .ok:
+            segment = "网页登录[验证通]"
+        case .rejected(let code, let message):
+            segment = message.isEmpty
+                ? "网页登录[未认 code=\(code)]"
+                : "网页登录[未认 code=\(code) \(message)]"
+        case .unreachable:
+            segment = "网页登录[未认 网络]"
+        }
         if lastCollectionProbe.isEmpty {
             lastCollectionProbe = segment
         } else if !lastCollectionProbe.hasSuffix(segment) {
@@ -1427,13 +1473,17 @@ final class QishuiClient: ObservableObject {
         }
         // 业务 err 防御判读：顶层 / data 层的 error_code /
         // err_no / status_code 任一非 0 即按失败换主机。
+        // v80：信封非 0 的探针段改记「原生拉[败 code=
+        // <码>]」——双主机皆败时 nativeLikedSongs 的
+        // lastProbe 即为最后一发的此式，等于把最后一次
+        // 信封码并入现行段，不另造平行段。
         let dataDict = QishuiJSON.obj(root, "data")
         for key in ["error_code", "err_no", "status_code"] {
             let code = QishuiJSON.num(root, key) != 0
                 ? QishuiJSON.num(root, key)
                 : QishuiJSON.num(dataDict, key)
             if code != 0 {
-                return .retryable(probe: "原生拉[err\(code)]")
+                return .retryable(probe: "原生拉[败 code=\(code)]")
             }
         }
         var songs: [Song] = []
