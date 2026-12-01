@@ -2806,10 +2806,14 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 idHash: Self.idSetHash(result.songs), at: Date()
             )
             let probe = KugouClient.shared.lastCollectionProbe
+            // v90：首条条目形状探针（键名 + 时间类键原值，
+            // 定因 addtime 映射 0/10；纯诊断拼接）。
+            let entryProbe = KugouClient.shared.lastLikedEntryProbe
             return (result.songs, "我喜欢成功：\(result.songs.count) 首"
                 + "（认领「\(result.claim.name)」#\(result.claim.listId)"
                 + " 单报总数\(result.claim.total) 拉到总数\(result.total)"
                 + (probe.isEmpty ? "" : " \(probe)")
+                + (entryProbe.isEmpty ? "" : " \(entryProbe)")
                 + "）"
                 + uncollectSuffix
                 + (Self.bypassResponseCache ? " 绕缓存✓" : ""))
