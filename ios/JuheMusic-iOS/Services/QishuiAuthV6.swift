@@ -696,7 +696,7 @@ final class QishuiSignerStore: ObservableObject {
             webView.callAsyncJavaScript(
                 functionBody,
                 arguments: arguments,
-                inFrame: nil,
+                in: nil,
                 in: .page
             ) { result in
                 switch result {
