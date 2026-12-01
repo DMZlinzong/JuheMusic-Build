@@ -46,6 +46,44 @@ struct JuheMusicApp: App {
     }
 }
 
+/// v90：全 App 全局提示浮层（登录成功等跨页确认用）。
+/// 此前 iOS 侧只有收藏专用的 FavoritesState.failureNotice
+/// （仅在首页收藏区 / 播放页渲染），登录页验证通即关页、
+/// 成功确认无处可去（v89 设备实证：网易网页登录成功后
+/// App 无任何提示）。本类同 FavoritesState 口径：shared
+/// 单例 + 主线程派发 + 4 秒自动消失（新提示顶替旧的，
+/// generation 防旧计时器误清新提示）。渲染点在
+/// ContentView 根层顶部浮层。
+final class AppNotice: ObservableObject {
+    static let shared = AppNotice()
+
+    @Published private(set) var text: String?
+    private var generation = 0
+
+    private init() {}
+
+    func show(_ message: String) {
+        if Thread.isMainThread {
+            apply(message)
+        } else {
+            Task { @MainActor in self.apply(message) }
+        }
+    }
+
+    /// 只在主线程调用（show 已派发）。
+    private func apply(_ message: String) {
+        text = message
+        generation += 1
+        let mine = generation
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            if self.generation == mine {
+                self.text = nil
+            }
+        }
+    }
+}
+
 /// 根视图：三个 Tab（首页 / 下载 / 设置）+ 底部迷你播放条。
 /// iPhone 与 iPad 共用同一套 Tab 结构；各页内部按 horizontalSizeClass 自适应。
 /// v15：不再用系统 TabView——iOS 27.3 的悬浮胶囊 tab bar 用
@@ -55,6 +93,7 @@ struct JuheMusicApp: App {
 /// 系统 tab bar 已不在层级里，幽灵胶囊无从产生；底部恰好一个自定义 tab 行。
 struct ContentView: View {
     @EnvironmentObject private var playback: PlaybackService
+    @StateObject private var appNotice = AppNotice.shared
     @State private var showPlayer = false
     @State private var selectedTab = 0
 
@@ -91,6 +130,24 @@ struct ContentView: View {
         .fullScreenCover(isPresented: $showPlayer) {
             PlayerView()
         }
+        // v90：全局提示浮层（AppNotice）——根层顶部胶囊，
+        // 不接手势；登录成功等跨页确认从这里出。
+        .overlay(alignment: .top) {
+            if let notice = appNotice.text {
+                Text(notice)
+                    .font(.subheadline)
+                    .fontWeight(.medium)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .liquidGlass(in: Capsule())
+                    .padding(.top, 8)
+                    .allowsHitTesting(false)
+                    .transition(
+                        .move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.25),
+                   value: appNotice.text)
     }
 
     /// v15：自定义 tab 行浮成系统同款玻璃胶囊（与系统悬浮导航栏同形），贴底可点。
