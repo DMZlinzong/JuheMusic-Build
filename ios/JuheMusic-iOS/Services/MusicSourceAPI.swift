@@ -4185,6 +4185,36 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return (songs, diagnostic)
     }
 
+    /// v85：尾补专用 Diss 拉取——首拉为空且发布集已知未满
+    /// （总数未知同样重试）时，同程立刻现拉一次（直调
+    /// Fresh，绕 60 秒缓存），成功则回写缓存并在尾补段后
+    /// 缀「·Diss重试」；再败则把 Fresh 的失败文案截 40 字
+    /// 缀成「·Diss败因：…」，不再像旧版只留「DissInfo空」
+    /// 四个字、败因无从查（定因见 V85-NOTES：手动程全量
+    /// 并发下 Diss 第一页瞬时失败、旧版又把失败文案丢了，
+    /// 发布集就少了尾巴，要等发布后收敛循环慢慢补齐）。
+    private func qqDissForTail(
+        session: MusicSession, publishedCount: Int,
+        serverTotal: Int?
+    ) async -> (songs: [Song], noteSuffix: String) {
+        let first = await qqLikedSongsViaDiss(session: session)
+        if !first.songs.isEmpty { return (first.songs, "") }
+        if let total = serverTotal, publishedCount >= total {
+            return ([], "")
+        }
+        let retry = await qqLikedSongsViaDissFresh(session: session)
+        if !retry.songs.isEmpty {
+            qqDissCache = (
+                accountID: session.accountID, fetchedAt: Date(),
+                songs: retry.songs, diagnostic: retry.diagnostic
+            )
+            return (retry.songs, "·Diss重试")
+        }
+        let reason = retry.diagnostic
+            .replacingOccurrences(of: "我喜欢失败：", with: "")
+        return ([], "·Diss败因：" + String(reason.prefix(40)))
+    }
+
     /// 我喜欢（v49 分发）：先走网页端 fav 资产口强一致源
     /// （qqLikedSongsViaWebAsset），成功即用它并在诊断标注
     /// 「网页口 K」；失败/空才整条回退 DissInfo 歌单路
@@ -4259,18 +4289,22 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 return (result.songs, result.diagnostic
                     + "；尾补 不需（直出已满 \(total)）")
             }
-            let diss = await qqLikedSongsViaDiss(session: session)
+            let diss = await qqDissForTail(
+                session: session, publishedCount: result.songs.count,
+                serverTotal: web.serverTotal
+            )
             let (tail, note) = tailDifference(
                 published: result.songs, diss: diss.songs
             )
             lastQQBaseOrderText = Self.qqOrderTitles(result.songs)
             if tail.isEmpty {
                 return (result.songs, result.diagnostic
-                    + "；\(note)")
+                    + "；\(note)\(diss.noteSuffix)")
             }
             let final = result.songs + tail
             return (final, "我喜欢成功：\(final.count) 首"
-                + "（网页口直出 \(result.songs.count)；\(note)"
+                + "（网页口直出 \(result.songs.count)"
+                + "；\(note)\(diss.noteSuffix)"
                 + "；网页口：\(web.probe)）")
         }
         // v51 补全第一路：网页口 ID 全集 → CgiGetTrackInfo 按
@@ -4293,8 +4327,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 // v56：补全路恒做尾补——另拉一次 DissInfo 做
                 // 差集（网页口够不着的最老一批靠它回来），尾
                 // 补段恒入诊断。
-                let diss = await qqLikedSongsViaDiss(
-                    session: session
+                // v85：改走 qqDissForTail（首拉空同程重试 +
+                // 败因入诊断，见该函数注）。
+                let diss = await qqDissForTail(
+                    session: session,
+                    publishedCount: completed.count,
+                    serverTotal: web.serverTotal
                 )
                 let (tail, note) = tailDifference(
                     published: completed, diss: diss.songs
@@ -4302,7 +4340,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 lastQQBaseOrderText = Self.qqOrderTitles(completed)
                 let final = completed + tail
                 return (final, "我喜欢成功：\(final.count) 首"
-                    + "（网页口ID补全 \(completed.count)；\(note)"
+                    + "（网页口ID补全 \(completed.count)"
+                    + "；\(note)\(diss.noteSuffix)"
                     + "；网页口：\(web.probe)）")
             }
         }
