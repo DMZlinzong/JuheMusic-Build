@@ -1369,8 +1369,8 @@ final class KugouClient {
     func likedFingerprint(session: MusicSession) async -> String? {
         let auth = Self.auth(for: session)
         guard auth.playbackReady else { return nil }
-        guard let claim = try? await claimFavoriteList(auth: auth),
-              let claim else { return nil }
+        guard let claim = try? await claimFavoriteList(auth: auth)
+        else { return nil }
         return "id\(claim.listId)|c\(claim.total)"
     }
 
