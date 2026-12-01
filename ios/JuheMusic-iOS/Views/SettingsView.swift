@@ -11,6 +11,7 @@ struct SettingsView: View {
     @State private var loginSource: MusicSource = .qq
     @State private var cacheSizeText = ""
     @State private var cacheCleared = false
+    @State private var pcProbeRunning = false
 
     var body: some View {
         NavigationStack {
@@ -18,7 +19,7 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v95")
+                        Text("iOS 版 v96")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
@@ -87,6 +88,34 @@ struct SettingsView: View {
                     }
                     .sheet(isPresented: $showPassportLogin) {
                         QishuiWebLoginView()
+                    }
+                    // v96：PC 码型探针（最后一查）——逐字复刻
+                    // Mineradio 的 PC 取码请求，只判回包码型，
+                    // 不扫码、不动登录态；登录与否都可点。结论
+                    // 就地显示且落盘（lastPcCodeProbe），重启
+                    // 回来仍在。
+                    HStack {
+                        Button("PC码型探针") {
+                            pcProbeRunning = true
+                            Task {
+                                _ = await qishuiClient
+                                    .probePcQrCodeType()
+                                pcProbeRunning = false
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(pcProbeRunning)
+                        Spacer()
+                        if pcProbeRunning {
+                            Text("取码中…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if !qishuiClient.lastPcCodeProbe.isEmpty {
+                        Text(qishuiClient.lastPcCodeProbe)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
