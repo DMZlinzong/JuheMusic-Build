@@ -704,6 +704,20 @@ final class QishuiClient: ObservableObject {
     /// 拼进 lastCollectionProbe 尾，随其 didSet 一起落盘。
     private var nativeFetchProbeSegment = ""
 
+    /// v81：原生拉探针段幂等拼尾——段为空、或
+    /// lastCollectionProbe 已含该段时不重复拼。
+    /// likedSongs 每条出口（原生成功 / 开放面成功 /
+    /// 无喜欢单抛出 / accountPlaylists 等抛出）都经此
+    /// 收口，保证该段恰好出现一次（v79 设备现场：
+    /// accountPlaylists 先抛错时旧三处拼点都到不了，
+    /// 原生拉失败原因被吞）。
+    private func appendNativeFetchProbeSegmentOnce() {
+        guard !nativeFetchProbeSegment.isEmpty,
+              !lastCollectionProbe.contains(nativeFetchProbeSegment)
+        else { return }
+        lastCollectionProbe += " \(nativeFetchProbeSegment)"
+    }
+
     /// passport / 原生面用的本机 device_id：16 位数字串、
     /// 首次生成后持久化（与开放面 record.device 无关，更
     /// 不是 ly 库自带的默认设备号——严禁用他人设备标识）。
@@ -1205,6 +1219,12 @@ final class QishuiClient: ObservableObject {
     /// QISHUI_WEB_API_BASES）；写只用 api.qishui.com。
     private static let nativeReadHosts =
         ["api5-lq.qishui.com", "api.qishui.com"]
+    /// v81：原生拉专用主机序——Mineradio library 读法
+    /// bases 只用 api.qishui.com 一家；此处 api 为主、
+    /// api5-lq 兜底。仅 nativeLikedSongs 用，验证
+    ///（nativeEnvelopeValid）仍走 nativeReadHosts。
+    private static let nativeFetchHosts =
+        ["api.qishui.com", "api5-lq.qishui.com"]
     private static let nativeWriteHost = "api.qishui.com"
 
     /// 从存量 Cookie 串（全罐）里摘 sessionid 的值
@@ -1405,7 +1425,8 @@ final class QishuiClient: ObservableObject {
     /// collection/mixed）：改 Mineradio 的 Web 形态
     /// （四项 web 参数 + cursor/count=50 + 只发
     /// sessionid 一枚 + Electron UA），读双主机
-    /// （api5-lq 先、网络错或信封非 0 退 api）。
+    /// （v81：nativeFetchHosts——api 先、api5-lq
+    /// 兜底；网络错 / 信封非 0 / 空页都换下一家）。
     /// 防御式解析与现行逐字同：顶层 / data 层先走
     /// collectionEntriesAll 结构化提取、全 0 再全树
     /// 扫描找 track 实体，解析一律复用 appendTracks
@@ -1421,7 +1442,7 @@ final class QishuiClient: ObservableObject {
             return nil
         }
         var lastProbe = "原生拉[err地址]"
-        for host in Self.nativeReadHosts {
+        for host in Self.nativeFetchHosts {
             guard let url = nativeWebURL(
                 host: host,
                 path: "/luna/pc/me/collection/mixed",
@@ -1508,7 +1529,10 @@ final class QishuiClient: ObservableObject {
             absorb(scanned)
         }
         guard !songs.isEmpty else {
-            return .definitive(probe: "原生拉[原话\(rawHead)]")
+            // v81：信封 0 但解析 0 首不再判死——第一家回
+            // 形异/空页时换第二家再试，双主机都空才回
+            // nil 落开放面（探针格式原样）。
+            return .retryable(probe: "原生拉[原话\(rawHead)]")
         }
         return .success(songs)
     }
@@ -2037,6 +2061,19 @@ extension QishuiClient {
         if !entityTrack.isEmpty { return entityTrack }
         let track = QishuiJSON.obj(item, "track")
         if !track.isEmpty { return track }
+        // v81：luna/pc mixed 条目实形补三条（Mineradio
+        // mapQishuiMedia 解包链）：entity.track_wrapper
+        // .track → entity.media.track → media.track——
+        // mixed 条目正是 track_wrapper 形，前五条全灭时
+        // 靠这里命中。
+        let entity = QishuiJSON.obj(item, "entity")
+        let wrapperTrack = QishuiJSON.obj(
+            QishuiJSON.obj(entity, "track_wrapper"), "track")
+        if !wrapperTrack.isEmpty { return wrapperTrack }
+        let entityMediaTrack = QishuiJSON.obj(entityMedia, "track")
+        if !entityMediaTrack.isEmpty { return entityMediaTrack }
+        let mediaTrack = QishuiJSON.obj(media, "track")
+        if !mediaTrack.isEmpty { return mediaTrack }
         return item
     }
 
@@ -2187,6 +2224,10 @@ extension QishuiClient {
         // 探针（v42 精简）：只记计数与命中事实，不记任何值。
         collectionProbePrefix = "uid\(record.uid.isEmpty ? "空" : "有")型串"
         lastCollectionProbe = "探针：\(collectionProbePrefix)"
+        // v81：探针保全——本轮任一出口（返回 / 抛出）
+        // 都幂等拼一次原生拉探针段，accountPlaylists /
+        // likedPlaylistSongs 抛出错时也不丢失败原因。
+        defer { appendNativeFetchProbeSegmentOnce() }
         // v56：mixed 形状探针按轮重置（第一发首页重新抓）。
         lastMixedShapeProbe = ""
         mixedShapeCaptured = false
@@ -2248,9 +2289,7 @@ extension QishuiClient {
             lastCollectionProbe = "探针：\(collectionProbePrefix)"
                 + " 歌单\(playlists.count)个 无type1喜欢歌单"
                 + censusReport
-            if !nativeFetchProbeSegment.isEmpty {
-                lastCollectionProbe += " \(nativeFetchProbeSegment)"
-            }
+            appendNativeFetchProbeSegmentOnce()
             throw QishuiError.server("未找到汽水音乐喜欢歌单")
         }
         // v70（任务一）：选中的喜欢单 id 原值存档，供取消
@@ -2699,10 +2738,9 @@ extension QishuiClient {
             lastCollectionProbe += " 收藏集条[\(lastMixedEntryKeys)]"
         }
         // v73：原生拉探针段拼尾（本轮真发过原生拉才有值；
-        // 无 Cookie / 未发时为空串、不拼）。
-        if !nativeFetchProbeSegment.isEmpty {
-            lastCollectionProbe += " \(nativeFetchProbeSegment)"
-        }
+        // 无 Cookie / 未发时为空串、不拼）。v81：改走幂等
+        // 拼尾，与 likedSongs 出口的 defer 收口不重复。
+        appendNativeFetchProbeSegmentOnce()
         return merged
     }
 
@@ -4189,28 +4227,41 @@ extension QishuiClient {
         if entity.isEmpty {
             entity = QishuiJSON.obj(media, "track_entity")
         }
-        guard !entity.isEmpty else { return nil }
-        var base = QishuiJSON.obj(entity, "base_info")
-        if QishuiJSON.str(base, "id").isEmpty {
-            // v40（ITEM Q4）：id 兜底补齐安卓 songFromEntry 的完整
-            // 链——base_info.id 空时依次退 media.media_id →
-            // entry.media_id → entry.id（此前只试 media.media_id，
-            // 前两步都空的条目被整首丢弃；注入值仍过 song(from:)
-            // 的数字 1–30 位校验，坏值成不了行）。
-            var mediaID = QishuiJSON.str(media, "media_id")
-            if mediaID.isEmpty { mediaID = QishuiJSON.str(entry, "media_id") }
-            if mediaID.isEmpty { mediaID = QishuiJSON.str(entry, "id") }
-            guard !mediaID.isEmpty else { return nil }
-            base["id"] = mediaID
-            var injected = entity
-            injected["base_info"] = base
-            return attachMediaID(
-                song(from: injected, wrappers: [entry, media]), entry: entry
-            )
+        if !entity.isEmpty {
+            var base = QishuiJSON.obj(entity, "base_info")
+            if QishuiJSON.str(base, "id").isEmpty {
+                // v40（ITEM Q4）：id 兜底补齐安卓 songFromEntry 的完整
+                // 链——base_info.id 空时依次退 media.media_id →
+                // entry.media_id → entry.id（此前只试 media.media_id，
+                // 前两步都空的条目被整首丢弃；注入值仍过 song(from:)
+                // 的数字 1–30 位校验，坏值成不了行）。
+                var mediaID = QishuiJSON.str(media, "media_id")
+                if mediaID.isEmpty { mediaID = QishuiJSON.str(entry, "media_id") }
+                if mediaID.isEmpty { mediaID = QishuiJSON.str(entry, "id") }
+                if !mediaID.isEmpty {
+                    base["id"] = mediaID
+                    var injected = entity
+                    injected["base_info"] = base
+                    if let hit = attachMediaID(
+                        song(from: injected, wrappers: [entry, media]),
+                        entry: entry) {
+                        return hit
+                    }
+                }
+            } else if let hit = attachMediaID(
+                song(from: entity, wrappers: [entry, media]), entry: entry) {
+                return hit
+            }
         }
-        return attachMediaID(
-            song(from: entity, wrappers: [entry, media]), entry: entry
-        )
+        // v81 最后一试：裸 entity 本身带 base_info 的形状
+        //（Mineradio mapQishuiMedia 的 base 链含 entity
+        // 本身兜底）——现有全部尝试失败后才走到这里。
+        let bareEntity = QishuiJSON.obj(entry, "entity")
+        if !bareEntity.isEmpty,
+           let song = song(from: bareEntity, wrappers: [entry]) {
+            return attachMediaID(song, entry: entry)
+        }
+        return nil
     }
 
     struct QishuiPlaylist {
