@@ -495,6 +495,18 @@ final class LoginService: NSObject, ObservableObject {
                 if Task.isCancelled { return }
                 await self.qishuiLoginFlow()
             }
+        case .kugou:
+            // v83（一期）：酷狗只有官网登录页收割一条路线
+            // （kugouAcceptWebLoginCookies）——与网易同款待命：
+            // 不生成二维码、不跑流程，状态落 idle。
+            pollTask = Task {
+                await previous?.value
+                if Task.isCancelled { return }
+                await MainActor.run {
+                    self.state = .idle
+                    self.statusDetail = nil
+                }
+            }
         }
     }
 
@@ -1477,6 +1489,81 @@ final class LoginService: NSObject, ObservableObject {
             accountID: uin,
             credential: credential
         )
+        return true
+    }
+
+    // MARK: - 酷狗：官网登录页收割（v83，移植设计 B.1.1）
+
+    /// v83：酷狗官网收割的落盘入口（KugouWebLoginView 调用）。
+    /// 校验口径照 Mineradio acceptOfficialLoginCookie 的酷狗
+    /// 路：本地门（extractKugouAuth.loggedIn）+ 资料组装
+    /// （昵称自复合 cookie 的 NickName 解码）——Mineradio 对
+    /// 酷狗本就不做在线校验请求，一期不另加网关探活（歌单
+    /// 口探活属二期收藏面）。未达登录级绝不落盘。
+    /// 分级落盘（设计 B.2）：
+    /// - 播放级（userid + token）：完整会话，state 变
+    ///   .success；
+    /// - 仅登录级（半登录）：同样落盘并标 partial——移动 /
+    ///   Web 两路取址不依赖 token，半登录仍可搜可播免费
+    ///   歌，statusDetail 注明收藏同步需完整登录；
+    /// - 防降级覆盖：已有会话带 token 而新收割无 token →
+    ///   不覆盖、回 false（不拿半登录盖掉完整会话）。
+    /// mid 落盘规则：旧会话 kugouMid 优先 → 收割 kg_mid →
+    /// 新生成 MD5(UUID)；已有值永不重掷（签名 key 与 mid
+    /// 绑死）。token 轮换时同步刷新直存字段 kugouToken。
+    func kugouAcceptWebLoginCookies(
+        _ harvested: [String: String]
+    ) async -> Bool {
+        let credential = KugouClient.cookieHeader(from: harvested)
+        let auth = KugouClient.extractAuth(cookieHeader: credential)
+        guard auth.loggedIn, !auth.userid.isEmpty,
+              auth.userid != "0" else {
+            return false
+        }
+        let old = sessionStore.session(for: .kugou)
+        if let oldToken = old?.kugouToken, !oldToken.isEmpty,
+           auth.token.isEmpty {
+            // 防降级：完整会话在册，半登录收割不覆盖。
+            await MainActor.run {
+                self.statusDetail =
+                    "已有完整登录在册，本次半登录（没拿到播放授权）没有覆盖它。"
+            }
+            return false
+        }
+        // 已提交到这条路：停掉可能在跑的旧任务，免得它随后
+        // 把状态覆盖掉（neteaseAccept / qqAccept 同款）。
+        let previous = pollTask
+        pollTask = nil
+        previous?.cancel()
+        await previous?.value
+        if Task.isCancelled { return false }
+        self.source = .kugou
+        let mid: String
+        if let oldMid = old?.kugouMid, !oldMid.isEmpty {
+            mid = oldMid
+        } else if !auth.mid.isEmpty {
+            mid = auth.mid
+        } else {
+            mid = KugouClient.md5Hex(UUID().uuidString)
+        }
+        var session = MusicSession(
+            source: .kugou, accountID: auth.userid, server: nil,
+            provider: "kugouweb", revision: 0,
+            credential: credential.isEmpty ? nil : credential,
+            expiresAt: nil,
+            displayName: auth.nickname.isEmpty ? nil : auth.nickname
+        )
+        session.kugouToken = auth.token.isEmpty ? nil : auth.token
+        session.kugouMid = mid
+        session.kugouDfid = auth.dfid
+        sessionStore.save(session)
+        let partial = !auth.playbackReady
+        await MainActor.run {
+            self.state = .success
+            self.statusDetail = partial
+                ? "酷狗已按半登录保存：可以搜索、播放免费歌曲；收藏同步需要完整登录（拿到播放授权），请稍后再打开登录页补全。"
+                : nil
+        }
         return true
     }
 
