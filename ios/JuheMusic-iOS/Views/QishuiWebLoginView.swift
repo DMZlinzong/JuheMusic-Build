@@ -8,7 +8,9 @@ import WebKit
 /// 发现会话键后整批交给 QishuiClient 当场验证
 /// （acceptWebLoginCookies：拿候选 Cookie 真发一发原生拉，
 /// 信封 err==0 才保存），验证通才关页。v75 起注入两段
-/// 辅助 JS（改写 viewport 允许缩放、自动点开登录弹窗），
+/// 辅助 JS（改写 viewport 允许缩放、自动点开登录弹窗）；
+/// v76 起登录弹窗开着时用 WKWebView.pageZoom 把整页缩
+/// 放到刚好装下（竖屏 1000px 定宽弹窗的永久修法）。
 /// 但不读表单、不接触用户输入的手机号/密码/验证码——
 /// 凭证只以 cookie 形式出现。数据存储用
 /// WKWebsiteDataStore.default()（持久化），与系统 Safari
@@ -77,10 +79,19 @@ struct QishuiWebLoginView: View {
                     try? await Task.sleep(nanoseconds: 2_500_000_000)
                     if Task.isCancelled { return }
                     await check(manual: false)
+                    // v76：同一拍贴合——弹窗开着缩到装下，
+                    // 弹窗不在（已登录/关闭）恢复 1.0；放
+                    // handedOff 判断之前，保证成功关页这拍
+                    // 也把脏 pageZoom 清掉。
+                    await store.fitZoom()
                     if handedOff { return }
                     await autoOpenLoginIfNeeded()
                 }
             }
+            // v76：离页必复位（取消/下滑关闭/登录成功均走
+            // 这里；本 Store 的 webView 单例复用，脏缩放
+            // 绝不能带到下次打开）。
+            .onDisappear { store.resetZoom() }
         }
     }
 
@@ -197,7 +208,7 @@ final class QishuiWebViewStore: ObservableObject {
 
     /// evaluateJavaScript 的 async 包装：取 String 结果，
     /// 出错 / 非 String 一律回 ""。
-    private func evaluateString(_ js: String) async -> String {
+    func evaluateJS(_ js: String) async -> String {
         guard let webView else { return "" }
         let value: Any? = await withCheckedContinuation { continuation in
             webView.evaluateJavaScript(js) { result, _ in
@@ -210,14 +221,52 @@ final class QishuiWebViewStore: ObservableObject {
     /// v75：注入 viewport 改写（轮询/手动兜底用；
     /// 主注入点在 Coordinator 的 didFinish）。
     func applyViewportFix() async {
-        _ = await evaluateString(Self.viewportFixJS)
+        _ = await evaluateJS(Self.viewportFixJS)
     }
 
     /// v75：试着点开登录弹窗，回 "clicked" / "already" /
     /// "notfound"（失败与空结果按 "notfound" 处理）。
     func tryOpenLogin() async -> String {
-        let r = await evaluateString(Self.openLoginJS)
+        let r = await evaluateJS(Self.openLoginJS)
         return r.isEmpty ? "notfound" : r
+    }
+
+    /// v76：登录弹窗开着时把整页缩放到刚好装下（pageZoom 不受
+    /// 页面 user-scalable=no 限制）；弹窗不在时恢复 1.0。
+    func fitZoom() async {
+        guard let webView else { return }
+        let js = """
+        (function(){
+          var w = Math.max(document.documentElement ? document.documentElement.scrollWidth : 0,
+                           document.body ? document.body.scrollWidth : 0);
+          var dialog = false;
+          var all = document.querySelectorAll('div,span,a,button,input');
+          for (var i = 0; i < all.length; i++) {
+            var e = all[i];
+            var r = e.getBoundingClientRect();
+            var t = e.innerText || e.value || '';
+            if (r.width > 0 && r.height > 0 && (t.indexOf('获取验证码') >= 0 || t.indexOf('验证码登录') >= 0)) { dialog = true; break; }
+          }
+          return JSON.stringify({w: w, dialog: dialog});
+        })()
+        """
+        let raw = await evaluateJS(js)
+        guard let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let w = obj["w"] as? CGFloat, w > 0,
+              let dialog = obj["dialog"] as? Bool else { return }
+        let target: CGFloat = dialog ? min(1, webView.bounds.width / w) : 1
+        // 变化够大才重设，防抖动；下限 0.25 保底。
+        if abs(webView.pageZoom - target) > 0.02 {
+            webView.pageZoom = max(0.25, target)
+        }
+    }
+
+    /// v76：离页复位——把 pageZoom 还回 1.0（同步，主线
+    /// 程调用；onDisappear / 取消 / 成功关页均经此）。
+    func resetZoom() {
+        guard let webView, webView.pageZoom != 1 else { return }
+        webView.pageZoom = 1
     }
 
     func readSessionCookies() async -> [String: String] {
