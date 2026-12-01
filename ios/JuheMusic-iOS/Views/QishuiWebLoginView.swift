@@ -1,8 +1,8 @@
 import SwiftUI
 import WebKit
 
-/// v74：汽水官网页登录——内嵌汽水官方合作平台页
-/// （music.douyin.com），用户在网页里用官方自己的流程
+/// v77：汽水网页登录——内嵌抖音官网（www.douyin.com），
+/// 用户在网页里用官方自己的流程
 /// （验证码 / 密码 / 抖音扫码）完成登录；本页只做一件事：
 /// 从 WKWebView 的 httpCookieStore 里读登录结果 cookie，
 /// 发现会话键后整批交给 QishuiClient 当场验证
@@ -39,7 +39,7 @@ struct QishuiWebLoginView: View {
                     .ignoresSafeArea(edges: .bottom)
                 Divider()
                 VStack(spacing: 8) {
-                    Text("页面打开后会自动帮你弹登录框；没弹出来就点『打开登录弹窗』。也可以双指捏合缩小页面，点右上角『登录/注册』。登录（验证码 / 密码 / 抖音扫码）都在官方弹窗里完成，App 不会接触你输入的内容。登录成功后点『完成登录 / 检测』，App 会当场验证并接上你的账号。")
+                    Text("页面打开后会自动帮你弹登录框；没弹出来就点『打开登录弹窗』。也可以双指捏合缩小页面，点右上角『登录』。登录（抖音 App 扫码 / 验证码 / 密码）都在抖音官方弹窗里完成，App 不会接触你输入的内容。登录成功后点『完成登录 / 检测』，App 会当场验证并接上你的汽水账号。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -61,7 +61,7 @@ struct QishuiWebLoginView: View {
                 }
                 .padding()
             }
-            .navigationTitle("汽水官网登录")
+            .navigationTitle("抖音官网登录")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -308,7 +308,7 @@ private struct QishuiWebView: UIViewRepresentable {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
             "AppleWebKit/605.1.15 (KHTML, like Gecko) " +
             "Version/17.4 Safari/605.1.15"
-        if let url = URL(string: "https://music.douyin.com/") {
+        if let url = URL(string: "https://www.douyin.com/") {
             webView.load(URLRequest(url: url))
         }
         store.webView = webView
