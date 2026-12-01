@@ -782,14 +782,14 @@ final class QishuiClient: ObservableObject {
 
     /// v74：官网页登录（QishuiWebLoginView 内嵌
     /// music.douyin.com 官方页）收割到的候选 Cookie 验证
-    /// 保存——字典拼串后先拿候选真发一发原生拉，只判信
-    /// 封（2xx + 可解析 + 顶层/data 层 error_code /
-    /// err_no / status_code 全 0，与 nativeLikedSongs 的
-    /// 业务 err 判读同口径；不要求拉到 ≥1 首，空喜欢集
-    /// 的真账号也算认）。验证通才调 savePassportCookie
-    /// 落 Keychain 同键并记探针「网页登录[验证通]」；
-    /// 未通只记「网页登录[未认]」——已存的 passport
-    /// Cookie 一概不覆盖。空串/无会话键直接 false。
+    /// 保存——字典拼串存全罐，验证时按 v79 Web 形态
+    /// （只摘 sessionid 一枚发）真发一发 GET /luna/pc/me
+    /// 只判信封（2xx + 可解析 + 顶层/data 层 status_
+    /// code / error_code 全 0，照 Mineradio 的验证口
+    /// 径）。验证通才调 savePassportCookie 落 Keychain
+    /// 同键并记探针「网页登录[验证通]」；未通只记「网
+    /// 页登录[未认]」——已存的 passport Cookie 一概不
+    /// 覆盖。空串/无会话键直接 false。
     func acceptWebLoginCookies(
         _ cookies: [String: String]
     ) async -> Bool {
@@ -809,39 +809,47 @@ final class QishuiClient: ObservableObject {
         return ok
     }
 
-    /// v74：候选 Cookie 信封验证——与 nativeLikedSongs
-    /// 同一发原生拉请求（同 URL 构造、同 LunaPC 头），
-    /// 只判信封不取歌：网络失败 / 非 2xx / 不可解析 /
-    /// 任一业务 err 非 0 均为未认。
+    /// v79：候选 Cookie 信封验证——改 Mineradio 的验
+    /// 证口（GET /luna/pc/me + Web 形态：只发
+    /// sessionid 一枚、四项 web 参数、Electron UA）；
+    /// 读双主机（api5-lq 先、api 退后）：网络失败 /
+    /// 非 2xx / 不可解析 / 信封非 0 先退下一主机，两
+    /// 主机都未通才算未认。只判信封不取歌。
     private func nativeEnvelopeValid(cookie: String) async -> Bool {
-        guard let url = nativePCURL(
-            path: "/luna/pc/me/collection/mixed") else {
+        guard let cookieHeader =
+                Self.nativeSessionCookieHeader(from: cookie) else {
             return false
         }
-        let data: Data
-        let response: HTTPURLResponse
-        do {
-            (data, response) = try await passportRawRequest(
-                url: url, method: "GET",
-                headers: [
-                    "User-Agent": "LunaPC/3.5.2(412998333)",
-                    "Cookie": cookie,
-                ])
-        } catch {
-            return false
+        for host in Self.nativeReadHosts {
+            guard let url = nativeWebURL(
+                host: host, path: "/luna/pc/me") else {
+                continue
+            }
+            let data: Data
+            let response: HTTPURLResponse
+            do {
+                (data, response) = try await passportRawRequest(
+                    url: url, method: "GET",
+                    headers: Self.nativeWebHeaders(
+                        cookieHeader: cookieHeader, isPost: false))
+            } catch {
+                continue
+            }
+            guard (200..<300).contains(response.statusCode),
+                  let root = QishuiJSON.parse(data) else {
+                continue
+            }
+            let dataDict = QishuiJSON.obj(root, "data")
+            var envelopeOK = true
+            for key in ["status_code", "error_code"] {
+                let code = QishuiJSON.num(root, key) != 0
+                    ? QishuiJSON.num(root, key)
+                    : QishuiJSON.num(dataDict, key)
+                if code != 0 { envelopeOK = false }
+            }
+            if envelopeOK { return true }
         }
-        guard (200..<300).contains(response.statusCode),
-              let root = QishuiJSON.parse(data) else {
-            return false
-        }
-        let dataDict = QishuiJSON.obj(root, "data")
-        for key in ["error_code", "err_no", "status_code"] {
-            let code = QishuiJSON.num(root, key) != 0
-                ? QishuiJSON.num(root, key)
-                : QishuiJSON.num(dataDict, key)
-            if code != 0 { return false }
-        }
-        return true
+        return false
     }
 
     /// v74：网页登录验证结果记进粘性收藏探针尾（随
@@ -1140,46 +1148,114 @@ final class QishuiClient: ObservableObject {
         return .waiting(desc.isEmpty ? "等待扫码…" : desc)
     }
 
-    /// v72：原生面删除裸请求（api.qishui.com，不走开放
-    /// 面 platform 信封）：pcQuery 照 ly constants.pcQuery
-    /// 逐项（device_id/iid/fp 换本机值）、LunaPC UA、只带
-    /// passport Cookie，body 只有 media（无 scene，照
-    /// unlikeTrack）。回包 JSON 解析成功即返回顶层对象
-    /// （业务 err 不在此判——接力探针记 err、复查定成
-    /// 败）；非 2xx / 解析失败照 http() 取证口径：先写
-    /// lastRawPeek 留原话，再抛。
+    // MARK: - v79 原生 Web 形态请求构造（Mineradio 定案形态，四路共用）
+
+    /// 官方 PC 客户端 Electron UA（Mineradio
+    /// qishuiWebHeaders 逐字）。
+    private static let nativeWebUA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) SodaMusic/3.1.0 Chrome/136.0.7103.59 Electron/36.4.0-rs.22.release.main.1 TTElectron/36.4.0-rs.22.release.main.1 Safari/537.36"
+
+    /// 读主机序：api5-lq 先、api 退后（Mineradio
+    /// QISHUI_WEB_API_BASES）；写只用 api.qishui.com。
+    private static let nativeReadHosts =
+        ["api5-lq.qishui.com", "api.qishui.com"]
+    private static let nativeWriteHost = "api.qishui.com"
+
+    /// 从存量 Cookie 串（全罐）里摘 sessionid 的值
+    /// （缺失则 sessionid_ss），拼 Mineradio 的单枚
+    /// Cookie 头 `sessionid=<值>;`——存全罐、发只摘
+    /// 这一枚（发全罐会触发风控，其代码注释明示）。
+    /// 摘不到返回 nil（该原生调用按无凭证失败）。
+    private static func nativeSessionCookieHeader(
+        from jar: String
+    ) -> String? {
+        for key in ["sessionid", "sessionid_ss"] {
+            let pattern = "(?:^|;\\s*)\(key)=([^;]+)"
+            guard let regex = try? NSRegularExpression(
+                pattern: pattern) else { continue }
+            let range = NSRange(jar.startIndex..., in: jar)
+            guard let match = regex.firstMatch(
+                    in: jar, range: range),
+                  let valueRange = Range(
+                    match.range(at: 1), in: jar) else {
+                continue
+            }
+            let value = String(jar[valueRange])
+                .trimmingCharacters(in: .whitespaces)
+            if !value.isEmpty {
+                return "sessionid=\(value);"
+            }
+        }
+        return nil
+    }
+
+    /// Web 形态 URL：query 恰四项（aid / app_name /
+    /// device_platform=web / channel=pc_web，照
+    /// Mineradio qishuiWebCommonParams）+ 端点附加
+    /// 项。绝不带 device_id / iid / fp——music.
+    /// douyin.com 的 web sessionid 配 windows 参数
+    /// 必被拒（ERR_REQUEST_FORBIDDEN，Mineradio
+    /// 代码警告）。
+    private func nativeWebURL(
+        host: String, path: String,
+        extra: [(String, String)] = []
+    ) -> URL? {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = host
+        components.path = path
+        var items = [
+            URLQueryItem(name: "aid", value: "386088"),
+            URLQueryItem(name: "app_name", value: "luna_pc"),
+            URLQueryItem(name: "device_platform", value: "web"),
+            URLQueryItem(name: "channel", value: "pc_web"),
+        ]
+        for (name, value) in extra {
+            items.append(URLQueryItem(name: name, value: value))
+        }
+        components.queryItems = items
+        return components.url
+    }
+
+    /// Web 形态请求头：sessionid 一枚 + Electron UA +
+    /// Accept / Content-Type；POST 另加 Referer
+    /// https://www.qishui.com/（Mineradio
+    /// qishuiWebHeaders 逐项）。luna/pc 全程无签名头。
+    private static func nativeWebHeaders(
+        cookieHeader: String, isPost: Bool
+    ) -> [String: String] {
+        var headers: [String: String] = [
+            "User-Agent": nativeWebUA,
+            "Accept": "application/json,text/plain,*/*",
+            "Content-Type": "application/json; charset=utf-8",
+            "Cookie": cookieHeader,
+        ]
+        if isPost {
+            headers["Referer"] = "https://www.qishui.com/"
+        }
+        return headers
+    }
+
+    /// v79：原生面删除裸请求（api.qishui.com，不走开放
+    /// 面 platform 信封）：改 Mineradio 的 Web 形态
+    /// （四项 web 参数 + 只发 sessionid 一枚 +
+    /// Electron UA + POST Referer），body 只有 media
+    /// （无 scene，沿用现行）。回包 JSON 解析成功即返
+    /// 回顶层对象（业务 err 不在此判——接力探针记
+    /// err、复查定成败）；非 2xx / 解析失败照 http()
+    /// 取证口径：先写 lastRawPeek 留原话，再抛。摘不
+    /// 到 sessionid 按无凭证抛错（调用方记回抛错）。
     func nativeDeleteRequest(
         id: String, cookie: String
     ) async throws -> [String: Any] {
-        var components = URLComponents()
-        components.scheme = "https"
-        components.host = "api.qishui.com"
-        components.path = "/luna/pc/me/collection/media/delete"
-        let device = passportDeviceID
-        components.queryItems = [
-            URLQueryItem(name: "aid", value: "386088"),
-            URLQueryItem(name: "app_name", value: "luna_pc"),
-            URLQueryItem(name: "region", value: "cn"),
-            URLQueryItem(name: "geo_region", value: "cn"),
-            URLQueryItem(name: "os_region", value: "cn"),
-            URLQueryItem(name: "sim_region", value: ""),
-            URLQueryItem(name: "device_id", value: device),
-            URLQueryItem(name: "cdid", value: ""),
-            URLQueryItem(name: "iid", value: passportInstallID),
-            URLQueryItem(name: "version_name", value: "3.5.2"),
-            URLQueryItem(name: "version_code", value: "30050200"),
-            URLQueryItem(name: "channel", value: "official"),
-            URLQueryItem(name: "build_mode", value: "master"),
-            URLQueryItem(name: "network_carrier", value: ""),
-            URLQueryItem(name: "ac", value: "wifi"),
-            URLQueryItem(name: "tz_name", value: "Asia/Shanghai"),
-            URLQueryItem(name: "resolution", value: ""),
-            URLQueryItem(name: "device_platform", value: "windows"),
-            URLQueryItem(name: "device_type", value: "Windows"),
-            URLQueryItem(name: "os_version", value: "Windows 10"),
-            URLQueryItem(name: "fp", value: device),
-        ]
-        guard let url = components.url else {
+        guard let cookieHeader =
+                Self.nativeSessionCookieHeader(from: cookie) else {
+            throw QishuiError.server(
+                "汽水原生登录凭证缺 sessionid")
+        }
+        guard let url = nativeWebURL(
+            host: Self.nativeWriteHost,
+            path: "/luna/pc/me/collection/media/delete") else {
             throw QishuiError.server("汽水音乐请求地址构造失败")
         }
         let body: [String: Any] = [
@@ -1187,11 +1263,8 @@ final class QishuiClient: ObservableObject {
         ]
         let (data, response) = try await passportRawRequest(
             url: url, method: "POST",
-            headers: [
-                "User-Agent": "LunaPC/3.5.2(412998333)",
-                "Content-Type": "application/json; charset=utf-8",
-                "Cookie": cookie,
-            ],
+            headers: Self.nativeWebHeaders(
+                cookieHeader: cookieHeader, isPost: true),
             body: try? JSONSerialization.data(withJSONObject: body))
         guard (200..<300).contains(response.statusCode) else {
             Self.lastRawPeek = Self.rawPeekSummary(
@@ -1207,52 +1280,24 @@ final class QishuiClient: ObservableObject {
         return json
     }
 
-    /// v73：原生面 URL 构造（拉列表 / 收藏 add 共用）：
-    /// pcQuery 与 nativeDeleteRequest 逐项同（21 项、
-    /// device_id/iid/fp 换本机值）。取消路仍走它自己的
-    /// v72 构造，本函数不碰。
-    private func nativePCURL(path: String) -> URL? {
-        var components = URLComponents()
-        components.scheme = "https"
-        components.host = "api.qishui.com"
-        components.path = path
-        let device = passportDeviceID
-        components.queryItems = [
-            URLQueryItem(name: "aid", value: "386088"),
-            URLQueryItem(name: "app_name", value: "luna_pc"),
-            URLQueryItem(name: "region", value: "cn"),
-            URLQueryItem(name: "geo_region", value: "cn"),
-            URLQueryItem(name: "os_region", value: "cn"),
-            URLQueryItem(name: "sim_region", value: ""),
-            URLQueryItem(name: "device_id", value: device),
-            URLQueryItem(name: "cdid", value: ""),
-            URLQueryItem(name: "iid", value: passportInstallID),
-            URLQueryItem(name: "version_name", value: "3.5.2"),
-            URLQueryItem(name: "version_code", value: "30050200"),
-            URLQueryItem(name: "channel", value: "official"),
-            URLQueryItem(name: "build_mode", value: "master"),
-            URLQueryItem(name: "network_carrier", value: ""),
-            URLQueryItem(name: "ac", value: "wifi"),
-            URLQueryItem(name: "tz_name", value: "Asia/Shanghai"),
-            URLQueryItem(name: "resolution", value: ""),
-            URLQueryItem(name: "device_platform", value: "windows"),
-            URLQueryItem(name: "device_type", value: "Windows"),
-            URLQueryItem(name: "os_version", value: "Windows 10"),
-            URLQueryItem(name: "fp", value: device),
-        ]
-        return components.url
-    }
-
-    /// v73：原生面收藏 add 裸请求（POST /luna/pc/me/
-    /// collection/media，body {scene:"", media:[…]}，照
-    /// ly likeTrack）：取证口径与 nativeDeleteRequest
+    /// v79：原生面收藏 add 裸请求（POST /luna/pc/me/
+    /// collection/media，body {scene:"", media:[…]}
+    /// 沿用现行）：改 Mineradio 的 Web 形态（四项 web
+    /// 参数 + 只发 sessionid 一枚 + Electron UA +
+    /// POST Referer）；取证口径与 nativeDeleteRequest
     /// 同——非 2xx / 解析失败先写 lastRawPeek 再抛；业
     /// 务 err 不在此判（调用方读 collectErrText 记账、
-    /// 定回落）。
+    /// 定回落）。摘不到 sessionid 按无凭证抛错。
     func nativeAddRequest(
         id: String, cookie: String
     ) async throws -> [String: Any] {
-        guard let url = nativePCURL(
+        guard let cookieHeader =
+                Self.nativeSessionCookieHeader(from: cookie) else {
+            throw QishuiError.server(
+                "汽水原生登录凭证缺 sessionid")
+        }
+        guard let url = nativeWebURL(
+            host: Self.nativeWriteHost,
             path: "/luna/pc/me/collection/media") else {
             throw QishuiError.server("汽水音乐请求地址构造失败")
         }
@@ -1262,11 +1307,8 @@ final class QishuiClient: ObservableObject {
         ]
         let (data, response) = try await passportRawRequest(
             url: url, method: "POST",
-            headers: [
-                "User-Agent": "LunaPC/3.5.2(412998333)",
-                "Content-Type": "application/json; charset=utf-8",
-                "Cookie": cookie,
-            ],
+            headers: Self.nativeWebHeaders(
+                cookieHeader: cookieHeader, isPost: true),
             body: try? JSONSerialization.data(withJSONObject: body))
         guard (200..<300).contains(response.statusCode) else {
             Self.lastRawPeek = Self.rawPeekSummary(
@@ -1302,56 +1344,96 @@ final class QishuiClient: ObservableObject {
         }
     }
 
-    /// v73：原生面拉喜欢集（GET /luna/pc/me/collection/
-    /// mixed + pcQuery，LunaPC UA + passport Cookie）。
-    /// 防御式解析：顶层 / data 层先走 collectionEntriesAll
-    /// 结构化提取、全 0 再全树扫描找 track 实体，解析一
-    /// 律复用 appendTracks（条目级类型过滤 + 实体解析），
-    /// 末尾按 id 去重保序。≥1 首返回该集；失败 / 业务
-    /// err / 0 首返回 nil 并把本轮探针段记进
-    /// nativeFetchProbeSegment（回N / err码 / 原话前60字），
-    /// 由调用方回落开放面。
+    /// 原生拉单主机一发的结论：success = 信封 0 且
+    /// ≥1 首；definitive = 信封 0 但 0 首（空集是真答
+    /// 案，不换主机）；retryable = 网络错 / 非 2xx /
+    /// 不可解析 / 信封非 0（换下一主机再试）。probe
+    /// 为该发的探针段（原生拉[…] 现行格式）。
+    private enum NativeFetchAttempt {
+        case success([Song])
+        case definitive(probe: String)
+        case retryable(probe: String)
+    }
+
+    /// v79：原生面拉喜欢集（GET /luna/pc/me/
+    /// collection/mixed）：改 Mineradio 的 Web 形态
+    /// （四项 web 参数 + cursor/count=50 + 只发
+    /// sessionid 一枚 + Electron UA），读双主机
+    /// （api5-lq 先、网络错或信封非 0 退 api）。
+    /// 防御式解析与现行逐字同：顶层 / data 层先走
+    /// collectionEntriesAll 结构化提取、全 0 再全树
+    /// 扫描找 track 实体，解析一律复用 appendTracks
+    /// （条目级类型过滤 + 实体解析），末尾按 id 去重
+    /// 保序。≥1 首返回该集；失败 / 业务 err / 0 首
+    /// 返回 nil 并把本轮探针段记进 nativeFetchProbe-
+    /// Segment（回N / err码 / 原话前60字），由调用方
+    /// 回落开放面。摘不到 sessionid 按无凭证失败。
     func nativeLikedSongs(cookie: String) async -> [Song]? {
-        guard let url = nativePCURL(
-            path: "/luna/pc/me/collection/mixed") else {
-            nativeFetchProbeSegment = "原生拉[err地址]"
+        guard let cookieHeader =
+                Self.nativeSessionCookieHeader(from: cookie) else {
+            nativeFetchProbeSegment = "原生拉[err无凭证]"
             return nil
         }
+        var lastProbe = "原生拉[err地址]"
+        for host in Self.nativeReadHosts {
+            guard let url = nativeWebURL(
+                host: host,
+                path: "/luna/pc/me/collection/mixed",
+                extra: [("cursor", ""), ("count", "50")]) else {
+                continue
+            }
+            switch await nativeFetchAttempt(
+                url: url, cookieHeader: cookieHeader) {
+            case .success(let songs):
+                nativeFetchProbeSegment =
+                    "原生拉[回\(songs.count)]"
+                return songs
+            case .definitive(let probe):
+                nativeFetchProbeSegment = probe
+                return nil
+            case .retryable(let probe):
+                lastProbe = probe
+            }
+        }
+        nativeFetchProbeSegment = lastProbe
+        return nil
+    }
+
+    /// 原生拉单主机一发：请求 + 信封判读 + 防御解析
+    /// （与 v73–v78 的单发逻辑逐项同，只是结论改走
+    /// NativeFetchAttempt 供双主机回退编排）。
+    private func nativeFetchAttempt(
+        url: URL, cookieHeader: String
+    ) async -> NativeFetchAttempt {
         let data: Data
         let response: HTTPURLResponse
         do {
             (data, response) = try await passportRawRequest(
                 url: url, method: "GET",
-                headers: [
-                    "User-Agent": "LunaPC/3.5.2(412998333)",
-                    "Cookie": cookie,
-                ])
+                headers: Self.nativeWebHeaders(
+                    cookieHeader: cookieHeader, isPost: false))
         } catch {
-            nativeFetchProbeSegment = "原生拉[err网络]"
-            return nil
+            return .retryable(probe: "原生拉[err网络]")
         }
         guard (200..<300).contains(response.statusCode) else {
-            nativeFetchProbeSegment =
-                "原生拉[err\(response.statusCode)]"
-            return nil
+            return .retryable(
+                probe: "原生拉[err\(response.statusCode)]")
         }
         let rawHead = String(
             (String(data: data, encoding: .utf8) ?? "")
                 .prefix(60))
         guard let root = QishuiJSON.parse(data) else {
-            nativeFetchProbeSegment = "原生拉[原话\(rawHead)]"
-            return nil
+            return .retryable(probe: "原生拉[原话\(rawHead)]")
         }
         // 业务 err 防御判读：顶层 / data 层的 error_code /
-        // err_no / status_code 任一非 0 即按失败回落。
+        // err_no / status_code 任一非 0 即按失败换主机。
         let dataDict = QishuiJSON.obj(root, "data")
         for key in ["error_code", "err_no", "status_code"] {
             let code = QishuiJSON.num(root, key) != 0
                 ? QishuiJSON.num(root, key)
                 : QishuiJSON.num(dataDict, key)
             if code != 0 {
-                nativeFetchProbeSegment = "原生拉[err\(code)]"
-                return nil
+                return .retryable(probe: "原生拉[err\(code)]")
             }
         }
         var songs: [Song] = []
@@ -1376,11 +1458,9 @@ final class QishuiClient: ObservableObject {
             absorb(scanned)
         }
         guard !songs.isEmpty else {
-            nativeFetchProbeSegment = "原生拉[原话\(rawHead)]"
-            return nil
+            return .definitive(probe: "原生拉[原话\(rawHead)]")
         }
-        nativeFetchProbeSegment = "原生拉[回\(songs.count)]"
-        return songs
+        return .success(songs)
     }
 
     // MARK: 自检入口（登录流程开跑前调一次，结果留给诊断区）
