@@ -1,15 +1,19 @@
 import CryptoKit
 import Foundation
 
-/// 酷狗音乐（v83，第四音源，一期）：按移植设计 B（PORT-DESIGN-
-/// QQ-KUGOU.md）+ Mineradio 2.2.0 的 kugou-api.js 逐项复现。
+/// 酷狗音乐（v83，第四音源，一期；v89 二期补收藏全同步）：
+/// 按移植设计 B（PORT-DESIGN-QQ-KUGOU.md）+ Mineradio
+/// 2.2.0 的 kugou-api.js 逐项复现。
 /// 登录 = 官网登录页收割（KugouWebLoginView 在 www.kugou.com
 /// 官方页里完成登录后收割 cookie，LoginService 落盘）；本类
 /// 负责 cookie 解析（extractKugouAuth）、搜索（无签名）、
 /// 取址三路（H5 网关签名路 + 移动老口 + Web 口，均 Mineradio
 /// 原形状）、歌词（krcs 无授权口）。
-/// 收藏全同步（喜欢单全套）是二期，本类一期不建相应方法；
-/// 取址第 4 路安卓网关是三期，安卓盐常量先在常量区收纳。
+/// v89（二期）：喜欢单全套——认领喜欢单（get_all_list 三级
+/// 认领）、分页拉全（get_list_all_file，addtime → 真实收藏
+/// 时间）、加/删收藏（add_song / delete_songs + fileid 查找，
+/// 写后复查判成败）、喜欢指纹（认领单计数）。取址第 4 路
+/// 安卓网关是三期，安卓盐常量先在常量区收纳。
 ///
 /// 偏离 Mineradio 的传输层适配（V83-NOTES 已记）：搜索与
 /// 移动取址端点 Mineradio 用 http，本 App 无 ATS 例外、
@@ -64,7 +68,41 @@ struct KugouAuth {
 final class KugouClient {
     static let shared = KugouClient()
 
-    private init() {}
+    /// v89（二期）：收藏 / 取消收藏探针（同汽水口径：粘性、
+    /// 赋值同步落盘、init 读回）——认领到哪张单、写发成没
+    /// 成、复查在不在，全记在这里，MusicSourceAPI 拼进
+    /// 「酷狗 我喜欢」诊断行尾，设备截图可核。
+    private(set) var lastCollectionProbe: String = "" {
+        didSet {
+            UserDefaults.standard.set(
+                lastCollectionProbe,
+                forKey: Self.lastCollectionProbeDefaultsKey)
+        }
+    }
+    var lastUncollectProbe: String = "" {
+        didSet {
+            UserDefaults.standard.set(
+                lastUncollectProbe,
+                forKey: Self.lastUncollectProbeDefaultsKey)
+        }
+    }
+    private static let lastCollectionProbeDefaultsKey =
+        "juhe.kugou.lastCollectionProbe"
+    private static let lastUncollectProbeDefaultsKey =
+        "juhe.kugou.lastUncollectProbe"
+
+    /// v89（二期）：hash（小写）→ fileid 缓存——喜欢单全量
+    /// 拉取与 fileid 扫描时顺手填，删收藏时优先命中（同
+    /// Mineradio kugouLikeFileIdByHash）；加/删成功后按
+    /// Mineradio 口径摘除该 hash（fileid 会变/失效）。
+    private var fileIdByHash: [String: String] = [:]
+
+    private init() {
+        lastCollectionProbe = UserDefaults.standard.string(
+            forKey: Self.lastCollectionProbeDefaultsKey) ?? ""
+        lastUncollectProbe = UserDefaults.standard.string(
+            forKey: Self.lastUncollectProbeDefaultsKey) ?? ""
+    }
 
     // MARK: - 常量区（签名细节单点收纳，盐轮换时只改这里，B.4）
 
@@ -342,6 +380,43 @@ final class KugouClient {
     ) async throws -> [String: Any] {
         var request = URLRequest(url: url)
         request.timeoutInterval = 12
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        let data: Data
+        do {
+            let (raw, response) = try await URLSession.shared
+                .data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode) else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+                throw KugouError.network("酷狗请求失败（HTTP \(code)）")
+            }
+            data = raw
+        } catch let error as KugouError {
+            throw error
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            throw KugouError.network(
+                "酷狗请求失败：\(error.localizedDescription)")
+        }
+        guard let json = try? JSONSerialization
+                .jsonObject(with: data) as? [String: Any] else {
+            throw KugouError.invalidResponse
+        }
+        return json
+    }
+
+    /// v89（二期）：POST JSON 版（收藏网关专用）——与 GET 版
+    /// 同口径（12 秒超时、非 2xx / 解析失败抛 KugouError）；
+    /// body 是调用方拼好的有序 JSON 串，逐字节即签名串。
+    private func requestJSONPost(
+        url: URL, headers: [String: String], body: String
+    ) async throws -> [String: Any] {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+        request.httpMethod = "POST"
+        request.httpBody = body.data(using: .utf8)
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
@@ -876,5 +951,634 @@ final class KugouClient {
             if decoded.contains("[") || hasCJK { return decoded }
         }
         return raw
+    }
+
+    // MARK: - 收藏全同步（v89 二期，B.1.4；喜欢 = 一张特殊歌单）
+
+    /// 认领结果：写错单是设计点名的风险，认领到的单 id /
+    /// 单名 / 服务端报告总数都要能进诊断让用户核对。
+    struct FavoriteListClaim {
+        var listId: String
+        var name: String
+        /// get_all_list 里该单条目自报的歌曲数（count 系字段）。
+        var total: Int
+    }
+
+    /// 有序 JSON 渲染——收藏网关的 body 串既是请求体又是
+    /// 签名输入（signature 把 body 串拼在参数后），必须逐字
+    /// 节一致：键序照 Mineradio 的对象字面量插入序写死，
+    /// 不走字典序列化（键序不定）。
+    private static func jsonEscape(_ text: String) -> String {
+        var out = ""
+        for scalar in text.unicodeScalars {
+            switch scalar {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            default:
+                if scalar.value < 0x20 {
+                    out += String(format: "\\u%04x", scalar.value)
+                } else {
+                    out.unicodeScalars.append(scalar)
+                }
+            }
+        }
+        return out
+    }
+
+    private static func jsonString(_ text: String) -> String {
+        "\"\(jsonEscape(text))\""
+    }
+
+    /// 键值对（值已是渲染好的 JSON 片段）→ JSON 对象串。
+    private static func jsonObject(
+        _ pairs: [(String, String)]
+    ) -> String {
+        "{"
+            + pairs.map { "\(jsonString($0.0)):\($0.1)" }
+                .joined(separator: ",")
+            + "}"
+    }
+
+    /// 数字形态优先的 id 片段（Mineradio `Number(x) || x`
+    /// 口径：纯数字串按数字发、否则按字符串发）。
+    private static func jsonID(_ raw: String) -> String {
+        Int64(raw) != nil ? raw : jsonString(raw)
+    }
+
+    /// H5 网关请求（kugouH5GatewayRequest 移植）：公共参数
+    /// + 业务参数算 signature（body 串拼尾），全部参数进
+    /// URL query、body 以 JSON 文本发；x-router 指
+    /// cloudlist；回包 status == 0 按失败抛（带服务端原话）。
+    private func h5GatewayRequest(
+        path: String, extraParams: [String: String],
+        bodyPairs: [(String, String)], auth: KugouAuth
+    ) async throws -> [String: Any] {
+        guard auth.playbackReady else {
+            throw KugouError.authRequired("酷狗收藏同步需完整登录")
+        }
+        let bodyText = Self.jsonObject(bodyPairs)
+        var params = Self.buildH5Params(auth: auth, extra: extraParams)
+        params["signature"] = Self.signatureH5Params(
+            params, bodyJSON: bodyText)
+        guard let url = Self.makeURL(
+            Self.gatewayBase + path,
+            query: params.keys.sorted().map { ($0, params[$0] ?? "") })
+        else { throw KugouError.invalidResponse }
+        var headers = Self.baseHeaders(auth: auth)
+        headers["User-Agent"] = Self.h5UA
+        headers["x-router"] = "cloudlist.service.kugou.com"
+        headers["Content-Type"] = "application/json"
+        let json = try await requestJSONPost(
+            url: url, headers: headers, body: bodyText)
+        if json["status"] != nil, QishuiJSON.num(json, "status") == 0 {
+            let message = Self.firstText(json, ["error", "msg", "message"])
+            throw KugouError.network(
+                message.isEmpty ? "酷狗网关返回失败" : message)
+        }
+        return json
+    }
+
+    /// extractKugouGatewayPlaylistLists 移植：data.info 是
+    /// 数组直接用；否则 collect/love/self/list 四摊 + 顶层
+    /// list 依次合并。
+    static func extractGatewayLists(
+        _ json: [String: Any]
+    ) -> [[String: Any]] {
+        let data = (json["data"] as? [String: Any]) ?? json
+        if let info = data["info"] as? [[String: Any]] { return info }
+        let info = (data["info"] as? [String: Any]) ?? data
+        var out: [[String: Any]] = []
+        for key in ["collect", "love", "self", "list"] {
+            if let bucket = info[key] as? [[String: Any]] {
+                out += bucket
+            }
+        }
+        if let list = data["list"] as? [[String: Any]] { out += list }
+        return out
+    }
+
+    /// parseKugouListId 移植：纯数字原样；collection_… 取
+    /// 第 4 段（下标 3）；正则兜底同 Mineradio。
+    static func parseListId(_ raw: String) -> String {
+        let id = raw.trimmingCharacters(in: .whitespaces)
+        if id.isEmpty { return "" }
+        if id.allSatisfy({ $0 >= "0" && $0 <= "9" }) { return id }
+        if id.hasPrefix("collection_") {
+            let parts = id.split(separator: "_")
+            if parts.count >= 5, !parts[3].isEmpty {
+                return String(parts[3])
+            }
+        }
+        if let regex = try? NSRegularExpression(
+                pattern: "collection_\\d+_\\d+_(\\d+)_\\d+"),
+           let match = regex.firstMatch(
+                in: id, range: NSRange(id.startIndex..., in: id)),
+           let range = Range(match.range(at: 1), in: id) {
+            return String(id[range])
+        }
+        return id
+    }
+
+    /// 歌单显示名（name || listname || specialname）。
+    private static func playlistDisplayName(
+        _ item: [String: Any]
+    ) -> String {
+        firstText(item, ["name", "listname", "specialname"])
+            .trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func isPrimaryFavoriteName(_ name: String) -> Bool {
+        name.range(
+            of: "我喜欢|liked music|my favorites?",
+            options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private static func isFavoriteName(_ name: String) -> Bool {
+        name.range(
+            of: "我喜欢|我的收藏|favorite|liked",
+            options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// pickKugouFavoritePlaylist 移植（四级）：一级名 →
+    /// type==0 且一级名 → 任意收藏名 → is_default/default。
+    static func pickFavoritePlaylist(
+        _ lists: [[String: Any]]
+    ) -> [String: Any]? {
+        if let fav = lists.first(where: {
+            isPrimaryFavoriteName(playlistDisplayName($0))
+        }) { return fav }
+        if let fav = lists.first(where: {
+            QishuiJSON.num($0, "type") == 0
+                && isPrimaryFavoriteName(playlistDisplayName($0))
+        }) { return fav }
+        if let fav = lists.first(where: {
+            isFavoriteName(playlistDisplayName($0))
+        }) { return fav }
+        if let fav = lists.first(where: {
+            QishuiJSON.num($0, "is_default") == 1
+                || QishuiJSON.num($0, "default") == 1
+        }) { return fav }
+        return nil
+    }
+
+    /// resolveKugouFavoriteListIdFromItem 移植。
+    static func favoriteListId(from item: [String: Any]) -> String {
+        let direct = firstText(
+            item, ["list_create_listid", "listid", "list_id"])
+        if !direct.isEmpty { return direct }
+        let parsed = parseListId(
+            QishuiJSON.str(item, "global_collection_id"))
+        if !parsed.isEmpty { return parsed }
+        return QishuiJSON.str(item, "id")
+    }
+
+    /// 歌单全集（get_all_list 分页合并，pagesize 50、最多
+    /// 5 页兜底；Mineradio 认领只取第一页，本实现多翻几页
+    /// 防歌单多的账号喜欢单不在首页——认领口径不变）。
+    private func fetchAllLists(
+        auth: KugouAuth
+    ) async throws -> [[String: Any]] {
+        var all: [[String: Any]] = []
+        for page in 1...5 {
+            let json = try await h5GatewayRequest(
+                path: "/v7/get_all_list",
+                extraParams: ["plat": "1"],
+                bodyPairs: [
+                    ("userid", String(Int64(auth.userid) ?? 0)),
+                    ("token", Self.jsonString(auth.token)),
+                    ("total_ver", "979"),
+                    ("type", "2"),
+                    ("page", String(page)),
+                    ("pagesize", "50"),
+                ],
+                auth: auth)
+            let lists = Self.extractGatewayLists(json)
+            all += lists
+            if lists.count < 50 { break }
+        }
+        return all
+    }
+
+    /// 认领喜欢单：全集里按四级规则挑「我喜欢」，回带单
+    /// id / 单名 / 该单自报总数；挑不到回 nil（调用方如实
+    /// 报失败，不猜别的单冒充）。
+    func claimFavoriteList(
+        auth: KugouAuth
+    ) async throws -> FavoriteListClaim? {
+        let lists = try await fetchAllLists(auth: auth)
+        guard let fav = Self.pickFavoritePlaylist(lists) else {
+            return nil
+        }
+        let listId = Self.favoriteListId(from: fav)
+        guard !listId.isEmpty else { return nil }
+        var total = 0
+        for key in ["count", "m_count", "song_count", "total",
+                    "list_count"] {
+            let value = Int(QishuiJSON.num(fav, key))
+            if value > 0 { total = value; break }
+        }
+        return FavoriteListClaim(
+            listId: listId,
+            name: Self.playlistDisplayName(fav),
+            total: total)
+    }
+
+    /// 喜欢单单页（get_list_all_file）：回条目原样 + 服务端
+    /// 总数（data.count，缺失回 0）。chunk 形状按 Mineradio
+    /// 取 data.info || songs || lists || file（file 可为
+    /// {file:[…]}）。
+    private func fetchLikedPage(
+        auth: KugouAuth, listId: String, page: Int
+    ) async throws -> (items: [[String: Any]], total: Int) {
+        let json = try await h5GatewayRequest(
+            path: "/v4/get_list_all_file",
+            extraParams: ["plat": "1"],
+            bodyPairs: [
+                ("listid", Self.jsonID(listId)),
+                ("userid", String(Int64(auth.userid) ?? 0)),
+                ("area_code", "1"),
+                ("show_relate_goods", "0"),
+                ("pagesize", "50"),
+                ("allplatform", "1"),
+                ("show_cover", "1"),
+                ("type", "0"),
+                ("token", Self.jsonString(auth.token)),
+                ("page", String(page)),
+            ],
+            auth: auth)
+        let data = (json["data"] as? [String: Any]) ?? [:]
+        let chunk: Any? = data["info"] ?? data["songs"]
+            ?? data["lists"] ?? data["file"]
+        var items: [[String: Any]] = []
+        if let array = chunk as? [[String: Any]] {
+            items = array
+        } else if let dict = chunk as? [String: Any],
+                  let file = dict["file"] as? [[String: Any]] {
+            items = file
+        }
+        return (items, Int(QishuiJSON.num(data, "count")))
+    }
+
+    /// 喜欢单全量条目（服务端序旧→新，分页拉全；上限 500
+    /// 页与 Mineradio 同，实际由总数/短页收口）。
+    private func fetchAllLikedEntries(
+        auth: KugouAuth, listId: String
+    ) async throws -> (items: [[String: Any]], total: Int) {
+        var all: [[String: Any]] = []
+        var total = 0
+        for page in 1...500 {
+            let chunk = try await fetchLikedPage(
+                auth: auth, listId: listId, page: page)
+            if page == 1 { total = chunk.total }
+            if chunk.items.isEmpty { break }
+            all += chunk.items
+            if chunk.items.count < 50 { break }
+            if total > 0, all.count >= total { break }
+        }
+        return (all, total)
+    }
+
+    /// stripKugouFileName 移植：去扩展名、去「歌手 - 」前缀。
+    static func stripFileName(_ raw: String, artist: String) -> String {
+        var name = stripHtml(raw)
+        for ext in [".mp3", ".flac", ".m4a", ".wav", ".ape", ".ogg"]
+        where name.lowercased().hasSuffix(ext) {
+            name = String(name.dropLast(ext.count))
+            break
+        }
+        name = name.trimmingCharacters(in: .whitespaces)
+        let artistText = stripHtml(artist)
+        if !artistText.isEmpty, name.hasPrefix(artistText) {
+            name = String(name.dropFirst(artistText.count))
+                .trimmingCharacters(
+                    in: CharacterSet(charactersIn: " \t-–—"))
+        }
+        return name.isEmpty ? stripHtml(raw) : name
+    }
+
+    /// mapKugouPlaylistTrack 移植：喜欢单条目 → Song。按
+    /// 搜索条目的形状喂给 song(fromSearchItem:) 复用映射；
+    /// fileid 顺手入缓存（删除凭证）；addtime 经
+    /// Song.extractFavoriteTime 的量级窗口（秒/毫秒自动判）
+    /// 归一成毫秒收藏时间——真实时间戳、原生参与合并排序，
+    /// 不走位次估时。
+    func songFromPlaylistItem(_ item: [String: Any]) -> Song? {
+        let singers = (item["singerinfo"] as? [[String: Any]])
+            ?? (item["Singers"] as? [[String: Any]]) ?? []
+        let artistLabel = singers
+            .map { Self.stripHtml(Self.firstText($0, ["name", "SingerName"])) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " / ")
+        var shaped = item
+        let rawName = Self.firstText(item, ["name", "SongName", "filename"])
+        shaped["SongName"] = Self.stripFileName(
+            rawName, artist: artistLabel)
+        shaped["FileHash"] = Self.firstText(item, ["hash", "FileHash"])
+        if shaped["Singers"] == nil { shaped["Singers"] = singers }
+        let albumInfo = item["albuminfo"] as? [String: Any]
+        if shaped["AlbumID"] == nil {
+            if let albumID = albumInfo?["id"] {
+                shaped["AlbumID"] = albumID
+            } else if let albumID = item["album_id"] {
+                shaped["AlbumID"] = albumID
+            }
+        }
+        if shaped["AlbumName"] == nil {
+            if let albumName = albumInfo?["name"] {
+                shaped["AlbumName"] = albumName
+            } else if let albumName = item["album_name"] {
+                shaped["AlbumName"] = albumName
+            }
+        }
+        if shaped["MixSongID"] == nil, let mix = item["mixsongid"] {
+            shaped["MixSongID"] = mix
+        }
+        if shaped["Duration"] == nil {
+            let duration = QishuiJSON.num(item, "duration")
+            if duration > 0 {
+                shaped["Duration"] = duration
+            } else {
+                let timelen = QishuiJSON.num(item, "timelen")
+                if timelen > 0 { shaped["Duration"] = (timelen + 500) / 1000 }
+            }
+        }
+        if shaped["HQFileHash"] == nil {
+            let hq = Self.firstText(item, ["320hash", "hqhash"])
+            if !hq.isEmpty { shaped["HQFileHash"] = hq }
+        }
+        if shaped["SQFileHash"] == nil {
+            let sq = Self.firstText(item, ["sqhash"])
+            if !sq.isEmpty { shaped["SQFileHash"] = sq }
+        }
+        if shaped["ResFileHash"] == nil {
+            let res = Self.firstText(item, ["reshash"])
+            if !res.isEmpty { shaped["ResFileHash"] = res }
+        }
+        guard var song = Self.song(fromSearchItem: shaped) else {
+            return nil
+        }
+        let fileId = Self.firstText(item, ["fileid", "file_id"])
+        if !fileId.isEmpty {
+            fileIdByHash[song.id.lowercased()] = fileId
+        }
+        let rawAddTime: Any? = item["addtime"] ?? item["add_time"]
+            ?? item["collect_time"] ?? item["ctime"]
+            ?? item["belong_cd_addtime"]
+        if let rawAddTime {
+            let favoriteTime = Song.extractFavoriteTime(
+                from: [["collect_time": rawAddTime]])
+            if favoriteTime > 0 { song.favoriteTime = favoriteTime }
+        }
+        return song
+    }
+
+    /// 拉喜欢单全量：认领 → 分页拉全 → 整表反转（服务端
+    /// 旧→新、发布新→旧，同 Mineradio）。回带服务端总数
+    /// （get_list_all_file 的 count，作收敛对账权威）与认领
+    /// 结果（进诊断核对认领没认错单）。
+    func likedSongs(
+        session: MusicSession
+    ) async throws -> (songs: [Song], total: Int,
+                       claim: FavoriteListClaim) {
+        let auth = Self.auth(for: session)
+        guard auth.playbackReady else {
+            throw KugouError.authRequired(
+                "收藏同步需完整登录（缺 token），请重新登录酷狗")
+        }
+        guard let claim = try await claimFavoriteList(auth: auth)
+        else {
+            throw KugouError.network("未找到酷狗「我喜欢」歌单")
+        }
+        let fetched = try await fetchAllLikedEntries(
+            auth: auth, listId: claim.listId)
+        var songs = fetched.items.compactMap { item in
+            self.songFromPlaylistItem(item)
+        }
+        songs.reverse()
+        let total = fetched.total > 0 ? fetched.total : fetched.items.count
+        return (songs, total, claim)
+    }
+
+    /// 喜欢指纹（快轮询判变用）：一次 get_all_list 认领，
+    /// 指纹 = 单 id + 该单自报总数——新收藏/取消必落在总数
+    /// 上；等量换歌的漏检由 30 秒全量兜底兜（与 QQ 指纹
+    /// 同级的已知局限）。半登录/认领失败回 nil（该槽跳过）。
+    func likedFingerprint(session: MusicSession) async -> String? {
+        let auth = Self.auth(for: session)
+        guard auth.playbackReady else { return nil }
+        guard let claim = try? await claimFavoriteList(auth: auth),
+              let claim else { return nil }
+        return "id\(claim.listId)|c\(claim.total)"
+    }
+
+    /// 在一批条目里按 hash 找 fileid（顺手把扫到的条目全
+    /// 入缓存）；命中回 fileid、未命中回 nil。
+    private func matchFileId(
+        in items: [[String: Any]], hash: String
+    ) -> String? {
+        var found: String?
+        for item in items {
+            let itemHash = Self.firstText(
+                item, ["hash", "FileHash"]).lowercased()
+            let fileId = Self.firstText(item, ["fileid", "file_id"])
+            guard !itemHash.isEmpty, !fileId.isEmpty else { continue }
+            fileIdByHash[itemHash] = fileId
+            if itemHash == hash { found = fileId }
+        }
+        return found
+    }
+
+    /// 按 hash 找 fileid（删收藏与写后复查共用）：缓存优先；
+    /// 未命中按 Mineradio 的查法扫最新侧 ≤6 页（服务端序
+    /// 旧→新，新收藏在末页——从末页往前扫，与 Mineradio
+    /// fetchKugouFavoriteHashSet 的末页起序、findFileId 的
+    /// 分页窗口同义）。拉取失败回 nil（未知，调用方按各自
+    /// 语义处理）。
+    private func scanFileId(
+        auth: KugouAuth, listId: String, hash: String,
+        totalHint: Int
+    ) async -> String? {
+        let target = hash.lowercased()
+        if let cached = fileIdByHash[target] { return cached }
+        var total = totalHint
+        var firstPageChecked = false
+        if total <= 0 {
+            guard let first = try? await fetchLikedPage(
+                auth: auth, listId: listId, page: 1) else {
+                return nil
+            }
+            total = first.total
+            firstPageChecked = true
+            if let hit = matchFileId(in: first.items, hash: target) {
+                return hit
+            }
+            if first.items.count < 50 { return nil }
+        }
+        let totalPages = max(1, (total + 49) / 50)
+        var scanned = 0
+        var page = totalPages
+        while page >= 1, scanned < 6 {
+            if page == 1, firstPageChecked { break }
+            guard let chunk = try? await fetchLikedPage(
+                auth: auth, listId: listId, page: page) else {
+                break
+            }
+            scanned += 1
+            if let hit = matchFileId(in: chunk.items, hash: target) {
+                return hit
+            }
+            if chunk.items.isEmpty { break }
+            page -= 1
+        }
+        return nil
+    }
+
+    /// 加收藏一发（add_song，形状照 B.1.4 / Mineradio
+    /// handleKugouAddSongToList）。
+    private func addSong(
+        auth: KugouAuth, claim: FavoriteListClaim,
+        song: Song, hash: String
+    ) async throws {
+        let durationMs: Int64 = song.duration > 1000
+            ? Int64(song.duration.rounded())
+            : Int64((song.duration * 1000).rounded())
+        let resource = Self.jsonObject([
+            ("number", "1"),
+            ("name", Self.jsonString(song.title)),
+            ("hash", Self.jsonString(hash)),
+            ("size", "0"),
+            ("sort", "0"),
+            ("timelen", String(durationMs)),
+            ("bitrate", "0"),
+            ("album_id", String(Int64(song.kugouAlbumID ?? "") ?? 0)),
+            ("mixsongid",
+             String(Int64(song.kugouAlbumAudioID ?? "") ?? 0)),
+        ])
+        _ = try await h5GatewayRequest(
+            path: "/v6/add_song",
+            extraParams: [
+                "last_time": String(
+                    Int64(Date().timeIntervalSince1970)),
+                "last_area": "gztx",
+                "userid": auth.userid,
+                "token": auth.token,
+            ],
+            bodyPairs: [
+                ("userid", String(Int64(auth.userid) ?? 0)),
+                ("token", Self.jsonString(auth.token)),
+                ("listid", Self.jsonID(claim.listId)),
+                ("list_ver", "0"),
+                ("type", "0"),
+                ("slow_upload", "1"),
+                ("scene", Self.jsonString("false;null")),
+                ("data", "[" + resource + "]"),
+            ],
+            auth: auth)
+    }
+
+    /// 删收藏一发（delete_songs，按 fileid 删，形状照
+    /// Mineradio handleKugouRemoveSongFromList）。
+    private func deleteSong(
+        auth: KugouAuth, claim: FavoriteListClaim, fileId: String
+    ) async throws {
+        let entry = Self.jsonObject([
+            ("fileid", Self.jsonID(fileId)),
+        ])
+        _ = try await h5GatewayRequest(
+            path: "/v4/delete_songs",
+            extraParams: [:],
+            bodyPairs: [
+                ("listid", Self.jsonID(claim.listId)),
+                ("userid", String(Int64(auth.userid) ?? 0)),
+                ("token", Self.jsonString(auth.token)),
+                ("type", "0"),
+                ("list_ver", "0"),
+                ("data", "[" + entry + "]"),
+            ],
+            auth: auth)
+    }
+
+    private static func shortError(_ error: Error) -> String {
+        String(error.localizedDescription.prefix(40))
+    }
+
+    /// 收藏 / 取消收藏真写（favInstant 通路调用）：认领 →
+    /// 发写 → **写后复查判成败**（回包码只作进复查的门票，
+    /// 同 QQ 教训：服务器回成功不等于落库）。
+    /// - 加：发 add_song 后扫最新侧复查 hash 在不在单内，
+    ///   不在即抛错（上层回滚乐观态 + 提示）。
+    /// - 删：先按 hash 找 fileid（缓存/扫 ≤6 页），找不到
+    ///   按「已不在列表」达成处理不误报失败（设计 B.2）；
+    ///   发 delete_songs 后复查 hash 已消失才算成。
+    /// 半登录（无 token）直接抛「需完整登录」，绝不假写。
+    func setCollected(
+        song: Song, collected: Bool, session: MusicSession
+    ) async throws {
+        let auth = Self.auth(for: session)
+        let hash = song.id
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        guard !hash.isEmpty else {
+            throw KugouError.network("酷狗歌曲缺少 hash，无法同步收藏")
+        }
+        guard auth.playbackReady else {
+            throw KugouError.authRequired(
+                "酷狗收藏同步需完整登录（缺 token），请重新登录酷狗")
+        }
+        guard let claim = try await claimFavoriteList(auth: auth)
+        else {
+            throw KugouError.network(
+                "未找到酷狗「我喜欢」歌单，无法同步收藏")
+        }
+        let claimText = "认领「\(claim.name)」#\(claim.listId)"
+            + " 总数\(claim.total)"
+        if collected {
+            do {
+                try await addSong(
+                    auth: auth, claim: claim, song: song, hash: hash)
+            } catch {
+                lastCollectionProbe = "上次收：\(claimText)"
+                    + " 发失败 \(Self.shortError(error))"
+                throw error
+            }
+            fileIdByHash[hash] = nil
+            let found = (await scanFileId(
+                auth: auth, listId: claim.listId, hash: hash,
+                totalHint: claim.total)) != nil
+            if found {
+                lastCollectionProbe = "上次收：\(claimText) 发OK 复查在"
+            } else {
+                lastCollectionProbe = "上次收：\(claimText) 发OK 复查不在"
+                throw KugouError.network(
+                    "酷狗收藏未生效（复查不在喜欢单内）")
+            }
+        } else {
+            guard let fileId = await scanFileId(
+                auth: auth, listId: claim.listId, hash: hash,
+                totalHint: claim.total) else {
+                lastUncollectProbe = "上次取消：\(claimText) 已不在列表"
+                return
+            }
+            do {
+                try await deleteSong(
+                    auth: auth, claim: claim, fileId: fileId)
+            } catch {
+                lastUncollectProbe = "上次取消：\(claimText)"
+                    + " 发失败 \(Self.shortError(error))"
+                throw error
+            }
+            fileIdByHash[hash] = nil
+            let stillThere = (await scanFileId(
+                auth: auth, listId: claim.listId, hash: hash,
+                totalHint: claim.total)) != nil
+            if stillThere {
+                lastUncollectProbe = "上次取消：\(claimText) 发OK 复查仍在"
+                throw KugouError.network(
+                    "酷狗取消收藏未生效（复查仍在喜欢单内）")
+            }
+            lastUncollectProbe = "上次取消：\(claimText) 发OK 复查已删"
+        }
     }
 }
