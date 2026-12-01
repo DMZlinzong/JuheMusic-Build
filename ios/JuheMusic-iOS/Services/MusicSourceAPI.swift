@@ -2552,7 +2552,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         }
         let range = Double(maxReal - minReal)
         let maxKey = Double(maxReal)
-        var keyed: [(song: Song, key: Double)] = []
+        // v94：键元组带 isReal——估时键在 fraction=0 时
+        // 恰等于 maxKey（= 最大真实时间），与真时间条
+        // 目同键时估时不得压过真时间（设备实证：刚收
+        // 藏的酷狗歌被 QQ 首位估时顶到其下）。排序同
+        // 键时真时间在前。
+        var keyed: [(song: Song, key: Double, isReal: Bool)] = []
         for list in lists {
             let untimedCount = list.filter {
                 ($0.favoriteTime ?? 0) <= 0
@@ -2561,17 +2566,21 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             for song in list {
                 let time = song.favoriteTime ?? 0
                 if time > 0 {
-                    keyed.append((song, Double(time)))
+                    keyed.append((song, Double(time), true))
                 } else {
                     let fraction = untimedCount > 1
                         ? Double(untimedIndex) / Double(untimedCount - 1)
                         : 0
                     untimedIndex += 1
-                    keyed.append((song, maxKey - fraction * range))
+                    keyed.append(
+                        (song, maxKey - fraction * range, false))
                 }
             }
         }
-        return keyed.sorted { $0.key > $1.key }.map { $0.song }
+        return keyed.sorted {
+            if $0.key != $1.key { return $0.key > $1.key }
+            return $0.isReal && !$1.isReal
+        }.map { $0.song }
     }
 
     /// v60（任务四）：估时排序标记——本次合并有真实时间、且该
