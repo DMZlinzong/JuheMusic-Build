@@ -634,6 +634,16 @@ final class LoginService: NSObject, ObservableObject {
         session.qqUin = uin
         session.qqMusicKey = musicKey
         sessionStore.save(session)
+        // v86：encryptUin 顺手存进按账号保险库——扫码路（QQ 音乐
+        // 码）是唯一带 enc 落盘的入口，ptlogin 路 enc 恒 nil 不写；
+        // 网页收割路若经继承/保险库回填带值落盘，同在此回写（幂
+        // 等）。保险库独立于会话槽，退出登录也不清（见
+        // QQEncryptUinVault 注释）。
+        if let encryptUin, !encryptUin.isEmpty {
+            QQEncryptUinVault.store(
+                uin: resolvedAccountID, encryptUin: encryptUin,
+                loginType: loginType)
+        }
         await MainActor.run { self.state = .success }
     }
 
@@ -890,8 +900,18 @@ final class LoginService: NSObject, ObservableObject {
             }
             cookieJar["psrf_musickey_createtime"] =
                 String(Int(Date().timeIntervalSince1970))
+            // v86（设计变更·统一 QQ 登录）：扫码登录是唯一 QQ
+            // 登录，设置页必须显示昵称——Login 回包自带 nick
+            // 优先，没有就用刚拼好的 Cookie 罐拉一次资料页。
+            var scanNickname = (reqData["nick"] as? String)
+                ?? (reqData["nickname"] as? String)
+            if (scanNickname ?? "").isEmpty {
+                scanNickname = await qqProfileNickname(
+                    uin: musicIdString, musicKey: musicKey,
+                    credential: Self.cookieHeader(from: cookieJar))
+            }
             await qqSaveSession(
-                nickname: nil,
+                nickname: scanNickname,
                 encryptUin: encryptUin.isEmpty ? nil : encryptUin,
                 loginType: loginType,
                 uin: musicIdString,
@@ -1367,6 +1387,49 @@ final class LoginService: NSObject, ObservableObject {
         return String(hash & 0x7fffffff)
     }
 
+    /// v86（设计变更·统一 QQ 登录）：扫码登录后拉账号昵称
+    /// （fcg_get_profile_homepage，与收割校验同口径），让设置
+    /// 页显示昵称而不是裸 uin。失败/无昵称返回 nil，调用方
+    /// 退回旧行为（显示 uin），绝不因拉昵称失败挡住登录。
+    private func qqProfileNickname(
+        uin: String, musicKey: String, credential: String
+    ) async -> String? {
+        var components = URLComponents(
+            string: "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg")
+        components?.queryItems = [
+            URLQueryItem(name: "cid", value: "205360838"),
+            URLQueryItem(name: "userid", value: uin),
+            URLQueryItem(name: "reqfrom", value: "1"),
+            URLQueryItem(name: "g_tk", value: Self.qqWebGTk(musicKey)),
+            URLQueryItem(name: "loginUin", value: uin),
+            URLQueryItem(name: "hostUin", value: "0"),
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "inCharset", value: "utf8"),
+            URLQueryItem(name: "outCharset", value: "utf-8"),
+            URLQueryItem(name: "notice", value: "0"),
+            URLQueryItem(name: "platform", value: "yqq.json"),
+            URLQueryItem(name: "needNewCode", value: "0"),
+        ]
+        guard let url = components?.url else { return nil }
+        var request = URLRequest(url: url)
+        request.setValue(credential, forHTTPHeaderField: "Cookie")
+        request.setValue(QQDevice.userAgent,
+                         forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await urlSession
+                .data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let json = try? JSONSerialization
+                .jsonObject(with: data) as? [String: Any],
+              json["code"] as? Int != 1000,
+              json["result"] as? Int != 301,
+              let creator = (json["data"] as? [String: Any])?["creator"]
+                as? [String: Any],
+              let nick = creator["nick"] as? String,
+              !nick.isEmpty else { return nil }
+        return nick
+    }
+
     /// v82：QQ 网页收割的落盘入口（QQWebLoginView 调用）。
     /// 照 neteaseAcceptWebLoginCookies 的形态：本地分级门
     /// （只收播放级，半登录绝不落盘覆盖旧会话）→ 停旧任务
@@ -1476,6 +1539,16 @@ final class LoginService: NSObject, ObservableObject {
            old.accountID == uin {
             inheritedEncryptUin = old.qqEncryptUin
             inheritedLoginType = old.qqLoginType
+        }
+        // v86：旧会话没继承到（用户可能先退出再网页登录、继承
+        // 源已毁，v85 设备定因）→ 再查按账号保险库（扫码登录
+        // 时存的账号级备份，同 uin 才回填）。
+        if inheritedEncryptUin == nil,
+           let vault = QQEncryptUinVault.entry(forUin: uin) {
+            inheritedEncryptUin = vault.encryptUin
+            if inheritedLoginType == nil {
+                inheritedLoginType = vault.loginType
+            }
         }
         await qqSaveSession(
             nickname: nickname,
