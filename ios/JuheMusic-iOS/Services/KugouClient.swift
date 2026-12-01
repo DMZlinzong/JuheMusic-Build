@@ -1514,9 +1514,10 @@ final class KugouClient {
             }
             times.append("\(key)=\(text)")
         }
+        let timeText = times.isEmpty
+            ? "无" : times.joined(separator: " ")
         return "首条[键:\(keys.joined(separator: ","))]"
-            + " 时间[\(times.isEmpty ? "无"
-                        : times.joined(separator: " "))]"
+            + " 时间[\(timeText)]"
     }
 
     /// 拉喜欢单全量：认领 → 分页拉全 → 整表反转（服务端
