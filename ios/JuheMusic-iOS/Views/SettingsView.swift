@@ -18,7 +18,7 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v85")
+                        Text("iOS 版 v87")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
@@ -30,7 +30,12 @@ struct SettingsView: View {
                 }
 
                 Section("音乐账号") {
-                    ForEach(MusicSource.allCases) { source in
+                    // v86（汽水合并一行）：汽水不在此循环出
+                    // 行——开放面记录行删除，只留下方原生合
+                    // 并行作为唯一汽水登录。
+                    ForEach(MusicSource.allCases.filter {
+                        $0 != .qishui
+                    }) { source in
                         HStack {
                             Text(source.displayName)
                             Spacer()
@@ -54,18 +59,23 @@ struct SettingsView: View {
                     // v35（ITEM F）：本区只留三平台登录/退出行——
                     // 过期重扫行与说明小字全部删除（汽水过期状态
                     // 仍在首页诊断与搜索列明示，不在本区重复）。
-                    // v72：汽水 passport 原生登录行（独立于上
-                    // 面的开放面登录：会话存 Keychain 新键，
-                    // 只为原生面取消收藏探路；退出只清原生
-                    // Cookie，绝不动开放面登录/退出与状态）。
+                    // v86（汽水合并一行，用户拍板）：汽水只剩
+                    // 这一个行——原生登录即汽水登录。标题「汽
+                    // 水音乐」，状态只看原生（passport）：显
+                    // 示 /me 昵称（无昵称退「已登录」）；开放
+                    // 面记录过期/缺失绝不影响本行显示。唯一入
+                    // 口 = 网页登录（原生收割）；退出同时清原
+                    // 生 Cookie 与开放面记录显示状态。
                     HStack {
-                        Text("汽水音乐·原生")
+                        Text("汽水音乐")
                         Spacer()
                         if qishuiClient.passportLoggedIn {
-                            Text("已登录")
+                            Text(qishuiClient.passportNickname
+                                ?? "已登录")
                                 .foregroundStyle(.secondary)
-                            Button("退出原生登录") {
+                            Button("退出") {
                                 qishuiClient.clearPassportLogin()
+                                sessionStore.clear(.qishui)
                             }
                             .buttonStyle(.borderless)
                         } else {
@@ -99,7 +109,11 @@ struct SettingsView: View {
 
             }
             .navigationTitle("设置")
-            .task { updateCacheSize() }
+            .task {
+                updateCacheSize()
+                // v86：老原生会话没存昵称时补拉一次 /me。
+                await qishuiClient.refreshPassportProfileIfNeeded()
+            }
             .onAppear { updateCacheSize() }
             .sheet(isPresented: $showLoginSheet, onDismiss: {
                 loginService.cancel()
