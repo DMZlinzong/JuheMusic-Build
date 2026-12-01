@@ -9,9 +9,11 @@ import WebKit
 /// qishui-qr-login.js + qishui-auth-v6/security_host.html），
 /// 配方出处与偏差清单见 V98-NOTES.md 的保真表。
 /// 与既有 QishuiClient 的关系：本文件只负责「取码 → 轮询 →
-/// 拿到 session_cookie」；落盘与 /me 验证仍走
-/// QishuiClient.acceptWebLoginCookies（与网页收割同一口径），
-/// QishuiClient 的收藏轮转一概不动。
+/// 拿到 session_cookie」；落盘 v99 起走
+/// QishuiClient.adoptAuthV6PassportCookie（无条件先落盘、
+/// /me 只作诊断，见 V99-NOTES）——v98 的 acceptWebLoginCookies
+/// 网页口径验证把 passport 会话整段丢弃，已弃用本路；
+/// QishuiClient 的收藏轮转由 jarPreferred 记接应。
 
 // MARK: - 配置（.qishui-qr-login.json，字段名照 Min defaultConfig）
 
@@ -567,8 +569,8 @@ enum QishuiAuthV6 {
     }
 
     /// session_cookie 串 → 扁平字典（Min 的 config.cookie
-    /// 是整串；落 App 存储时经 acceptWebLoginCookies 的
-    /// 字典口进候选制，与网页收割同一入口）。
+    /// 是整串；v99 落盘时经 adoptAuthV6PassportCookie 的
+    /// dict 参进候选制，整串本体另以 jar 参整存）。
     static func parseCookieString(
         _ cookie: String
     ) -> [String: String] {
@@ -911,12 +913,19 @@ struct QishuiAuthV6LoginView: View {
     }
 
     /// session_cookie 已按 Min 口径并进 config.cookie；
-    /// 落 App 存储 + /me 验证走既有候选制入口（与网页
-    /// 收割同路）：整串拆字典、sessionid/sessionid_ss
-    /// 以 qishui.com 域作候选，验证见档案才落盘并回昵称。
+    /// v99：落盘改走 adoptAuthV6PassportCookie 无条件
+    /// 先存（/me 降为诊断，见 V99-NOTES）——v98 走
+    /// acceptWebLoginCookies 的网页口径验 /me，未见档
+    /// 案即整段丢弃 passport 会话，设备实证翻车。候
+    /// 选拼装口径不变：整串拆字典、sessionid/
+    /// sessionid_ss 以 qishui.com 域作候选。
     private func finishLogin() async {
-        statusText = "已收到 session_cookie，正在验证 /me…"
         let cookie = QishuiAuthV6Runtime.shared.getConfig().cookie
+        guard !cookie.isEmpty else {
+            statusText = "未收到 session_cookie，请重新取码"
+            return
+        }
+        statusText = "已收到 session_cookie，正在保存…"
         let dict = QishuiAuthV6.parseCookieString(cookie)
         var candidates: [QishuiSessionCandidate] = []
         for name in ["sessionid", "sessionid_ss"] {
@@ -925,19 +934,15 @@ struct QishuiAuthV6LoginView: View {
                     domain: "qishui.com", name: name, value: value))
             }
         }
-        let ok = await QishuiClient.shared.acceptWebLoginCookies(
-            dict, candidates: candidates)
-        if ok {
-            if let nickname = QishuiClient.shared.passportNickname {
-                statusText = "登录成功：\(nickname)"
-            } else {
-                statusText = "登录成功"
-            }
-            try? await Task.sleep(nanoseconds: 800_000_000)
-            if !Task.isCancelled { dismiss() }
+        let nickname = await QishuiClient.shared
+            .adoptAuthV6PassportCookie(
+                jar: cookie, dict: dict, candidates: candidates)
+        if let nickname {
+            statusText = "登录成功：\(nickname)"
         } else {
-            statusText = "已收到 session_cookie，但 /me 验证未见档案，"
-                + "未落盘（可重试或改用网页登录）"
+            statusText = "登录成功（已保存），请下拉刷新收藏验证"
         }
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        if !Task.isCancelled { dismiss() }
     }
 }
