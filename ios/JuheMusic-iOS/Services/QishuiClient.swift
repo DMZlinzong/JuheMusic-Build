@@ -3058,8 +3058,8 @@ final class QishuiClient: ObservableObject {
             cookieHeader: cookieHeader,
             trailDomain: candidates.first.map {
                 Self.trailDomainText($0) } ?? "罐",
-            hostsOverride: Self.nativeReadHosts,
-            trailShapeOverride: "安卓形")
+            trailShapeOverride: "安卓形",
+            hostsOverride: Self.nativeReadHosts)
         if let songs = outcome.songs {
             Self.mineradioWebPreferred = true
             if let winner = candidates.first {
