@@ -519,6 +519,16 @@ final class QishuiClient: ObservableObject {
                 forKey: Self.lastCollectionProbeDefaultsKey)
         }
     }
+    /// v96：PC 码型探针结论（probePcQrCodeType 写；设置页汽水
+    /// 区就地显示）。与收藏探针同规矩：didSet 落盘、init 读回，
+    /// 重启不丢——用户点完切走核对回来还能看到判读行。
+    @Published private(set) var lastPcCodeProbe: String = "" {
+        didSet {
+            UserDefaults.standard.set(
+                lastPcCodeProbe,
+                forKey: Self.lastPcCodeProbeDefaultsKey)
+        }
+    }
     /// v42 探针前缀（请求事实部分，likedSongs 拼接用；
     /// 存储属性必须在类主体声明，不能放扩展）。
     private var collectionProbePrefix: String = ""
@@ -676,6 +686,8 @@ final class QishuiClient: ObservableObject {
         "juhe.qishui.lastCollectionProbe"
     private static let lastUncollectProbeDefaultsKey =
         "juhe.qishui.lastUncollectProbe"
+    private static let lastPcCodeProbeDefaultsKey =
+        "juhe.qishui.lastPcCodeProbe"
 
     init(urlSession: URLSession = QishuiClient.apiSession) {
         self.urlSession = urlSession
@@ -685,6 +697,8 @@ final class QishuiClient: ObservableObject {
             forKey: Self.lastCollectionProbeDefaultsKey) ?? ""
         lastUncollectProbe = UserDefaults.standard.string(
             forKey: Self.lastUncollectProbeDefaultsKey) ?? ""
+        lastPcCodeProbe = UserDefaults.standard.string(
+            forKey: Self.lastPcCodeProbeDefaultsKey) ?? ""
         // v72：原生登录状态初值 = Keychain 里有无 passport
         // Cookie（init 内直写存储属性，不经发布通道）。
         passportLoggedIn = Self.loadPassportCookie() != nil
@@ -2099,6 +2113,119 @@ final class QishuiClient: ObservableObject {
         return PassportQR(
             token: token, content: content,
             fallbackContent: fallback)
+    }
+
+    /// v96：PC 码型探针（诊断专用，用户拍板的最后一查）——
+    /// 逐字复刻 Mineradio 2.2.0 createQishuiPcQrLogin 的取码
+    /// 请求（qishuiPcPassportParams 参数序 + qishuiPassport
+    /// Headers 全套头；create 传 cookieText='' 故无 Cookie、
+    /// 无 csrf 头），与 2026-12-01 VM 实验 §6 的逐字发只差
+    /// 出口（手机网络 vs 机房 IP）。只判码型：is_frontier
+    /// ==true 或 qrcode_index_url 不含 sdk-next →「真码」，
+    /// 否则「落地页码」。纯取数：不调 mergePassportCookies
+    /// （回包 Set-Cookie 直接丢弃）、不读罐、不落任何凭证、
+    /// 不动登录态，可反复调用。结论同步落 lastPcCodeProbe。
+    func probePcQrCodeType() async -> String {
+        let deviceID = String(
+            Int64(Date().timeIntervalSince1970 * 1000))
+        let installID = String((Int64(deviceID) ?? 0) + 1)
+        let traceID = (0..<8).map { _ in
+            String(Int.random(in: 0...15), radix: 16)
+        }.joined()
+        // 参数序照 qishuiPcPassportParams 的对象插入序，尾接
+        // create 的 extra（next/need_logo/need_short_url/
+        // is_frontier）；QISHUI_PC_FIXED 的 region 组不在取码
+        // 参数内（以代码为准，不发）。
+        let query = [
+            "passport_jssdk_version=2.4.13",
+            "passport_jssdk_type=normal",
+            "is_from_ttaccountsdk=1",
+            "aid=386088",
+            "language=zh",
+            "account_sdk_source=web",
+            "p_js_v=2.4.13",
+            "p_js_t=pro",
+            "p_zt=3.3.5",
+            "p_ver=1.0.29",
+            "request_host=app%3A%2F%2Fresources",
+            "p_bd=1.0.0.41",
+            "biz_trace_id=\(traceID)",
+            "is_new_login=1",
+            "is_from_iesaccountsaas=1",
+            "device_id=\(deviceID)",
+            "install_id=\(installID)",
+            "did=\(deviceID)",
+            "iid=\(installID)",
+            "device_platform=PC",
+            "version_code=3.3.0",
+            "next=https%3A%2F%2Fapi.qishui.com",
+            "need_logo=false",
+            "need_short_url=false",
+            "is_frontier=true",
+        ].joined(separator: "&")
+        // 头照 qishuiPassportHeaders('', …)：bd-ticket-guard
+        // 四头为写死值（ree-public-key 用 Mineradio 原文）。
+        let headers: [String: String] = [
+            "Accept": "application/json,text/javascript",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) SodaMusic/3.1.0 Chrome/136.0.7103.59 Electron/36.4.0-rs.22.release.main.1 TTElectron/36.4.0-rs.22.release.main.1 Safari/537.36",
+            "Referer": "app://resources/",
+            "sec-ch-ua": "\"Not.A/Brand\";v=\"99\", \"Chromium\";v=\"136\"",
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": "\"Windows\"",
+            "bd-ticket-guard-version": "2",
+            "bd-ticket-guard-iteration-version": "2",
+            "bd-ticket-guard-ree-public-key": "BAnIxKL96Jby5x+Um9i7HZ2c8O6lfZJRxm6yk73Mqcr06l2qIw2iqu2Mtm3U/6OI98usukA9dqxUlsctVWK9rKA=",
+            "bd-ticket-guard-server-cert-sn": "0",
+            "X-Tt-Passport-Trace-Id": traceID,
+        ]
+        let verdict: String
+        if let url = URL(string: "https://api.qishui.com"
+            + "/passport/web/get_qrcode/?" + query) {
+            do {
+                let (data, response) = try await passportRawRequest(
+                    url: url, method: "GET", headers: headers)
+                if let json = QishuiJSON.parse(data) {
+                    let payloadData = QishuiJSON.obj(json, "data")
+                    let root = payloadData.isEmpty ? json : payloadData
+                    var errorCode = QishuiJSON.num(
+                        payloadData, "error_code")
+                    if errorCode == 0 {
+                        errorCode = QishuiJSON.num(json, "error_code")
+                    }
+                    let frontier = QishuiJSON.bool(root, "is_frontier")
+                    var indexURL = QishuiJSON.str(
+                        root, "qrcode_index_url")
+                    if indexURL.isEmpty {
+                        indexURL = QishuiJSON.str(root, "qrcodeIndexUrl")
+                    }
+                    let isReal = frontier
+                        || (!indexURL.isEmpty
+                            && !indexURL.contains("sdk-next"))
+                    let marker: String
+                    if let host = URL(string: indexURL)?.host {
+                        marker = host + (indexURL.contains("sdk-next")
+                            ? "/sdk-next" : "")
+                    } else {
+                        marker = indexURL.isEmpty ? "无码址" : "码址异常"
+                    }
+                    verdict = "PC码型[\(isReal ? "真码" : "落地页码")"
+                        + " err\(errorCode) frontier=\(frontier)"
+                        + " \(marker) HTTP\(response.statusCode)]"
+                } else {
+                    verdict = "PC码型[回包非JSON"
+                        + " HTTP\(response.statusCode) \(data.count)B]"
+                }
+            } catch {
+                verdict = "PC码型[请求失败 "
+                    + "\(String(error.localizedDescription.prefix(40)))]"
+            }
+        } else {
+            verdict = "PC码型[地址构造失败]"
+        }
+        let line = String(verdict.prefix(120))
+        lastPcCodeProbe = line
+        return line
     }
 
     /// 轮询一轮的结论（页面据此驱动状态与节奏：间隔
