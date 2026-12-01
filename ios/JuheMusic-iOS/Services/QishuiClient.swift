@@ -2891,8 +2891,16 @@ final class QishuiClient: ObservableObject {
             candidates: candidates) {
             return songs
         }
+        // v94：收口探针取当前轨迹全文——lastProbe 是
+        // PC 轮转之前捕获的快照，PC 逐发段早已由
+        // recordFetchAttempt 累积进 nativeFetchProbe-
+        // Segment，用快照收口会把 PC 段整段覆盖掉
+        // （v93 设备探针只剩 4 发 Web、无 PC 即此故）。
+        // 本轮一发未记（地址全败）才退回 lastProbe。
+        let finalProbe = fetchAttemptTrail.isEmpty
+            ? lastProbe : nativeFetchProbeSegment
         nativeFetchProbeSegment = Self.probeWithCandidate(
-            lastProbe, used)
+            finalProbe, used)
         return nil
     }
 
@@ -2910,6 +2918,32 @@ final class QishuiClient: ObservableObject {
     ) async -> [Song]? {
         let deviceID = String(
             Int64(Date().timeIntervalSince1970 * 1000))
+        // v94：整罐先行——再查 Mineradio 2.2.0 源码：
+        // fetchQishuiWebLibrary 把整罐 Cookie 原文传进
+        // qishuiWebRequestJson（opts 只带 pcApp、无
+        // sessionOnly），qishuiWebHeaders 发的即整罐
+        // 头——图书馆读法（collection/mixed 在内）从
+        // 不发 sessionid 单枚头。v93 的 PC 轮转只发
+        // 单枚头，与唯一在野实现仍差这一字段。故逐候
+        // 选单枚头之前，先以存量整罐（与 S3 胜者形状
+        // 复刻同一罐，loadPassportCookie）跑 PC 形态
+        // 双主机：成集按候选胜出同口径收口并落
+        // pcAppPreferred；真载荷 0 首（real）同候选
+        // 口径收口回 nil；空信封/业务码继续逐候选轮
+        // 转。轨迹形状记「PC全」。
+        if let jar = Self.loadPassportCookie(), !jar.isEmpty {
+            let jarOutcome = await nativeFetchAllHosts(
+                cookieHeader: jar,
+                trailDomain: "罐",
+                pcAppDeviceID: deviceID,
+                trailShapeOverride: "PC全")
+            if let songs = jarOutcome.songs {
+                Self.pcAppPreferred = true
+                nativeFetchProbeSegment = jarOutcome.probe
+                return songs
+            }
+            if jarOutcome.real { return nil }
+        }
         for candidate in candidates {
             let outcome = await nativeFetchAllHosts(
                 cookieHeader: "sessionid=\(candidate.value);",
@@ -2942,10 +2976,14 @@ final class QishuiClient: ObservableObject {
     /// 态。trailDomain 供逐发轨迹记候选域（见
     /// recordFetchAttempt）；success 的 probe 改回当
     /// 前轨迹全文（逐发段已含该发的「回N」）。
+    /// v94：加 trailShapeOverride——PC 整罐发轨迹形
+    /// 状记「PC全」，与单枚头「PC」分开（见
+    /// pcAppLikedSongs 全罐先行）。
     private func nativeFetchAllHosts(
         cookieHeader: String,
         trailDomain: String = "罐",
-        pcAppDeviceID: String? = nil
+        pcAppDeviceID: String? = nil,
+        trailShapeOverride: String? = nil
     ) async -> (songs: [Song]?, probe: String,
                 real: Bool, allEmpty: Bool) {
         var sawReal = false
@@ -2978,7 +3016,8 @@ final class QishuiClient: ObservableObject {
                         cookieHeader: cookieHeader,
                         isPost: false),
                 trailDomain: trailDomain,
-                trailShape: pcAppDeviceID != nil ? "PC" : "网") {
+                trailShape: trailShapeOverride
+                    ?? (pcAppDeviceID != nil ? "PC" : "网")) {
             case .success(let songs):
                 return (songs, nativeFetchProbeSegment,
                         true, false)
