@@ -744,6 +744,22 @@ final class QishuiClient: ObservableObject {
         "qishui.passport.sessionCandidates"
     private static let sessionWinnerDefaultsKey =
         "qishui.passport.sessionWinner"
+    /// v93：集合端点 PC 形状优先记——PC 轮转拉通后
+    /// 落盘，之后每轮同步先跑 PC 轮转、Web 轮转只作
+    /// 兜底（见 nativeLikedSongs(candidates:)）。
+    private static let pcAppPreferredDefaultsKey =
+        "qishui.collection.pcAppPreferred"
+
+    static var pcAppPreferred: Bool {
+        get {
+            UserDefaults.standard.bool(
+                forKey: pcAppPreferredDefaultsKey)
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue, forKey: pcAppPreferredDefaultsKey)
+        }
+    }
     /// v86（汽水合并一行）：原生档案昵称存储键——设置页
     /// 合并行显示它（无则退「已登录」）。
     private static let passportNicknameDefaultsKey =
@@ -1003,6 +1019,14 @@ final class QishuiClient: ObservableObject {
     /// 拼进 lastCollectionProbe 尾，随其 didSet 一起落盘。
     private var nativeFetchProbeSegment = ""
 
+    /// v93：原生拉逐发轨迹——每一发一段紧凑记录（候
+    /// 选域·形（网/PC)·主机短名：判读/字节），按发序
+    /// 累积，recordFetchAttempt 每发后即发布进
+    /// nativeFetchProbeSegment（粘性落盘口径不变）。
+    /// v92 的探针只留最后一发的段、全轮试了哪些候
+    /// 选/形状无从定界，靠这条轨迹补齐。
+    private var fetchAttemptTrail: [String] = []
+
     /// v81：原生拉探针段幂等拼尾——段为空、或
     /// lastCollectionProbe 已含该段时不重复拼。
     /// likedSongs 每条出口（原生成功 / 开放面成功 /
@@ -1015,6 +1039,64 @@ final class QishuiClient: ObservableObject {
               !lastCollectionProbe.contains(nativeFetchProbeSegment)
         else { return }
         lastCollectionProbe += " \(nativeFetchProbeSegment)"
+    }
+
+    /// 轨迹段的候选域短名（去前导点、小写，与
+    /// probeWithCandidate 同口径）；旧罐路无候选记
+    /// 「罐」。
+    private static func trailDomainText(
+        _ candidate: QishuiSessionCandidate?
+    ) -> String {
+        guard let candidate else { return "罐" }
+        var domain = candidate.domain.lowercased()
+        if domain.hasPrefix(".") { domain.removeFirst() }
+        return domain
+    }
+
+    /// 主机短名：api5-lq 记 lq、api 记 api。
+    private static func trailHostText(
+        _ host: String?
+    ) -> String {
+        guard let host else { return "?" }
+        return host.contains("api5-lq") ? "lq" : "api"
+    }
+
+    /// v93：逐发记段 + 发布——段式「域·形·主机：判
+    /// 读/字节」（判读 空 / 回N / 码X），全轨迹以
+    /// 「原生拉[…]」包裹与旧格式同壳。总长上限约
+    /// 380 字：超限时保首段与末段，中间自最旧起丢
+    /// 弃并以「…」占位（见 cappedTrailText）。
+    private func recordFetchAttempt(
+        domain: String, shape: String, host: String?,
+        verdict: String, bytes: Int
+    ) {
+        fetchAttemptTrail.append(
+            "\(domain)·\(shape)·\(Self.trailHostText(host))"
+            + ":\(verdict)/\(bytes)")
+        nativeFetchProbeSegment =
+            "原生拉[\(Self.cappedTrailText(fetchAttemptTrail))]"
+    }
+
+    private static func cappedTrailText(
+        _ segments: [String]
+    ) -> String {
+        let joined = segments.joined(separator: " ")
+        if joined.count <= 380 || segments.count <= 2 {
+            return joined
+        }
+        var tail: [String] = []
+        var length = segments[0].count + 2
+        for segment in segments.dropFirst().reversed() {
+            if length + segment.count + 1 > 380 { break }
+            tail.insert(segment, at: 0)
+            length += segment.count + 1
+        }
+        if tail.isEmpty, let last = segments.last {
+            let room = max(0, 380 - segments[0].count - 2)
+            tail = [String(last.prefix(room))]
+        }
+        return ([segments[0], "…"] + tail)
+            .joined(separator: " ")
     }
 
     /// passport / 原生面用的本机 device_id：16 位数字串、
@@ -2214,6 +2296,88 @@ final class QishuiClient: ObservableObject {
         return headers
     }
 
+    /// v93：PC 客户端形态主机序——Mineradio
+    /// QISHUI_WEB_API_BASES：api5-lq 先、api 退后
+    /// （与原生拉 Web 形态的 nativeFetchHosts 相反，
+    /// 只 PC 轮转用）。
+    private static let pcAppFetchHosts =
+        ["api5-lq.qishui.com", "api.qishui.com"]
+
+    /// v93：PC 客户端形态 URL——Mineradio
+    /// qishuiPcAppParams 逐项 + 端点附加项（集合端点
+    /// 为 cursor / count）：device_id 为本轮毫秒时间
+    /// 串、iid = device_id+1、fp = device_id。/me 吃
+    /// Web 形态、集合端点疑只认这套 PC 形态（v92 设
+    /// 备实证 Web 形状全候选 × 双主机 × 胜者形状恒
+    /// 回 106 字节空信封；Mineradio 唯一在野实现读
+    /// 集合也只走 PC 形态，从不走 Web 形态）。
+    private func nativePcAppURL(
+        host: String, path: String, deviceID: String,
+        extra: [(String, String)] = []
+    ) -> URL? {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = host
+        components.path = path
+        var items = [
+            URLQueryItem(name: "aid", value: "386088"),
+            URLQueryItem(name: "app_name", value: "luna_pc"),
+            URLQueryItem(name: "region", value: "cn"),
+            URLQueryItem(name: "geo_region", value: "cn"),
+            URLQueryItem(name: "os_region", value: "cn"),
+            URLQueryItem(name: "sim_region", value: ""),
+            URLQueryItem(name: "device_id", value: deviceID),
+            URLQueryItem(name: "cdid", value: ""),
+            URLQueryItem(
+                name: "iid", value: pcAppInstallID(deviceID)),
+            URLQueryItem(name: "version_name", value: "3.3.0"),
+            URLQueryItem(name: "version_code", value: "30030000"),
+            URLQueryItem(name: "channel", value: "official"),
+            URLQueryItem(name: "build_mode", value: "master"),
+            URLQueryItem(name: "network_carrier", value: ""),
+            URLQueryItem(name: "ac", value: "wifi"),
+            URLQueryItem(
+                name: "tz_name", value: "Asia/Shanghai"),
+            URLQueryItem(name: "resolution", value: ""),
+            URLQueryItem(
+                name: "device_platform", value: "windows"),
+            URLQueryItem(name: "device_type", value: "Windows"),
+            URLQueryItem(
+                name: "os_version", value: "Windows 11"),
+            URLQueryItem(name: "fp", value: deviceID),
+        ]
+        for (name, value) in extra {
+            items.append(URLQueryItem(name: name, value: value))
+        }
+        components.queryItems = items
+        return components.url
+    }
+
+    /// iid = device_id + 1（13 位毫秒串在 Int64 内
+    /// 安全，与 passportInstallID 的 16 位设备号无
+    /// 关——PC 形态的 device_id 是每轮现生成的时间
+    /// 串，照 Mineradio 原样）。
+    private func pcAppInstallID(_ deviceID: String) -> String {
+        String((Int64(deviceID) ?? 0) + 1)
+    }
+
+    /// v93：PC 客户端形态请求头——Mineradio
+    /// qishuiWebHeaders(pcApp) 逐项：LunaPC UA + 三
+    /// 枚 x-luna 头；Cookie 仍只发 sessionid 一枚。
+    private static func nativePcAppHeaders(
+        cookieHeader: String
+    ) -> [String: String] {
+        [
+            "Accept": "application/json,text/plain,*/*",
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": "LunaPC/3.3.0(359450208)",
+            "x-luna-background-type": "foreground",
+            "x-luna-is-background-req": "0",
+            "x-luna-is-local-user": "1",
+            "Cookie": cookieHeader,
+        ]
+    }
+
     /// v87：原生面统一凭证头——候选定序首位（v86 候选制
     /// 的胜者已由 orderedSessionCandidates 置顶）→ 存量
     /// 整罐摘 sessionid → 传入罐摘头。全原生面（拉取 /
@@ -2622,6 +2786,9 @@ final class QishuiClient: ObservableObject {
     /// Segment（回N / err码 / 原话前60字），由调用方
     /// 回落开放面。摘不到 sessionid 按无凭证失败。
     func nativeLikedSongs(cookie: String) async -> [Song]? {
+        // v93：逐发轨迹按轮重置（recordFetchAttempt 逐
+        // 发累积发布，见轨迹注）。
+        fetchAttemptTrail = []
         // v86：候选制优先——有候选表先走候选路（逐枚试
         // 到真数据）；无候选表走下方旧罐路（回退，逐字
         // 旧行为）。
@@ -2661,13 +2828,23 @@ final class QishuiClient: ObservableObject {
     private func nativeLikedSongs(
         candidates: [QishuiSessionCandidate]
     ) async -> [Song]? {
+        // v93：PC 优先记在时先跑 PC 轮转（集合端点只
+        // 认 PC 形态一旦拉通即落盘），Web 轮转退为兜
+        // 底；记不在时 Web 先行、全空再补 PC 轮转
+        // （见函数尾与 pcAppLikedSongs）。
+        if Self.pcAppPreferred,
+           let songs = await pcAppLikedSongs(
+            candidates: candidates) {
+            return songs
+        }
         var lastProbe = "原生拉[err地址]"
         var used: QishuiSessionCandidate?
         var everyEmpty = true
         for candidate in candidates {
             used = candidate
             let outcome = await nativeFetchAllHosts(
-                cookieHeader: "sessionid=\(candidate.value);")
+                cookieHeader: "sessionid=\(candidate.value);",
+                trailDomain: Self.trailDomainText(candidate))
             lastProbe = outcome.probe
             if let songs = outcome.songs {
                 Self.sessionWinnerID =
@@ -2690,7 +2867,8 @@ final class QishuiClient: ObservableObject {
            shape == "S2" || shape == "S3",
            let shapeHeader = Self.nativeWinningCookieHeader() {
             let retry = await nativeFetchAllHosts(
-                cookieHeader: shapeHeader)
+                cookieHeader: shapeHeader,
+                trailDomain: Self.trailDomainText(winner))
             lastProbe = retry.probe
             used = winner
             if let songs = retry.songs {
@@ -2702,9 +2880,51 @@ final class QishuiClient: ObservableObject {
                     .probeWithCandidate(retry.probe, winner)
                 return songs
             }
+            if !retry.allEmpty { everyEmpty = false }
+        }
+        // v93：Web 形状全轮收口仍全空（everyEmpty）且
+        // PC 优先记不在 → 补一轮 PC 客户端形态轮转：
+        // 集合端点疑只认 PC 形态（Mineradio 唯一在野
+        // 实现读集合从不走 Web 形态）。
+        if everyEmpty, !Self.pcAppPreferred,
+           let songs = await pcAppLikedSongs(
+            candidates: candidates) {
+            return songs
         }
         nativeFetchProbeSegment = Self.probeWithCandidate(
             lastProbe, used)
+        return nil
+    }
+
+    /// v93：PC 客户端形态轮转——候选序与 Web 轮转同
+    /// （验证胜者领衔、orderedSessionCandidates 已定
+    /// 序），主机序 api5-lq 先行（pcAppFetchHosts）；
+    /// device_id 每轮生成一次（当前毫秒时间串）、整
+    /// 轮复用。带真 data 载荷即收口：解析出歌集回歌
+    /// 集；载荷在而 0 首（real）同样收口回 nil——会
+    /// 话已找对、问题不在形状/候选；空信封继续轮
+    /// 转。拉通即落 pcAppPreferred，之后每轮先跑本
+    /// 轮转、Web 只作兜底。
+    private func pcAppLikedSongs(
+        candidates: [QishuiSessionCandidate]
+    ) async -> [Song]? {
+        let deviceID = String(
+            Int64(Date().timeIntervalSince1970 * 1000))
+        for candidate in candidates {
+            let outcome = await nativeFetchAllHosts(
+                cookieHeader: "sessionid=\(candidate.value);",
+                trailDomain: Self.trailDomainText(candidate),
+                pcAppDeviceID: deviceID)
+            if let songs = outcome.songs {
+                Self.sessionWinnerID =
+                    Self.candidateID(candidate)
+                Self.pcAppPreferred = true
+                nativeFetchProbeSegment = Self
+                    .probeWithCandidate(outcome.probe, candidate)
+                return songs
+            }
+            if outcome.real { return nil }
+        }
         return nil
     }
 
@@ -2716,34 +2936,63 @@ final class QishuiClient: ObservableObject {
     /// v92：加 allEmpty——本轮每一发都是空信封（候选
     /// 路据此触发胜者形状复试，见 nativeLikedSongs
     /// (candidates:)）。
+    /// v93：加形状分发——pcAppDeviceID 在场走 PC 客户
+    /// 端形态：主机序换 pcAppFetchHosts（api5-lq 先
+    /// 行）、URL/头换 PC 构造；不在场逐字旧 Web 形
+    /// 态。trailDomain 供逐发轨迹记候选域（见
+    /// recordFetchAttempt）；success 的 probe 改回当
+    /// 前轨迹全文（逐发段已含该发的「回N」）。
     private func nativeFetchAllHosts(
-        cookieHeader: String
+        cookieHeader: String,
+        trailDomain: String = "罐",
+        pcAppDeviceID: String? = nil
     ) async -> (songs: [Song]?, probe: String,
                 real: Bool, allEmpty: Bool) {
-        var lastProbe = "原生拉[err地址]"
         var sawReal = false
         var allEmpty = true
-        for host in Self.nativeFetchHosts {
-            guard let url = nativeWebURL(
-                host: host,
-                path: "/luna/pc/me/collection/mixed",
-                extra: [("cursor", ""), ("count", "50")]) else {
+        let hosts = pcAppDeviceID != nil
+            ? Self.pcAppFetchHosts : Self.nativeFetchHosts
+        for host in hosts {
+            let url: URL?
+            if let deviceID = pcAppDeviceID {
+                url = nativePcAppURL(
+                    host: host,
+                    path: "/luna/pc/me/collection/mixed",
+                    deviceID: deviceID,
+                    extra: [("cursor", ""), ("count", "50")])
+            } else {
+                url = nativeWebURL(
+                    host: host,
+                    path: "/luna/pc/me/collection/mixed",
+                    extra: [("cursor", ""), ("count", "50")])
+            }
+            guard let url else {
                 continue
             }
             switch await nativeFetchAttempt(
-                url: url, cookieHeader: cookieHeader) {
+                url: url,
+                headers: pcAppDeviceID != nil
+                    ? Self.nativePcAppHeaders(
+                        cookieHeader: cookieHeader)
+                    : Self.nativeWebHeaders(
+                        cookieHeader: cookieHeader,
+                        isPost: false),
+                trailDomain: trailDomain,
+                trailShape: pcAppDeviceID != nil ? "PC" : "网") {
             case .success(let songs):
-                return (songs, "原生拉[回\(songs.count)]",
+                return (songs, nativeFetchProbeSegment,
                         true, false)
             case .definitive(let probe):
                 return (nil, probe, true, false)
-            case .retryable(let probe, let real, let empty):
-                lastProbe = probe
+            case .retryable(_, let real, let empty):
                 if real { sawReal = true }
                 if !empty { allEmpty = false }
             }
         }
-        return (nil, lastProbe, sawReal, allEmpty)
+        // v93：耗尽回当前轨迹全文（逐发段已逐发发布进
+        // nativeFetchProbeSegment），不再回最后一发的
+        // 长格式段覆盖轨迹。
+        return (nil, nativeFetchProbeSegment, sawReal, allEmpty)
     }
 
     /// v86：探针段拼候选标记——域名小写去前导点，
@@ -2766,21 +3015,34 @@ final class QishuiClient: ObservableObject {
     /// 原生拉单主机一发：请求 + 信封判读 + 防御解析
     /// （与 v73–v78 的单发逻辑逐项同，只是结论改走
     /// NativeFetchAttempt 供双主机回退编排）。
+    /// v93：头由调用方按形状备好传入（Web / PC 两
+    /// 套）；每一出口先经 recordFetchAttempt 记逐发
+    /// 轨迹段（判读口径：网络断 码-1、不可解析 码-2、
+    /// HTTP/信封码 码X、空信封 空、真载荷 0 首 码0、
+    /// 成集 回N），探针自此逐发可定界。
     private func nativeFetchAttempt(
-        url: URL, cookieHeader: String
+        url: URL, headers: [String: String],
+        trailDomain: String, trailShape: String
     ) async -> NativeFetchAttempt {
+        let host = url.host
         let data: Data
         let response: HTTPURLResponse
         do {
             (data, response) = try await passportRawRequest(
-                url: url, method: "GET",
-                headers: Self.nativeWebHeaders(
-                    cookieHeader: cookieHeader, isPost: false))
+                url: url, method: "GET", headers: headers)
         } catch {
+            recordFetchAttempt(
+                domain: trailDomain, shape: trailShape,
+                host: host, verdict: "码-1", bytes: 0)
             return .retryable(
                 probe: "原生拉[err网络]", real: false, empty: false)
         }
         guard (200..<300).contains(response.statusCode) else {
+            recordFetchAttempt(
+                domain: trailDomain, shape: trailShape,
+                host: host,
+                verdict: "码\(response.statusCode)",
+                bytes: data.count)
             return .retryable(
                 probe: "原生拉[err\(response.statusCode)]",
                 real: false, empty: false)
@@ -2790,6 +3052,9 @@ final class QishuiClient: ObservableObject {
                 .prefix(60))
         guard let root = QishuiJSON.parse(data) else {
             // v84：解析失败探针补包体总长（原话仍留前 60 字）。
+            recordFetchAttempt(
+                domain: trailDomain, shape: trailShape,
+                host: host, verdict: "码-2", bytes: data.count)
             return .retryable(
                 probe: "原生拉[原话 长\(data.count) \(rawHead)]",
                 real: false, empty: false)
@@ -2806,6 +3071,10 @@ final class QishuiClient: ObservableObject {
                 ? QishuiJSON.num(root, key)
                 : QishuiJSON.num(dataDict, key)
             if code != 0 {
+                recordFetchAttempt(
+                    domain: trailDomain, shape: trailShape,
+                    host: host, verdict: "码\(code)",
+                    bytes: data.count)
                 return .retryable(
                     probe: "原生拉[败 code=\(code)]",
                     real: false, empty: false)
@@ -2896,11 +3165,22 @@ final class QishuiClient: ObservableObject {
                 && (Set(root.keys).isSubset(
                         of: ["status_info", "status_code"])
                     || data.count <= 200)
+            // v93：轨迹判读——空信封记「空」；带真载荷
+            // 而 0 首（信封码 0）记「码0」。
+            recordFetchAttempt(
+                domain: trailDomain, shape: trailShape,
+                host: host,
+                verdict: emptyEnvelope ? "空" : "码0",
+                bytes: data.count)
             return .retryable(
                 probe: probe,
                 real: !dataDict.isEmpty && !emptyEnvelope,
                 empty: emptyEnvelope)
         }
+        recordFetchAttempt(
+            domain: trailDomain, shape: trailShape,
+            host: host, verdict: "回\(songs.count)",
+            bytes: data.count)
         return .success(songs)
     }
 
