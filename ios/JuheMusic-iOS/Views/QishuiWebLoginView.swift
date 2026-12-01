@@ -36,6 +36,10 @@ struct QishuiWebLoginView: View {
     /// 还是被差门跳过）。单开一行不占 hint——fit 2.5
     /// 秒一拍，共用会把登录提示冲掉。
     @State private var fitDebug: String?
+    /// v88：验证诊断小字（普查一行 + 逐发记录）——从
+    /// 落盘记录读回渲染，离页重进仍在；进入页面与每次
+    /// 检测后刷新（refreshDiag）。
+    @State private var diagLines: [String] = []
 
     var body: some View {
         NavigationStack {
@@ -59,6 +63,18 @@ struct QishuiWebLoginView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
+                    }
+                    if !diagLines.isEmpty {
+                        ScrollView {
+                            Text(diagLines.joined(separator: "\n"))
+                                .font(.system(.caption2,
+                                              design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity,
+                                       alignment: .leading)
+                        }
+                        .frame(maxHeight: 132)
                     }
                     Button("完成登录 / 检测") {
                         Task { await check(manual: true) }
@@ -86,6 +102,9 @@ struct QishuiWebLoginView: View {
             // 会话键一出现（且与上次验证过的不同）就自动验证，
             // 验证通自动关页，用户连按钮都不用点。
             .task {
+                // v88：进页先把上轮落盘的诊断读回来（离页
+                // 重进不丢证据）。
+                refreshDiag()
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 2_500_000_000)
                     if Task.isCancelled { return }
@@ -96,6 +115,7 @@ struct QishuiWebLoginView: View {
                     // 只走离页 resetZoom；放 handedOff 判断
                     // 之前，让关页这拍的诊断也留得下。
                     fitDebug = await store.fitZoom()
+                    refreshDiag()
                     if handedOff { return }
                     await autoOpenLoginIfNeeded()
                 }
@@ -136,15 +156,33 @@ struct QishuiWebLoginView: View {
         // v86：候选（带域名）一并交验证——扁平字典只作
         // 整罐落盘与指纹，验哪枚 sessionid 靠候选逐个试。
         let candidates = await store.readSessionCandidates()
+        // v88：收割普查（全域 cookie 名清单、不含值）
+        // 随每次验证落盘——候选过滤漏了哪个域/名，普
+        // 查行一眼可见。
+        let census = await store.readCookieCensus()
+        QishuiClient.saveWebLoginCensus(census)
         let ok = await QishuiClient.shared
             .acceptWebLoginCookies(cookies, candidates: candidates)
         validating = false
+        refreshDiag()
         if ok {
             handedOff = true
             dismiss()
         } else {
             hint = "已检测到登录，但原生接口没认这份会话——可以先在网页里确认已登录，再点一次检测。"
         }
+    }
+
+    /// v88：诊断小字刷新——普查摘要一行在前、验证逐发
+    /// 记录在后，全从落盘读回（QishuiClient 的 v88 诊
+    /// 断口），页面状态不持有原件。
+    private func refreshDiag() {
+        var lines: [String] = []
+        if let census = QishuiClient.webLoginCensusSummary() {
+            lines.append(census)
+        }
+        lines += QishuiClient.webLoginAttemptLines()
+        diagLines = lines
     }
 
     /// v75：轮询同一拍的自动点登录——还没检测到会话、
@@ -270,14 +308,27 @@ final class QishuiWebViewStore: ObservableObject {
     /// v84 追加修正：无弹窗支停掉每拍无条件复位（判据
     /// 漏检时正是它把用户捏住的缩放拉回，候选 1），只
     /// 回诊断不动 pageZoom / contentOffset。
+    /// v88：兜底贴合——弹窗量不到时（竖屏真机常态：
+    /// 判据漏检、疑弹窗藏在 iframe 里）改按整页内容
+    /// 宽算：JS 同拍带回 cw（documentElement/body 的
+    /// scrollWidth、全元素最大 offsetWidth、同源
+    /// iframe 内宽取大）与 iw（innerWidth），cw 溢出
+    /// iw 时目标 = iw / cw 直接贴合整页，二维码整页
+    /// 可见不必手捏；诊断行带 CW/IW/目标/来源（弹
+    /// 窗/兜底/无）。子帧覆盖说明：evaluateJavaScript
+    /// 只在主帧执行、WKWebView 无公开的全帧枚举
+    /// API；pageZoom 缩的是整页（含 iframe），主帧
+    /// 量到的整页宽已够定目标，故兜底只靠主帧。
     func fitZoom() async -> String {
         guard let webView else { return "fit:无webView" }
         let js = """
         (function(){
-          var dialog = false, dlgL = null, dlgW = null;
+          var dialog = false, dlgL = null, dlgW = null, maxW = 0;
           var all = document.querySelectorAll('div,span,a,button,input');
           for (var i = 0; i < all.length; i++) {
             var e = all[i];
+            if (e.offsetWidth && e.offsetWidth > maxW) { maxW = e.offsetWidth; }
+            if (dialog) { continue; }
             var r = e.getBoundingClientRect();
             var t = e.innerText || e.value || '';
             if (r.width > 0 && r.height > 0 && (t.indexOf('获取验证码') >= 0 || t.indexOf('验证码登录') >= 0)) {
@@ -285,10 +336,21 @@ final class QishuiWebViewStore: ObservableObject {
               var card = e;
               while (card && !(card.offsetWidth >= 600)) { card = card.parentElement; }
               if (card) { var cr = card.getBoundingClientRect(); dlgL = cr.left; dlgW = cr.width; }
-              break;
             }
           }
-          return JSON.stringify({dialog: dialog, dlgL: dlgL, dlgW: dlgW});
+          var cw = Math.max(
+            document.documentElement ? (document.documentElement.scrollWidth || 0) : 0,
+            document.body ? (document.body.scrollWidth || 0) : 0,
+            maxW);
+          var frames = document.querySelectorAll('iframe');
+          for (var j = 0; j < frames.length; j++) {
+            if (frames[j].offsetWidth && frames[j].offsetWidth > cw) { cw = frames[j].offsetWidth; }
+            try {
+              var d = frames[j].contentDocument;
+              if (d && d.documentElement && d.documentElement.scrollWidth > cw) { cw = d.documentElement.scrollWidth; }
+            } catch (err) {}
+          }
+          return JSON.stringify({dialog: dialog, dlgL: dlgL, dlgW: dlgW, cw: cw, iw: window.innerWidth});
         })()
         """
         let raw = await evaluateJS(js)
@@ -298,12 +360,12 @@ final class QishuiWebViewStore: ObservableObject {
             return "fit:JS无回值 pz\(Self.zoomText(webView.pageZoom))"
         }
         let pz0 = webView.pageZoom
-        if dialog {
-            // 弹窗在场却没量到卡片：本轮不动，等下一轮。
-            guard let dlgW = obj["dlgW"] as? CGFloat, dlgW > 0,
-                  let dlgL = obj["dlgL"] as? CGFloat else {
-                return "fit:弹窗在·卡未找到 pz\(Self.zoomText(pz0))"
-            }
+        let cw = obj["cw"] as? CGFloat ?? 0
+        let iw = obj["iw"] as? CGFloat
+            ?? webView.bounds.width
+        if dialog,
+           let dlgW = obj["dlgW"] as? CGFloat, dlgW > 0,
+           let dlgL = obj["dlgL"] as? CGFloat {
             let target = min(1, max(0.20,
                 pz0 * webView.bounds.width / dlgW))
             let applied = abs(pz0 - target) > 0.02
@@ -320,14 +382,39 @@ final class QishuiWebViewStore: ObservableObject {
                 + " 目标\(Self.zoomText(target))"
                 + (applied ? " 已应用" : " 差门跳过")
                 + (nudged ? " 挪位" : "")
-        } else {
-            // v84 追加修正：页面开着时无弹窗支不复位——
-            // 弹窗判据漏检的拍若无条件写回 1.0/.zero，会把
-            // 用户正捏住的缩放一松手就拉回去（失效候选 1）。
-            // 该支只回诊断、不动视图；复位只保留离页路径
-            // （onDisappear → resetZoom，逐字不变）。
-            return "fit:无弹窗·不复位 pz\(Self.zoomText(pz0))"
+                + " 源弹窗 CW\(Int(cw)) IW\(Int(iw))"
         }
+        // v88 兜底：弹窗没量到（不在场 / 在场但卡未找
+        // 到）且整页内容宽溢出可视宽时，按 iw / cw 贴
+        // 合整页（含弹窗与二维码），不必手捏；差门与
+        // 弹窗路同（>0.02 才写），量值稳定后自然停手。
+        if cw > iw * 1.02, iw > 0 {
+            let target = min(1, max(0.20, iw / cw))
+            let applied = abs(pz0 - target) > 0.02
+            if applied {
+                webView.pageZoom = target
+            }
+            return (dialog
+                    ? "fit:弹窗在·卡未找到·兜底" : "fit:兜底")
+                + " CW\(Int(cw)) IW\(Int(iw))"
+                + " pz\(Self.zoomText(pz0))→\(Self.zoomText(webView.pageZoom))"
+                + " 目标\(Self.zoomText(target))"
+                + (applied ? " 已应用" : " 差门跳过")
+                + " 源兜底"
+        }
+        if dialog {
+            // 弹窗在场却没量到卡片、整页又不溢出：本轮
+            // 不动，等下一轮（旧口径保留）。
+            return "fit:弹窗在·卡未找到 pz\(Self.zoomText(pz0))"
+                + " CW\(Int(cw)) IW\(Int(iw)) 源无"
+        }
+        // v84 追加修正：页面开着时无弹窗支不复位——
+        // 弹窗判据漏检的拍若无条件写回 1.0/.zero，会把
+        // 用户正捏住的缩放一松手就拉回去（失效候选 1）。
+        // 该支只回诊断、不动视图；复位只保留离页路径
+        // （onDisappear → resetZoom，逐字不变）。
+        return "fit:无弹窗·不复位 pz\(Self.zoomText(pz0))"
+            + " CW\(Int(cw)) IW\(Int(iw)) 源无"
     }
 
     /// v84：诊断小字用缩放值格式（两位小数）。
@@ -387,6 +474,22 @@ final class QishuiWebViewStore: ObservableObject {
                 value: cookie.value))
         }
         return result
+    }
+
+    /// v88：收割普查——webview 存储里全部 cookie 的
+    /// 「域名 → 名」清单：不分域（候选过滤之外的域也
+    /// 收）、绝不记值。候选若漏了关键域/名，靠它定界。
+    func readCookieCensus() async -> [String: [String]] {
+        guard let webView else { return [:] }
+        let store = webView.configuration.websiteDataStore.httpCookieStore
+        let all: [HTTPCookie] = await withCheckedContinuation { continuation in
+            store.getAllCookies { continuation.resume(returning: $0) }
+        }
+        var names: [String: Set<String>] = [:]
+        for cookie in all {
+            names[cookie.domain, default: []].insert(cookie.name)
+        }
+        return names.mapValues { $0.sorted() }
     }
 }
 
