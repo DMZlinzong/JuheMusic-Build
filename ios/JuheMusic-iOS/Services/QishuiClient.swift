@@ -407,6 +407,20 @@ enum QishuiError: LocalizedError {
     }
 }
 
+/// v86：汽水网页登录收割的会话候选——一枚带域名的
+/// sessionid / sessionid_ss。旧收割把 cookie 按名扁平进
+/// 字典（跨域同名只剩一枚、可能存错域那枚），原生拉回
+/// 106 字节空信封（v85 设备定界）；候选制按 (domain,
+/// name, value) 全量留存、逐个试到真数据为止。meProfile
+/// = 登录验证时 /luna/pc/me 是否见到真档案（随候选落盘，
+/// 原生拉探针据此标「·me有档」）。
+struct QishuiSessionCandidate: Codable, Equatable {
+    var domain: String
+    var name: String
+    var value: String
+    var meProfile: Bool = false
+}
+
 /// 汽水 vault record（安卓落盘 JSON 的同名字段）：
 /// {device, key, ticket, ts(=服务端 ts_sign), cert, uid, nickname}。
 struct QishuiRecord {
@@ -656,6 +670,18 @@ final class QishuiClient: ObservableObject {
         // v72：原生登录状态初值 = Keychain 里有无 passport
         // Cookie（init 内直写存储属性，不经发布通道）。
         passportLoggedIn = Self.loadPassportCookie() != nil
+        // v86：昵称初值从存储读回（无值即 nil，设置行退
+        // 「已登录」，补拉走 refreshPassportProfileIfNeeded）。
+        passportNickname = UserDefaults.standard.string(
+            forKey: Self.passportNicknameDefaultsKey)
+        // v87：原生登录即汽水唯一登录——存量设备只有
+        // passport Cookie、SessionStore 无会话时补一枚标
+        // 记会话，让既有以 session(for:.qishui) 为闸的装
+        // 配（推荐装配等）认得原生登录态（见
+        // syncNativeSessionMarker）。
+        if passportLoggedIn {
+            Self.syncNativeSessionMarker(nickname: passportNickname)
+        }
     }
 
     // MARK: 设备串（record.device；无则生成并持久化，安卓同语义）
@@ -694,9 +720,112 @@ final class QishuiClient: ObservableObject {
     private static let passportSessionKeys =
         ["sessionid", "sessionid_ss", "sid_tt", "sid_guard"]
 
+    // MARK: v86 候选制存储（候选表 + 胜者，UserDefaults）
+
+    private static let sessionCandidatesDefaultsKey =
+        "qishui.passport.sessionCandidates"
+    private static let sessionWinnerDefaultsKey =
+        "qishui.passport.sessionWinner"
+    /// v86（汽水合并一行）：原生档案昵称存储键——设置页
+    /// 合并行显示它（无则退「已登录」）。
+    private static let passportNicknameDefaultsKey =
+        "qishui.passport.nickname"
+
+    static func candidateID(_ candidate: QishuiSessionCandidate)
+        -> String {
+        "\(candidate.domain)|\(candidate.name)"
+    }
+
+    static func loadSessionCandidates()
+        -> [QishuiSessionCandidate] {
+        guard let data = UserDefaults.standard.data(
+                forKey: sessionCandidatesDefaultsKey),
+              let decoded = try? JSONDecoder().decode(
+                [QishuiSessionCandidate].self, from: data)
+        else { return [] }
+        return decoded
+    }
+
+    static func saveSessionCandidates(
+        _ candidates: [QishuiSessionCandidate]
+    ) {
+        if let data = try? JSONEncoder().encode(candidates) {
+            UserDefaults.standard.set(
+                data, forKey: sessionCandidatesDefaultsKey)
+        }
+    }
+
+    static var sessionWinnerID: String? {
+        get {
+            UserDefaults.standard.string(
+                forKey: sessionWinnerDefaultsKey)
+        }
+        set {
+            if let newValue {
+                UserDefaults.standard.set(
+                    newValue, forKey: sessionWinnerDefaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(
+                    forKey: sessionWinnerDefaultsKey)
+            }
+        }
+    }
+
+    /// 候选域名优先级：music.douyin.com 本尊先，douyin.com
+    /// 家族次之，qishui.com 再次，其余垫底（登录弹窗跨
+    /// music.douyin.com / douyin 系域名，sessionid 以本尊
+    /// 域签发的为准）。
+    static func sessionDomainPriority(_ domain: String) -> Int {
+        let lowered = domain.lowercased()
+        let bare = lowered.hasPrefix(".")
+            ? String(lowered.dropFirst()) : lowered
+        if bare == "music.douyin.com" { return 0 }
+        if bare == "douyin.com"
+            || bare.hasSuffix(".douyin.com") { return 1 }
+        if bare == "qishui.com"
+            || bare.hasSuffix(".qishui.com") { return 2 }
+        return 3
+    }
+
+    /// 候选定序：去重（domain+name+value）与空值剔除后，
+    /// 胜者（上轮胜出者）置顶，其余按域名优先级、同级
+    /// 保收割原序。
+    static func orderedSessionCandidates(
+        _ candidates: [QishuiSessionCandidate]
+    ) -> [QishuiSessionCandidate] {
+        var seen: Set<String> = []
+        var unique: [QishuiSessionCandidate] = []
+        for candidate in candidates {
+            guard !candidate.value.isEmpty else { continue }
+            let key = candidateID(candidate)
+                + "|" + candidate.value
+            if seen.insert(key).inserted {
+                unique.append(candidate)
+            }
+        }
+        let winner = sessionWinnerID
+        return unique.enumerated().sorted { a, b in
+            let aWin = winner != nil
+                && candidateID(a.element) == winner
+            let bWin = winner != nil
+                && candidateID(b.element) == winner
+            if aWin != bWin { return aWin }
+            let aPri = sessionDomainPriority(a.element.domain)
+            let bPri = sessionDomainPriority(b.element.domain)
+            if aPri != bPri { return aPri < bPri }
+            return a.offset < b.offset
+        }.map { $0.element }
+    }
+
     /// 设置页汽水原生登录行据此显示状态（init 按 Keychain
     /// 有无 Cookie 定初值，登录成功/退出时同步更新）。
     @Published private(set) var passportLoggedIn: Bool = false
+
+    /// v86（汽水合并一行）：原生档案昵称（/luna/pc/me 的
+    /// nickname），设置页合并行优先显示它；init 从存储
+    /// 读回，登录验证通过时随档案一并落盘，老会话缺失时
+    /// 由 refreshPassportProfileIfNeeded 补拉一次。
+    @Published private(set) var passportNickname: String?
 
     /// 本次登录流程的 Cookie 罐（取码响应起收，逐轮合并；
     /// 手动收 Set-Cookie，不依赖系统罐）。
@@ -799,8 +928,26 @@ final class QishuiClient: ObservableObject {
         setPassportLoggedIn(true)
     }
 
-    /// 退出原生登录：只清 passport Cookie 键；开放面
-    /// record、SessionStore 会话一概不动。
+    /// v87：原生登录的 SessionStore 标记会话——无 ticket
+    /// 字段（QishuiRecord(session:) 解出 isUsable=false，
+    /// 残留开放面调用只会如实失败、不会误用死票），纯作
+    /// 「汽水已登录」的全 App 闸口令，provider 记
+    /// qishui-native 以便区分。已有会话（含旧开放面记录）
+    /// 不覆盖。
+    static func syncNativeSessionMarker(nickname: String?) {
+        let store = SessionStore.shared
+        guard store.session(for: .qishui) == nil else { return }
+        store.save(MusicSession(
+            source: .qishui, accountID: "qishui-native",
+            server: nil, provider: "qishui-native", revision: 0,
+            credential: nil, expiresAt: nil,
+            displayName: nickname
+        ))
+    }
+
+    /// 退出原生登录：清 passport Cookie 键。
+    /// v87：原生即唯一登录，SessionStore 标记会话一并清
+    ///（v86 设置页退出本来也清 .qishui，双清无害）。
     func clearPassportLogin() {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -811,7 +958,51 @@ final class QishuiClient: ObservableObject {
         // v84：UserDefaults 备份一并清。
         UserDefaults.standard.removeObject(
             forKey: Self.passportCookieDefaultsKey)
+        // v86：候选表与胜者一并清（候选即凭证，不留残档）。
+        UserDefaults.standard.removeObject(
+            forKey: Self.sessionCandidatesDefaultsKey)
+        Self.sessionWinnerID = nil
+        // v86（汽水合并一行）：昵称一并清。
+        UserDefaults.standard.removeObject(
+            forKey: Self.passportNicknameDefaultsKey)
+        setPassportNicknameValue(nil)
+        // v87：标记会话一并清（见函数头注）。
+        SessionStore.shared.clear(.qishui)
         setPassportLoggedIn(false)
+    }
+
+    /// v86：昵称发布（setPassportLoggedIn 同款主线程派发）。
+    private func setPassportNicknameValue(_ value: String?) {
+        if Thread.isMainThread {
+            passportNickname = value
+        } else {
+            Task { @MainActor [weak self] in
+                self?.passportNickname = value
+            }
+        }
+    }
+
+    /// v86：昵称落盘 + 发布（登录验证见档案时调用）。
+    private func savePassportNickname(_ nickname: String?) {
+        guard let nickname, !nickname.isEmpty else { return }
+        UserDefaults.standard.set(
+            nickname, forKey: Self.passportNicknameDefaultsKey)
+        setPassportNicknameValue(nickname)
+    }
+
+    /// v86：老会话补拉昵称——已有 passport Cookie 但昵称
+    /// 缺失（v85 及更早登录没存）时，用存量整罐摘头验一
+    /// 次 /me，见档案就把昵称存下；设置页出现时调用，
+    /// 有昵称后不再重复拉。失败静默。
+    func refreshPassportProfileIfNeeded() async {
+        guard passportNickname == nil,
+              let cookie = Self.loadPassportCookie(),
+              let header = Self.nativeSessionCookieHeader(
+                from: cookie) else { return }
+        let check = await nativeMeCheck(cookieHeader: header)
+        if check.verdict == .ok, check.hasProfile {
+            savePassportNickname(check.nickname)
+        }
     }
 
     /// v74：官网页登录（QishuiWebLoginView 内嵌
@@ -826,8 +1017,22 @@ final class QishuiClient: ObservableObject {
     /// 络式，见 noteWebLoginProbe）——已存的
     /// passport Cookie 一概不覆盖。空串/无会话键直接
     /// false。
+    /// v86：验证硬化 + 候选制——/me 只回 status_info 的
+    /// 空信封（106 字节、无 data，v85 设备定界）不再算
+    /// 认：落盘门槛改为信封 ok 且见真档案（nativeMe-
+    /// HasProfile）；带域名候选时逐个验，首个双过者胜
+    /// 出落盘（候选表 + 胜者 + 既有整罐照存），全败按
+    /// 无档 > 被拒 > 不可达记探针、不落盘。旧签名保留
+    /// 为空候选转发，调用面不变。
     func acceptWebLoginCookies(
         _ cookies: [String: String]
+    ) async -> Bool {
+        await acceptWebLoginCookies(cookies, candidates: [])
+    }
+
+    func acceptWebLoginCookies(
+        _ cookies: [String: String],
+        candidates rawCandidates: [QishuiSessionCandidate]
     ) async -> Bool {
         let hasSession = Self.passportSessionKeys.contains {
             !(cookies[$0] ?? "").isEmpty
@@ -837,10 +1042,56 @@ final class QishuiClient: ObservableObject {
             .map { "\($0.key)=\($0.value)" }.sorted()
             .joined(separator: "; ")
         guard hasSession, !candidate.isEmpty else { return false }
-        let verdict = await nativeEnvelopeValid(cookie: candidate)
+        let candidates = Self.orderedSessionCandidates(
+            rawCandidates)
+        if !candidates.isEmpty {
+            var working = candidates
+            var sawNoProfile = false
+            var rejection: WebLoginVerdict?
+            for idx in working.indices {
+                let (verdict, hasProfile, nickname) =
+                    await nativeMeCheck(
+                        cookieHeader:
+                            "sessionid=\(working[idx].value);")
+                if verdict == .ok, hasProfile {
+                    working[idx].meProfile = true
+                    Self.saveSessionCandidates(working)
+                    Self.sessionWinnerID =
+                        Self.candidateID(working[idx])
+                    noteWebLoginProbe(.ok)
+                    savePassportCookie(candidate)
+                    savePassportNickname(nickname)
+                    Self.syncNativeSessionMarker(nickname: nickname)
+                    return true
+                }
+                if verdict == .ok { sawNoProfile = true }
+                if case .rejected = verdict, rejection == nil {
+                    rejection = verdict
+                }
+            }
+            noteWebLoginProbe(
+                sawNoProfile ? .noProfile
+                    : (rejection ?? .unreachable))
+            return false
+        }
+        // 无候选（旧路）：整罐摘 sessionid 验，同样须见档案。
+        guard let cookieHeader =
+                Self.nativeSessionCookieHeader(from: candidate)
+        else {
+            noteWebLoginProbe(.unreachable)
+            return false
+        }
+        let (verdict, hasProfile, nickname) = await nativeMeCheck(
+            cookieHeader: cookieHeader)
+        if verdict == .ok, !hasProfile {
+            noteWebLoginProbe(.noProfile)
+            return false
+        }
         noteWebLoginProbe(verdict)
         if verdict == .ok {
             savePassportCookie(candidate)
+            savePassportNickname(nickname)
+            Self.syncNativeSessionMarker(nickname: nickname)
         }
         return verdict == .ok
     }
@@ -850,10 +1101,14 @@ final class QishuiClient: ObservableObject {
     /// 的码与原话供探针定因）；unreachable = 两主机
     /// 都没拿到可用信封（摘不到 sessionid / 网络错 /
     /// 非 2xx / 不可解析）。
+    /// v86：加 noProfile——信封 ok 但 /me 无真档案
+    /// （空信封式回包），落盘门槛不认（见
+    /// acceptWebLoginCookies）。
     private enum WebLoginVerdict: Equatable {
         case ok
         case rejected(code: Int64, message: String)
         case unreachable
+        case noProfile
     }
 
     /// v79：候选 Cookie 信封验证——改 Mineradio 的验
@@ -864,6 +1119,8 @@ final class QishuiClient: ObservableObject {
     /// 主机都未通才算未认。只判信封不取歌。v80：结
     /// 论改回三态（见 WebLoginVerdict），请求形态与
     /// v79 逐项同。
+    /// v86：函数体拆到 nativeMeCheck（按现成单枚头），
+    /// 本函数只剩整罐摘头转发，判读逐字不变。
     private func nativeEnvelopeValid(
         cookie: String
     ) async -> WebLoginVerdict {
@@ -871,6 +1128,23 @@ final class QishuiClient: ObservableObject {
                 Self.nativeSessionCookieHeader(from: cookie) else {
             return .unreachable
         }
+        return await nativeMeCheck(
+            cookieHeader: cookieHeader).verdict
+    }
+
+    /// v86：/luna/pc/me 验证核心——信封判读与旧
+    /// nativeEnvelopeValid 逐字同（双主机序不变），另
+    /// 回 hasProfile：信封 ok 时 data 内是否见真档案
+    /// （nativeMeHasProfile），及 nickname（设置页合
+    /// 并行显示用，nativeProfileNickname）。空信封
+    /// （仅 status_info、data 缺失）在旧口径下码全 0
+    /// 会判 .ok——正是 v85 存错域 sessionid 也能「验
+    /// 证通」的口子，落盘与否由调用方按 hasProfile
+    /// 再把一道关。
+    private func nativeMeCheck(
+        cookieHeader: String
+    ) async -> (verdict: WebLoginVerdict, hasProfile: Bool,
+                nickname: String?) {
         var rejection: (code: Int64, message: String)?
         for host in Self.nativeReadHosts {
             guard let url = nativeWebURL(
@@ -899,7 +1173,10 @@ final class QishuiClient: ObservableObject {
                     : QishuiJSON.num(dataDict, key)
                 if value != 0 { code = value; break }
             }
-            if code == 0 { return .ok }
+            if code == 0 {
+                return (.ok, Self.nativeMeHasProfile(root: root),
+                        Self.nativeProfileNickname(root: root))
+            }
             var message = QishuiJSON.str(root, "message")
             if message.isEmpty {
                 message = QishuiJSON.str(root, "error_msg")
@@ -913,10 +1190,87 @@ final class QishuiClient: ObservableObject {
             rejection = (code, String(message.prefix(40)))
         }
         if let rejection {
-            return .rejected(code: rejection.code,
-                             message: rejection.message)
+            return (.rejected(code: rejection.code,
+                              message: rejection.message), false, nil)
         }
-        return .unreachable
+        return (.unreachable, false, nil)
+    }
+
+    /// v86：/me 昵称提取——data 内（递归 ≤3 层，与档案
+    /// 判据同深）首个非空 nickname / nick_name /
+    /// screen_name；无则 nil（设置行退「已登录」）。
+    private static func nativeProfileNickname(
+        root: [String: Any]
+    ) -> String? {
+        let data = QishuiJSON.obj(root, "data")
+        guard !data.isEmpty else { return nil }
+        return nativeNicknameHit(in: data, depth: 0)
+    }
+
+    private static func nativeNicknameHit(
+        in dict: [String: Any], depth: Int
+    ) -> String? {
+        for key in ["nickname", "nick_name", "screen_name"] {
+            if let text = dict[key] as? String,
+               !text.isEmpty { return text }
+        }
+        guard depth < 3 else { return nil }
+        for value in dict.values {
+            if let sub = value as? [String: Any],
+               let hit = nativeNicknameHit(
+                in: sub, depth: depth + 1) {
+                return hit
+            }
+            if let subs = value as? [[String: Any]] {
+                for sub in subs {
+                    if let hit = nativeNicknameHit(
+                        in: sub, depth: depth + 1) {
+                        return hit
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// v86：/luna/pc/me 档案判据——data 内（递归 ≤3 层，
+    /// 含子字典与字典数组）见 uid / user_id / id /
+    /// nickname / nick_name / screen_name 任一非空（数
+    /// 值须非 0）即有档案。只有 status_info 的空信封
+    /// data 缺失、恒 false。
+    private static func nativeMeHasProfile(
+        root: [String: Any]
+    ) -> Bool {
+        let data = QishuiJSON.obj(root, "data")
+        guard !data.isEmpty else { return false }
+        return nativeProfileHit(in: data, depth: 0)
+    }
+
+    private static func nativeProfileHit(
+        in dict: [String: Any], depth: Int
+    ) -> Bool {
+        let keys = ["uid", "user_id", "id", "nickname",
+                    "nick_name", "screen_name"]
+        for key in keys {
+            if let text = dict[key] as? String,
+               !text.isEmpty { return true }
+            if let number = dict[key] as? NSNumber,
+               number.int64Value != 0 { return true }
+        }
+        guard depth < 3 else { return false }
+        for value in dict.values {
+            if let sub = value as? [String: Any],
+               nativeProfileHit(in: sub, depth: depth + 1) {
+                return true
+            }
+            if let subs = value as? [[String: Any]] {
+                for sub in subs where nativeProfileHit(
+                    in: sub, depth: depth + 1) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     /// v74：网页登录验证结果记进粘性收藏探针尾（随
@@ -936,6 +1290,8 @@ final class QishuiClient: ObservableObject {
                 : "网页登录[未认 code=\(code) \(message)]"
         case .unreachable:
             segment = "网页登录[未认 网络]"
+        case .noProfile:
+            segment = "网页登录[未认 me无档]"
         }
         if lastCollectionProbe.isEmpty {
             lastCollectionProbe = segment
@@ -1322,6 +1678,175 @@ final class QishuiClient: ObservableObject {
         return headers
     }
 
+    /// v87：原生面统一凭证头——候选定序首位（v86 候选制
+    /// 的胜者已由 orderedSessionCandidates 置顶）→ 存量
+    /// 整罐摘 sessionid → 传入罐摘头。全原生面（拉取 /
+    /// 搜索 / 取址 / 歌词 / 歌单 / 写路）共用这一口；全
+    /// 无返回 nil（调用方按无凭证失败）。
+    static func nativeWinningCookieHeader(
+        fallbackJar: String? = nil
+    ) -> String? {
+        let candidates = orderedSessionCandidates(
+            loadSessionCandidates())
+        if let first = candidates.first {
+            return "sessionid=\(first.value);"
+        }
+        if let jar = loadPassportCookie(),
+           let header = nativeSessionCookieHeader(from: jar) {
+            return header
+        }
+        if let fallbackJar,
+           let header = nativeSessionCookieHeader(
+            from: fallbackJar) {
+            return header
+        }
+        return nil
+    }
+
+    /// v87：本实例的原生凭证头（胜者口径）。
+    private var nativeHeader: String? {
+        Self.nativeWinningCookieHeader(fallbackJar: passportCookie)
+    }
+
+    /// v87：原生面信封业务码判读（与 nativeFetchAttempt
+    /// 同口径：顶层 / data 层 error_code / err_no /
+    /// status_code 任一非 0 即业务失败，回该码；全 0 回 0）。
+    private static func nativeEnvelopeError(
+        _ root: [String: Any]
+    ) -> Int64 {
+        let dataDict = QishuiJSON.obj(root, "data")
+        for key in ["error_code", "err_no", "status_code"] {
+            let value = QishuiJSON.num(root, key) != 0
+                ? QishuiJSON.num(root, key)
+                : QishuiJSON.num(dataDict, key)
+            if value != 0 { return value }
+        }
+        return 0
+    }
+
+    /// v87：原生 GET（Mineradio qishuiWebRequestJson 同
+    /// 形态：胜者 sessionid 单枚 + 四 web 参数 + Electron
+    /// UA；读主机 api 先、api5-lq 兜底——网络 / 非 2xx /
+    /// 不可解析 / 信封非 0 换下一家，全败抛最后一因）。
+    private func nativeGET(
+        path: String, extra: [(String, String)] = []
+    ) async throws -> [String: Any] {
+        guard let cookieHeader = nativeHeader else {
+            throw QishuiError.server("汽水原生登录凭证缺 sessionid")
+        }
+        var lastError: Error = QishuiError.server(
+            "汽水音乐请求地址构造失败")
+        for host in Self.nativeFetchHosts {
+            guard let url = nativeWebURL(
+                host: host, path: path, extra: extra) else {
+                continue
+            }
+            do {
+                let (data, response) = try await passportRawRequest(
+                    url: url, method: "GET",
+                    headers: Self.nativeWebHeaders(
+                        cookieHeader: cookieHeader, isPost: false))
+                guard (200..<300).contains(response.statusCode) else {
+                    Self.lastRawPeek = Self.rawPeekSummary(
+                        status: response.statusCode, data: data)
+                    throw QishuiError.server(
+                        "汽水音乐暂时无法连接 (HTTP \(response.statusCode))")
+                }
+                guard let root = QishuiJSON.parse(data) else {
+                    Self.lastRawPeek = Self.rawPeekSummary(
+                        status: response.statusCode, data: data)
+                    throw QishuiError.server("汽水音乐数据格式有误")
+                }
+                let code = Self.nativeEnvelopeError(root)
+                if code != 0 {
+                    throw QishuiError.server(
+                        "汽水音乐服务异常（err \(code)）")
+                }
+                return root
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+                continue
+            }
+        }
+        throw lastError
+    }
+
+    /// v87：原生 POST（写主机 api.qishui.com 单发，
+    /// Mineradio qishuiPcPostJson 同形态：JSON body +
+    /// Referer）。只判 HTTP 与可解析性，业务码留调用方
+    /// 读（写路口径：回包留痕、err 记账，与现行
+    /// nativeAdd/Delete 一致）。
+    private func nativePOST(
+        path: String, body: [String: Any]
+    ) async throws -> [String: Any] {
+        guard let cookieHeader = nativeHeader else {
+            throw QishuiError.server("汽水原生登录凭证缺 sessionid")
+        }
+        guard let url = nativeWebURL(
+            host: Self.nativeWriteHost, path: path) else {
+            throw QishuiError.server("汽水音乐请求地址构造失败")
+        }
+        let (data, response) = try await passportRawRequest(
+            url: url, method: "POST",
+            headers: Self.nativeWebHeaders(
+                cookieHeader: cookieHeader, isPost: true),
+            body: try? JSONSerialization.data(withJSONObject: body))
+        guard (200..<300).contains(response.statusCode) else {
+            Self.lastRawPeek = Self.rawPeekSummary(
+                status: response.statusCode, data: data)
+            throw QishuiError.server(
+                "汽水音乐暂时无法连接 (HTTP \(response.statusCode))")
+        }
+        guard let root = QishuiJSON.parse(data) else {
+            Self.lastRawPeek = Self.rawPeekSummary(
+                status: response.statusCode, data: data)
+            throw QishuiError.server("汽水音乐数据格式有误")
+        }
+        return root
+    }
+
+    /// v87：/luna/pc/me 取账号 uid（user/playlist 要）：
+    /// data 内递归 ≤3 层首个非空 uid / user_id / id
+    ///（与 nativeProfileHit 同深同键，改为回值）。
+    private func nativeUserID() async -> String? {
+        guard let root = try? await nativeGET(
+            path: "/luna/pc/me") else { return nil }
+        let data = QishuiJSON.obj(root, "data")
+        guard !data.isEmpty else { return nil }
+        return Self.nativeUserIDHit(in: data, depth: 0)
+    }
+
+    private static func nativeUserIDHit(
+        in dict: [String: Any], depth: Int
+    ) -> String? {
+        for key in ["uid", "user_id", "id"] {
+            if let text = dict[key] as? String,
+               !text.isEmpty { return text }
+            if let number = dict[key] as? NSNumber,
+               number.int64Value != 0 {
+                return number.stringValue
+            }
+        }
+        guard depth < 3 else { return nil }
+        for value in dict.values {
+            if let sub = value as? [String: Any],
+               let hit = nativeUserIDHit(in: sub, depth: depth + 1) {
+                return hit
+            }
+            if let subs = value as? [[String: Any]] {
+                for sub in subs {
+                    if let hit = nativeUserIDHit(
+                        in: sub, depth: depth + 1) {
+                        return hit
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     /// v79：原生面删除裸请求（api.qishui.com，不走开放
     /// 面 platform 信封）：改 Mineradio 的 Web 形态
     /// （四项 web 参数 + 只发 sessionid 一枚 +
@@ -1334,8 +1859,10 @@ final class QishuiClient: ObservableObject {
     func nativeDeleteRequest(
         id: String, cookie: String
     ) async throws -> [String: Any] {
-        guard let cookieHeader =
-                Self.nativeSessionCookieHeader(from: cookie) else {
+        // v87：凭证头改胜者口径（nativeWinningCookieHeader，
+        // 传入罐只作兜底）——写路与拉取共用同一枚胜者。
+        guard let cookieHeader = Self.nativeWinningCookieHeader(
+                fallbackJar: cookie) else {
             throw QishuiError.server(
                 "汽水原生登录凭证缺 sessionid")
         }
@@ -1377,8 +1904,9 @@ final class QishuiClient: ObservableObject {
     func nativeAddRequest(
         id: String, cookie: String
     ) async throws -> [String: Any] {
-        guard let cookieHeader =
-                Self.nativeSessionCookieHeader(from: cookie) else {
+        // v87：凭证头改胜者口径（同 nativeDeleteRequest）。
+        guard let cookieHeader = Self.nativeWinningCookieHeader(
+                fallbackJar: cookie) else {
             throw QishuiError.server(
                 "汽水原生登录凭证缺 sessionid")
         }
@@ -1435,10 +1963,14 @@ final class QishuiClient: ObservableObject {
     /// 案，不换主机）；retryable = 网络错 / 非 2xx /
     /// 不可解析 / 信封非 0（换下一主机再试）。probe
     /// 为该发的探针段（原生拉[…] 现行格式）。
+    /// v86：retryable 加 real——该发回的是不是真信封
+    /// （信封 0、解析 0 首、但 data 层有内容）：候选轮
+    /// 转据此停转（会话已找对，问题不在候选）；只有
+    /// status_info 的空信封 real=false。
     private enum NativeFetchAttempt {
         case success([Song])
         case definitive(probe: String)
-        case retryable(probe: String)
+        case retryable(probe: String, real: Bool)
     }
 
     /// v79：原生面拉喜欢集（GET /luna/pc/me/
@@ -1456,12 +1988,66 @@ final class QishuiClient: ObservableObject {
     /// Segment（回N / err码 / 原话前60字），由调用方
     /// 回落开放面。摘不到 sessionid 按无凭证失败。
     func nativeLikedSongs(cookie: String) async -> [Song]? {
+        // v86：候选制优先——有候选表先走候选路（逐枚试
+        // 到真数据）；无候选表走下方旧罐路（回退，逐字
+        // 旧行为）。
+        let candidates = Self.orderedSessionCandidates(
+            Self.loadSessionCandidates())
+        if !candidates.isEmpty {
+            return await nativeLikedSongs(candidates: candidates)
+        }
         guard let cookieHeader =
                 Self.nativeSessionCookieHeader(from: cookie) else {
             nativeFetchProbeSegment = "原生拉[err无凭证]"
             return nil
         }
+        let outcome = await nativeFetchAllHosts(
+            cookieHeader: cookieHeader)
+        nativeFetchProbeSegment = outcome.probe
+        return outcome.songs
+    }
+
+    /// v86：候选制原生拉——逐候选以 sessionid=<值>;
+    /// 单枚头跑双主机循环：≥1 首即胜出（记胜者、回该
+    /// 集）；真信封（信封 0、data 有内容、解析 0 首）
+    /// 也停轮转——会话已找对、问题不在候选，回 nil
+    /// 落开放面（探针照记）；空信封 / 网络 / 业务码
+    /// 才换下一候选。全败回 nil，探针拼实际收口的
+    /// 那枚候选标记。
+    private func nativeLikedSongs(
+        candidates: [QishuiSessionCandidate]
+    ) async -> [Song]? {
         var lastProbe = "原生拉[err地址]"
+        var used: QishuiSessionCandidate?
+        for candidate in candidates {
+            used = candidate
+            let outcome = await nativeFetchAllHosts(
+                cookieHeader: "sessionid=\(candidate.value);")
+            lastProbe = outcome.probe
+            if let songs = outcome.songs {
+                Self.sessionWinnerID =
+                    Self.candidateID(candidate)
+                nativeFetchProbeSegment = Self
+                    .probeWithCandidate(outcome.probe, candidate)
+                return songs
+            }
+            if outcome.real { break }
+        }
+        nativeFetchProbeSegment = Self.probeWithCandidate(
+            lastProbe, used)
+        return nil
+    }
+
+    /// 双主机循环（v86 自 nativeLikedSongs 抽出，旧罐
+    /// 路与候选路共用）：api 先、api5-lq 兜底；
+    /// success 回歌集并立停，definitive 立停，
+    /// retryable 换下一家。real = 本轮任一发回过真
+    /// 信封（definitive 恒真，见 NativeFetchAttempt）。
+    private func nativeFetchAllHosts(
+        cookieHeader: String
+    ) async -> (songs: [Song]?, probe: String, real: Bool) {
+        var lastProbe = "原生拉[err地址]"
+        var sawReal = false
         for host in Self.nativeFetchHosts {
             guard let url = nativeWebURL(
                 host: host,
@@ -1472,18 +2058,32 @@ final class QishuiClient: ObservableObject {
             switch await nativeFetchAttempt(
                 url: url, cookieHeader: cookieHeader) {
             case .success(let songs):
-                nativeFetchProbeSegment =
-                    "原生拉[回\(songs.count)]"
-                return songs
+                return (songs, "原生拉[回\(songs.count)]", true)
             case .definitive(let probe):
-                nativeFetchProbeSegment = probe
-                return nil
-            case .retryable(let probe):
+                return (nil, probe, true)
+            case .retryable(let probe, let real):
                 lastProbe = probe
+                if real { sawReal = true }
             }
         }
-        nativeFetchProbeSegment = lastProbe
-        return nil
+        return (nil, lastProbe, sawReal)
+    }
+
+    /// v86：探针段拼候选标记——域名小写去前导点，
+    /// meProfile 为真缀「·me有档」，插在段尾 ] 之前
+    /// （无 ] 直接缀尾）。
+    private static func probeWithCandidate(
+        _ probe: String, _ candidate: QishuiSessionCandidate?
+    ) -> String {
+        guard let candidate else { return probe }
+        var domain = candidate.domain.lowercased()
+        if domain.hasPrefix(".") { domain.removeFirst() }
+        let tag = " 候选\(domain)"
+            + (candidate.meProfile ? "·me有档" : "")
+        if probe.hasSuffix("]") {
+            return String(probe.dropLast()) + tag + "]"
+        }
+        return probe + tag
     }
 
     /// 原生拉单主机一发：请求 + 信封判读 + 防御解析
@@ -1500,11 +2100,12 @@ final class QishuiClient: ObservableObject {
                 headers: Self.nativeWebHeaders(
                     cookieHeader: cookieHeader, isPost: false))
         } catch {
-            return .retryable(probe: "原生拉[err网络]")
+            return .retryable(probe: "原生拉[err网络]", real: false)
         }
         guard (200..<300).contains(response.statusCode) else {
             return .retryable(
-                probe: "原生拉[err\(response.statusCode)]")
+                probe: "原生拉[err\(response.statusCode)]",
+                real: false)
         }
         let rawHead = String(
             (String(data: data, encoding: .utf8) ?? "")
@@ -1512,7 +2113,8 @@ final class QishuiClient: ObservableObject {
         guard let root = QishuiJSON.parse(data) else {
             // v84：解析失败探针补包体总长（原话仍留前 60 字）。
             return .retryable(
-                probe: "原生拉[原话 长\(data.count) \(rawHead)]")
+                probe: "原生拉[原话 长\(data.count) \(rawHead)]",
+                real: false)
         }
         // 业务 err 防御判读：顶层 / data 层的 error_code /
         // err_no / status_code 任一非 0 即按失败换主机。
@@ -1526,7 +2128,8 @@ final class QishuiClient: ObservableObject {
                 ? QishuiJSON.num(root, key)
                 : QishuiJSON.num(dataDict, key)
             if code != 0 {
-                return .retryable(probe: "原生拉[败 code=\(code)]")
+                return .retryable(
+                    probe: "原生拉[败 code=\(code)]", real: false)
             }
         }
         var songs: [Song] = []
@@ -1585,7 +2188,12 @@ final class QishuiClient: ObservableObject {
                 probe += " 扫首[\(keyNames(first))]"
             }
             probe += "]"
-            return .retryable(probe: probe)
+            // v86：real 只认 data 层有内容——空信封（data
+            // 缺失/空）是「找错会话」的信号、候选继续轮
+            // 转；data 有内容而解析 0 首是解析侧的事，会
+            // 话已找对，停轮转。
+            return .retryable(
+                probe: probe, real: !dataDict.isEmpty)
         }
         return .success(songs)
     }
@@ -2206,7 +2814,70 @@ extension QishuiClient {
 
 extension QishuiClient {
 
+    /// v87：搜索改原生面（Mineradio handleQishuiPcSearch）：
+    /// GET /luna/pc/search/track（q / cursor / count=50 /
+    /// search_method=input + 四 web 参数、胜者 sessionid
+    /// 单枚），result_groups 逐组取条目走 appendTracks
+    /// 通用解析（与喜欢集同一解包链）；游标翻页内部循环
+    ///（上限 3 页，与旧开放面版同额），next_cursor /
+    /// has_more 先读 data.search_result、组级兜底。开放
+    /// 面 /search/ + client_token 旧路（下方 search
+    /// (keyword:record:)）留树休眠。
+    func search(keyword: String) async throws -> [Song] {
+        var songs: [Song] = []
+        var seen = Set<String>()
+        var cursor = "0"
+        for _ in 0..<3 {
+            let root = try await nativeGET(
+                path: "/luna/pc/search/track",
+                extra: [("q", keyword), ("cursor", cursor),
+                        ("count", "50"),
+                        ("search_method", "input")])
+            let data = QishuiJSON.obj(root, "data")
+            let source = data.isEmpty ? root : data
+            var page: [Song] = []
+            let groups = QishuiJSON.arr(source, "result_groups")
+            if groups.isEmpty {
+                for entry in collectionEntriesAll(from: source) {
+                    _ = appendTracks(
+                        fromCollectionEntry: entry, into: &page)
+                }
+            }
+            for group in groups {
+                var items = QishuiJSON.arr(group, "data")
+                if items.isEmpty {
+                    items = QishuiJSON.arr(group, "items")
+                }
+                if items.isEmpty {
+                    items = QishuiJSON.arr(group, "list")
+                }
+                if items.isEmpty {
+                    items = QishuiJSON.arr(group, "result")
+                }
+                for item in items {
+                    _ = appendTracks(
+                        fromCollectionEntry: item, into: &page)
+                }
+            }
+            for song in page where seen.insert(song.id).inserted {
+                songs.append(song)
+            }
+            let result = QishuiJSON.obj(source, "search_result")
+            var next = QishuiJSON.str(result, "next_cursor")
+            var hasMore = QishuiJSON.bool(result, "has_more")
+            if next.isEmpty, let group = groups.first {
+                next = QishuiJSON.str(group, "next_cursor")
+                hasMore = QishuiJSON.bool(group, "has_more")
+            }
+            guard hasMore, !page.isEmpty,
+                  !next.isEmpty, next != cursor else { break }
+            cursor = next
+        }
+        return songs
+    }
+
     /// 搜索（/search/，未签名）：游标翻页由本方法内部循环（上限 3 页）。
+    /// v87 起休眠（原生 search(keyword:) 接管），留树备查。
     func search(keyword: String, record: QishuiRecord?) async throws -> [Song] {
         let searchID = String(Int(Date().timeIntervalSince1970 * 1000))
         var songs: [Song] = []
@@ -2273,6 +2944,37 @@ extension QishuiClient {
     /// 只读一边必然漏。uid 安卓/iOS 同源（/me/info/ 的 my_info.id）
     /// 同类型（字符串进 common_params.user_id）；item_types 安卓
     /// 实发 ["track"] 与收藏集路所发逐字一致。
+    /// v87：我喜欢改纯原生——唯一凭证是合并登录的
+    /// passport 会话（候选胜者制原生拉）；原生拉失败 /
+    /// 0 首即如实抛错（探针段照记），不再回落开放面
+    /// ticket 路（下方 likedSongs(record:) 旧路留树休眠）。
+    func likedSongs() async throws -> [Song] {
+        let hasPassport = !(passportCookie ?? "").isEmpty
+        collectionProbePrefix = hasPassport
+            ? "原生会话有" : "原生会话无"
+        lastCollectionProbe = "探针：\(collectionProbePrefix)"
+        // 探针保全与旧路同口径：任一出口幂等拼一次原生拉段。
+        defer { appendNativeFetchProbeSegmentOnce() }
+        lastMixedShapeProbe = ""
+        mixedShapeCaptured = false
+        lastMixedEntryKeys = ""
+        firstEntryCreateTimeForm = ""
+        firstEntryCreateTimePaths = ""
+        createTimePathHitNote = ""
+        if hasPassport, let cookie = passportCookie,
+           let nativeSongs = await nativeLikedSongs(cookie: cookie) {
+            lastCollectionProbe = "探针：\(collectionProbePrefix)"
+                + " \(nativeFetchProbeSegment)"
+                + " 喜欢集 \(nativeSongs.count)（原生面发布）"
+            return nativeSongs
+        }
+        lastCollectionProbe = "探针：\(collectionProbePrefix)"
+            + " \(nativeFetchProbeSegment)"
+        throw QishuiError.server(
+            "汽水音乐原生拉取失败，请在设置页重新登录汽水音乐")
+    }
+
+    /// v87 起休眠（原生 likedSongs() 接管），留树备查。
     func likedSongs(record: QishuiRecord) async throws -> [Song] {
         // 探针（v42 精简）：只记计数与命中事实，不记任何值。
         collectionProbePrefix = "uid\(record.uid.isEmpty ? "空" : "有")型串"
@@ -3317,6 +4019,20 @@ extension QishuiClient {
     /// = 第一页曲目 ID 序 + has_more，只判等/不等，不产出歌曲。
     /// 任一环失败回 nil（轮询本 tick 跳过汽水槽、基线不动）；
     /// 不写 lastCollectionProbe 等探针状态，不与全量路互相污染。
+    /// v87：指纹改原生——原生拉首面（50 条）的条数 + id
+    /// 集，与 likedSongs() 同源；收敛层只比字符串相等
+    ///（汽水 authority 恒 nil），格式与旧路同形
+    ///（n<数>|<id,…>|m<0/1>，原生拉无分页概念恒 m0）。
+    func likedFingerprint() async -> String? {
+        guard let cookie = passportCookie, !cookie.isEmpty,
+              let songs = await nativeLikedSongs(cookie: cookie)
+        else { return nil }
+        let ids = songs.map { $0.id }
+        return "n\(songs.count)|"
+            + ids.joined(separator: ",") + "|m0"
+    }
+
+    /// v87 起休眠（原生 likedFingerprint() 接管），留树备查。
     func likedFingerprint(record: QishuiRecord) async -> String? {
         let playlists = try? await accountPlaylists(record: record)
         // v59：选单口径与 likedSongs 共用 pickLikedPlaylist；
@@ -4332,6 +5048,140 @@ extension QishuiClient {
         var keyNames: String = ""
     }
 
+    /// v87：账号歌单改原生（Mineradio fetchQishuiWebLibrary
+    /// 同路）：/luna/pc/me 取 uid → /luna/pc/user/playlist
+    /// 分页（cursor / count=50）拿自建单，再并 /luna/pc/
+    /// me/collection/mixed 首页的歌单卡（收藏单），按 id
+    /// 去重保序。开放面 /me/playlist/ 旧路（下方
+    /// accountPlaylists(record:)）留树休眠。
+    func accountPlaylists() async throws -> [QishuiPlaylist] {
+        do {
+            return try await accountPlaylistsNative()
+        } catch {
+            lastPlaylistError = error.localizedDescription
+            throw error
+        }
+    }
+
+    private func accountPlaylistsNative()
+        async throws -> [QishuiPlaylist] {
+        guard let uid = await nativeUserID() else {
+            throw QishuiError.server("汽水音乐没有返回账号信息")
+        }
+        var playlists: [QishuiPlaylist] = []
+        var seen = Set<String>()
+        func absorb(_ card: QishuiPlaylist?) {
+            guard let card, !card.id.isEmpty,
+                  seen.insert(card.id).inserted else { return }
+            playlists.append(card)
+        }
+        var cursor = ""
+        for _ in 0..<20 {
+            let root = try await nativeGET(
+                path: "/luna/pc/user/playlist",
+                extra: [("user_id", uid), ("cursor", cursor),
+                        ("count", "50")])
+            let data = QishuiJSON.obj(root, "data")
+            let source = data.isEmpty ? root : data
+            for entry in collectionEntriesAll(from: source) {
+                absorb(Self.nativePlaylistCard(
+                    from: entry, ownerFallback: uid,
+                    requireEvidence: false))
+            }
+            let next = QishuiJSON.str(source, "next_cursor")
+            guard QishuiJSON.bool(source, "has_more"),
+                  !next.isEmpty, next != cursor else { break }
+            cursor = next
+        }
+        // mixed 首页的歌单卡（收藏的歌单）：带证据过滤，
+        // 防同响应里的曲目条目被误认成卡。
+        if let root = try? await nativeGET(
+            path: "/luna/pc/me/collection/mixed",
+            extra: [("cursor", ""), ("count", "50")]) {
+            let data = QishuiJSON.obj(root, "data")
+            let source = data.isEmpty ? root : data
+            for entry in collectionEntriesAll(from: source) {
+                absorb(Self.nativePlaylistCard(
+                    from: entry, ownerFallback: uid,
+                    requireEvidence: true))
+            }
+        }
+        return playlists
+    }
+
+    /// v87：原生歌单卡解析（Mineradio extractQishui-
+    /// PlaylistCards 的条目口径）：条目先解包 playlist /
+    /// playlist_info / collection 层，再读 base_info 与
+    /// 条目本层字段（id / 名称 / 计数多键兜底）。曲目型
+    /// type（track / song / 1）直接拒；requireEvidence
+    /// 时再按 Mineradio 证据律把关（计数 >0、名称含
+    /// 「喜欢 / 歌单」、或 type/名称带 playlist /
+    /// collection / fav / songlist 字样，任一命中才认卡）。
+    private static func nativePlaylistCard(
+        from entry: [String: Any], ownerFallback: String,
+        requireEvidence: Bool
+    ) -> QishuiPlaylist? {
+        var type = QishuiJSON.str(entry, "type")
+        if type.isEmpty { type = QishuiJSON.str(entry, "item_type") }
+        let typeLower = type.lowercased()
+        if ["track", "song", "1"].contains(typeLower) {
+            return nil
+        }
+        var holder = QishuiJSON.obj(entry, "playlist")
+        if holder.isEmpty {
+            holder = QishuiJSON.obj(entry, "playlist_info")
+        }
+        if holder.isEmpty {
+            holder = QishuiJSON.obj(entry, "collection")
+        }
+        if holder.isEmpty { holder = entry }
+        let base = QishuiJSON.obj(holder, "base_info")
+        var id = QishuiJSON.str(base, "id")
+        if id.isEmpty { id = QishuiJSON.str(holder, "playlist_id") }
+        if id.isEmpty { id = QishuiJSON.str(holder, "id") }
+        if id.isEmpty { id = QishuiJSON.str(holder, "collection_id") }
+        guard !id.isEmpty else { return nil }
+        var name = QishuiJSON.str(base, "name")
+        if name.isEmpty {
+            for key in ["title", "public_title", "name",
+                        "display_title", "display_name",
+                        "playlist_name", "collection_name"] {
+                let value = QishuiJSON.str(holder, key)
+                if !value.isEmpty { name = value; break }
+            }
+        }
+        guard !name.isEmpty else { return nil }
+        var trackCount: Int64 = 0
+        for source in [base, holder] {
+            for key in ["count_tracks", "track_count",
+                        "media_count", "count", "total",
+                        "song_count", "total_num"] {
+                let value = QishuiJSON.num(source, key)
+                if value > 0 { trackCount = value; break }
+            }
+            if trackCount > 0 { break }
+        }
+        if requireEvidence {
+            let haystack = typeLower + " " + name.lowercased()
+            let evidenced = trackCount > 0
+                || name.contains("喜欢") || name.contains("歌单")
+                || haystack.contains("playlist")
+                || haystack.contains("collection")
+                || haystack.contains("fav")
+                || haystack.contains("songlist")
+            guard evidenced else { return nil }
+        }
+        var owner = QishuiJSON.str(base, "owner_id")
+        if owner.isEmpty { owner = QishuiJSON.str(holder, "owner_id") }
+        if owner.isEmpty { owner = ownerFallback }
+        let keyNames = Set(base.keys).union(holder.keys)
+            .sorted().joined(separator: ",")
+        return QishuiPlaylist(
+            id: id, name: name, ownerID: owner,
+            type: QishuiJSON.num(base, "type"),
+            trackCount: trackCount, keyNames: keyNames)
+    }
+
     /// 我的歌单（/me/playlist/，签名）：歌单接口保留在客户端
     /// （v28 用户拍板首页不设收藏歌单分区，本方法不往首页接）。
     /// v30（B 审计②）：body 与首游标对齐安卓 accountPlaylists——
@@ -4403,6 +5253,68 @@ extension QishuiClient {
         return playlists
     }
 
+    /// v87：歌单详情改原生（Mineradio fetchQishuiWeb-
+    /// PlaylistTracks）：GET /luna/pc/playlist/detail
+    ///（playlist_id / cursor / count=100 分页），条目走
+    /// appendTracks 通用解析（条目级 id 挂载与喜欢集同
+    /// 口径），跨页按 id 去重保序。开放面 /playlist/
+    /// detail/ 旧路（下方 playlistSongs(…record:)）留树
+    /// 休眠。ownerID 原生端点不用，保留形参对齐调用面。
+    func playlistSongs(
+        playlistID: String, ownerID: String
+    ) async throws -> [Song] {
+        do {
+            return try await playlistSongsNativePaged(
+                playlistID: playlistID)
+        } catch {
+            lastPlaylistError = error.localizedDescription
+            throw error
+        }
+    }
+
+    private func playlistSongsNativePaged(
+        playlistID rawID: String
+    ) async throws -> [Song] {
+        var id = rawID
+        if id.lowercased().hasPrefix("qishui:") {
+            id = String(id.dropFirst("qishui:".count))
+        }
+        var songs: [Song] = []
+        var seen = Set<String>()
+        var cursor = ""
+        for _ in 0..<20 {
+            let root = try await nativeGET(
+                path: "/luna/pc/playlist/detail",
+                extra: [("playlist_id", id),
+                        ("cursor", cursor), ("count", "100")])
+            let data = QishuiJSON.obj(root, "data")
+            let source = data.isEmpty ? root : data
+            var page: [Song] = []
+            for entry in collectionEntriesAll(from: source) {
+                _ = appendTracks(
+                    fromCollectionEntry: entry, into: &page)
+            }
+            if page.isEmpty {
+                // 结构化提取 0 条时全树兜底（原生拉同口径）。
+                var scanned: [[String: Any]] = []
+                Self.allDictArrays(in: root, depth: 0, into: &scanned)
+                for entry in scanned {
+                    _ = appendTracks(
+                        fromCollectionEntry: entry, into: &page)
+                }
+            }
+            for song in page where seen.insert(song.id).inserted {
+                songs.append(song)
+            }
+            let next = QishuiJSON.str(source, "next_cursor")
+            guard QishuiJSON.bool(source, "has_more"),
+                  !page.isEmpty,
+                  !next.isEmpty, next != cursor else { break }
+            cursor = next
+        }
+        return songs
+    }
+
     /// 歌单歌曲（/playlist/detail/，签名）。
     /// v30（B 审计②，主嫌修复）：body 对齐安卓 playlistSongs 的账号分支
     /// （p3=true）——type 是**整数 1**，不是字符串。此前误发 "type":
@@ -4452,6 +5364,68 @@ extension QishuiClient {
             cursor = next
         }
         return songs
+    }
+
+    /// v87：收藏 / 取消改纯原生（Mineradio handleQishui-
+    /// SetTrackLiked）：POST /luna/pc/me/collection/media
+    ///（收）或 …/media/delete（取消），body {scene:"",
+    /// media:[{type:"track", id}]}（nativeAdd/Delete-
+    /// Request 现行形），凭证走胜者候选头。回包 err 记
+    /// 粘性探针 lastUncollectProbe；err 非 0 / 抛错如实
+    /// 抛给 MusicSourceAPI 走回滚 + 提示，不假成功。
+    /// 开放面接力旧路（下方 setCollected(…record:)）留
+    /// 树休眠。写 id 用 song.id（解析口径即 track 实体
+    /// id，v67 设备定版与条目 media_id 同值）。
+    func setCollected(
+        song: Song, collected: Bool
+    ) async throws {
+        let trackID = song.id
+        guard Self.isValidQishuiTrackID(trackID) else {
+            throw QishuiError.server("汽水音乐歌曲标识无效")
+        }
+        let head = collected ? "上次收" : "上次取消"
+        var probeSet = false
+        do {
+            let data: [String: Any]
+            if collected {
+                data = try await nativeAddRequest(
+                    id: trackID, cookie: passportCookie ?? "")
+            } else {
+                data = try await nativeDeleteRequest(
+                    id: trackID, cookie: passportCookie ?? "")
+            }
+            let err = Self.nativeWriteErrText(data)
+            lastUncollectProbe = "\(head)：原生发 err=\(err)"
+            probeSet = true
+            guard err == "无" || err == "0" else {
+                throw QishuiError.server(
+                    "汽水音乐\(collected ? "收藏" : "取消收藏")失败（err \(err)）")
+            }
+        } catch {
+            if !probeSet {
+                lastUncollectProbe = "\(head)：原生发 抛错 "
+                    + String(error.localizedDescription.prefix(40))
+            }
+            throw error
+        }
+    }
+
+    /// v87：原生写回包 err 文本——顶层与 data 层依次找
+    /// err / status_code / code / err_code 首个存在键的
+    /// 值，无则「无」（collectErrText 的原生回包版：写路
+    /// 回的是整包而非 platform 的 data 层）。
+    private static func nativeWriteErrText(
+        _ root: [String: Any]
+    ) -> String {
+        for dict in [root, QishuiJSON.obj(root, "data")] {
+            for key in ["err", "status_code", "code",
+                        "err_code"] {
+                if dict[key] != nil {
+                    return QishuiJSON.str(dict, key)
+                }
+            }
+        }
+        return "无"
     }
 
     /// 收藏 / 取消收藏（/media/collect/，签名）。v35 起播放页爱心
@@ -5092,6 +6066,495 @@ extension QishuiClient {
     private static func isValidQishuiTrackID(_ id: String) -> Bool {
         id.count >= 1 && id.count <= 30
             && id.allSatisfy { $0.isNumber && $0.isASCII }
+    }
+
+    // MARK: - v87 原生取址（track_v2）与歌词
+
+    /// v87：取址改原生（Mineradio fetchQishuiPcTrackV2 +
+    /// resolveQishuiDownloadInfo）：POST /luna/pc/track_v2
+    /// 先行（失败或信封非 0 换 GET 同端点）；流收集 =
+    /// track.audio_info.play_info_list + bit_rates +
+    /// player.video_model 全树 + player.url_player_info
+    /// 二跳（整罐 Cookie）；选取照 qishuiBetterStream-
+    /// Candidate（时长差 >1s 定胜负 → 音质档 → 码率 →
+    /// 体积），未加密可直放的流优先（现行 playableWithout-
+    /// Decryption 口径）、全带加密标记时退全集最优，域名
+    /// 白名单沿用现行 isTrustedURL。开放面 mget 旧路
+    ///（下方 resolvePlayURL(song:record:)）留树休眠。
+    func resolvePlayURL(song: Song) async throws -> String {
+        let payload: [String: Any]
+        if let posted = try? await nativeTrackV2Post(id: song.id),
+           Self.nativeEnvelopeError(posted) == 0 {
+            payload = posted
+        } else {
+            payload = try await nativeTrackV2Get(id: song.id)
+        }
+        guard let url = await nativeBestPlayURL(
+            fromTrackV2: payload) else {
+            throw QishuiError.server("汽水音乐没有返回可播放地址")
+        }
+        return url
+    }
+
+    private func nativeTrackV2Post(
+        id: String
+    ) async throws -> [String: Any] {
+        try await nativePOST(path: "/luna/pc/track_v2", body: [
+            "track_id": id, "media_type": "track",
+            "queue_type": "favorite_track_playlist",
+            "scene_name": "library",
+        ])
+    }
+
+    private func nativeTrackV2Get(
+        id: String
+    ) async throws -> [String: Any] {
+        try await nativeGET(
+            path: "/luna/pc/track_v2",
+            extra: [("track_id", id), ("media_type", "track")])
+    }
+
+    /// v87：原生流候选（Mineradio qishuiStreamFromObject
+    /// 的字段口径；clear = 未加密可直放）。
+    private struct NativeStream {
+        var url: String
+        var bitrateKbps: Int64
+        var size: Int64
+        var durationSec: Int64
+        var quality: String
+        var format: String
+        var clear: Bool
+    }
+
+    private static func nativeStreamURL(
+        _ dict: [String: Any]
+    ) -> String {
+        for key in ["main_play_url", "MainPlayUrl", "main_url",
+                    "MainUrl", "url", "URL", "play_url",
+                    "PlayURL", "playable_url", "PlayableUrl"] {
+            let value = QishuiJSON.str(dict, key)
+            if !value.isEmpty { return value }
+        }
+        for key in ["backup_play_url", "BackupPlayUrl",
+                    "backup_url", "BackupUrl", "backup_url_1",
+                    "backup_url_2", "backup_url_3"] {
+            let value = QishuiJSON.str(dict, key)
+            if !value.isEmpty { return value }
+        }
+        for key in ["backup_urls", "url_list", "UrlList"] {
+            if let list = dict[key] as? [Any] {
+                for element in list {
+                    if let text = element as? String,
+                       text.hasPrefix("http") { return text }
+                }
+            }
+        }
+        return ""
+    }
+
+    /// Mineradio qishuiNormalizeDurationSeconds /
+    /// qishuiNormalizeBitrateKbps 同口径：>1000 视为
+    /// ms / bps，整除换算。
+    private static func nativeNormalizeUnits(
+        _ value: Int64
+    ) -> Int64 {
+        value > 1000 ? value / 1000 : value
+    }
+
+    private static func nativeStream(
+        from dict: [String: Any], inheritedDuration: Int64 = 0
+    ) -> NativeStream? {
+        let raw = nativeStreamURL(dict)
+        guard !raw.isEmpty else { return nil }
+        var url = raw
+        if !isTrustedURL(url),
+           let decoded = Data(base64Encoded: raw),
+           let text = String(data: decoded, encoding: .utf8),
+           isTrustedURL(text) {
+            url = text
+        }
+        guard isTrustedURL(url) else { return nil }
+        let meta = QishuiJSON.obj(dict, "video_meta")
+        var duration = QishuiJSON.num(dict, "duration")
+        if duration == 0 { duration = QishuiJSON.num(dict, "Duration") }
+        if duration == 0 { duration = inheritedDuration }
+        var bitrate: Int64 = 0
+        for source in [dict, meta] {
+            for key in ["bitrate", "Bitrate", "real_bitrate",
+                        "RealBitrate", "br", "BR", "bit_rate",
+                        "BitRate"] {
+                let value = QishuiJSON.num(source, key)
+                if value > 0 { bitrate = value; break }
+            }
+            if bitrate > 0 { break }
+        }
+        var size = QishuiJSON.num(dict, "size")
+        if size == 0 { size = QishuiJSON.num(dict, "Size") }
+        if size == 0 { size = QishuiJSON.num(dict, "file_size") }
+        if size == 0 { size = QishuiJSON.num(meta, "size") }
+        var quality = ""
+        for key in ["quality", "Quality", "definition",
+                    "Definition", "quality_type", "QualityType"] {
+            let value = QishuiJSON.str(dict, key)
+            if !value.isEmpty { quality = value; break }
+        }
+        var format = ""
+        for key in ["format", "Format", "vtype", "VType",
+                    "file_format", "FileFormat"] {
+            let value = QishuiJSON.str(dict, key)
+            if !value.isEmpty { format = value; break }
+        }
+        if format.isEmpty { format = QishuiJSON.str(meta, "format") }
+        return NativeStream(
+            url: url,
+            bitrateKbps: nativeNormalizeUnits(bitrate),
+            size: size,
+            durationSec: nativeNormalizeUnits(duration),
+            quality: quality, format: format,
+            clear: playableWithoutDecryption(dict))
+    }
+
+    private static func parseJSONValue(_ text: String) -> Any? {
+        guard let data = text.data(using: .utf8),
+              let value = try? JSONSerialization.jsonObject(
+                with: data) else { return nil }
+        return value
+    }
+
+    /// v87：video_model 全树收集流（Mineradio qishui-
+    /// CollectVideoModelStreams）：节点可为对象 / JSON
+    /// 字符串 / 数组，逐节点试解流，时长由 video_
+    /// duration / duration 键向下继承，深度 ≤8。
+    private static func collectNativeStreams(
+        from value: Any, inheritedDuration: Int64,
+        into out: inout [NativeStream], depth: Int
+    ) {
+        guard depth <= 8 else { return }
+        var node = value
+        if let text = value as? String {
+            let trimmed = text.trimmingCharacters(
+                in: .whitespaces)
+            guard trimmed.hasPrefix("{") || trimmed.hasPrefix("["),
+                  let parsed = parseJSONValue(trimmed)
+            else { return }
+            node = parsed
+        }
+        if let array = node as? [Any] {
+            for element in array {
+                collectNativeStreams(
+                    from: element,
+                    inheritedDuration: inheritedDuration,
+                    into: &out, depth: depth + 1)
+            }
+            return
+        }
+        guard let dict = node as? [String: Any] else { return }
+        var duration = QishuiJSON.num(dict, "video_duration")
+        if duration == 0 { duration = QishuiJSON.num(dict, "duration") }
+        if duration == 0 { duration = QishuiJSON.num(dict, "Duration") }
+        if duration == 0 { duration = inheritedDuration }
+        if let stream = nativeStream(
+            from: dict, inheritedDuration: duration) {
+            out.append(stream)
+        }
+        for child in dict.values {
+            collectNativeStreams(
+                from: child, inheritedDuration: duration,
+                into: &out, depth: depth + 1)
+        }
+    }
+
+    /// v87：音质档排名（Mineradio qishuiQualityRank 逐项）。
+    private static func nativeQualityRank(
+        quality: String, format: String, bitrateKbps: Int64
+    ) -> Int {
+        let q = quality.lowercased()
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        let f = format.lowercased()
+        let losslessFormat = f.contains("flac")
+            || f.contains("alac") || f.contains("wav")
+        let losslessLabel = q.contains("lossless")
+            || q.contains("flac") || q.contains("sq")
+            || q.contains("svip")
+        let hiresLabel = q.contains("hires")
+            || q.contains("master")
+        if hiresLabel && (losslessFormat || bitrateKbps >= 900) {
+            return 110
+        }
+        if losslessLabel || losslessFormat || bitrateKbps >= 900 {
+            return 100
+        }
+        if hiresLabel { return 90 }
+        if q.contains("atmos") || q.contains("dolby")
+            || q.contains("spatial") { return 88 }
+        if q.contains("highest") || q.contains("excellent")
+            || q.contains("superhigh") || q.contains("hq") {
+            return 80
+        }
+        if q.contains("higher") || q.contains("high")
+            || q.contains("320") || bitrateKbps >= 320 {
+            return 70
+        }
+        if q.contains("standard") || q.contains("medium")
+            || q.contains("normal") || q.contains("128")
+            || bitrateKbps >= 128 { return 50 }
+        if q.contains("low") || q.contains("preview") {
+            return 10
+        }
+        return bitrateKbps > 0 ? 20 : 0
+    }
+
+    /// Mineradio qishuiBetterStreamCandidate 逐项：时长
+    /// 差 >1s 定胜负，其次音质档、码率、体积。
+    private static func nativeStreamIsBetter(
+        _ a: NativeStream, than b: NativeStream
+    ) -> Bool {
+        if a.durationSec > 0 || b.durationSec > 0 {
+            if a.durationSec > b.durationSec + 1 { return true }
+            if b.durationSec > a.durationSec + 1 { return false }
+        }
+        let ar = nativeQualityRank(
+            quality: a.quality, format: a.format,
+            bitrateKbps: a.bitrateKbps)
+        let br = nativeQualityRank(
+            quality: b.quality, format: b.format,
+            bitrateKbps: b.bitrateKbps)
+        if ar != br { return ar > br }
+        if a.bitrateKbps != b.bitrateKbps {
+            return a.bitrateKbps > b.bitrateKbps
+        }
+        return a.size > b.size
+    }
+
+    private func nativeBestPlayURL(
+        fromTrackV2 root: [String: Any]
+    ) async -> String? {
+        let data = QishuiJSON.obj(root, "data")
+        var track = QishuiJSON.obj(data, "track")
+        if track.isEmpty { track = QishuiJSON.obj(data, "track_info") }
+        if track.isEmpty { track = QishuiJSON.obj(root, "track") }
+        if track.isEmpty { track = QishuiJSON.obj(root, "track_info") }
+        var player = QishuiJSON.obj(data, "track_player")
+        if player.isEmpty {
+            player = QishuiJSON.obj(root, "track_player")
+        }
+        if player.isEmpty {
+            player = QishuiJSON.obj(track, "track_player")
+        }
+        var audioInfo = QishuiJSON.obj(track, "audio_info")
+        if audioInfo.isEmpty {
+            audioInfo = QishuiJSON.obj(root, "audio_info")
+        }
+        var streams: [NativeStream] = []
+        for holder in [audioInfo, track] {
+            for key in ["play_info_list", "PlayInfoList",
+                        "playInfoList", "bit_rates", "bitRates"] {
+                for item in QishuiJSON.arr(holder, key) {
+                    if let stream = Self.nativeStream(from: item) {
+                        streams.append(stream)
+                    }
+                }
+            }
+        }
+        for holder in [player, track] {
+            for key in ["video_model", "VideoModel", "videoModel"] {
+                if let model = holder[key] {
+                    Self.collectNativeStreams(
+                        from: model, inheritedDuration: 0,
+                        into: &streams, depth: 0)
+                }
+            }
+        }
+        // url_player_info 二跳（Mineradio fetchQishuiPlayerInfo）。
+        var playerInfoURL = ""
+        for key in ["url_player_info", "URLPlayerInfo",
+                    "urlPlayerInfo"] {
+            let value = QishuiJSON.str(player, key)
+            if !value.isEmpty { playerInfoURL = value; break }
+        }
+        if !playerInfoURL.isEmpty,
+           let info = await nativePlayerInfo(
+            urlString: playerInfoURL) {
+            let result = QishuiJSON.obj(info, "Result")
+            var infoData = QishuiJSON.obj(result, "Data")
+            if infoData.isEmpty {
+                infoData = QishuiJSON.obj(result, "data")
+            }
+            if infoData.isEmpty {
+                infoData = QishuiJSON.obj(info, "data")
+            }
+            if infoData.isEmpty {
+                infoData = QishuiJSON.obj(info, "Data")
+            }
+            for holder in [infoData, info] {
+                for item in QishuiJSON.arr(holder, "PlayInfoList") {
+                    if let stream = Self.nativeStream(from: item) {
+                        streams.append(stream)
+                    }
+                }
+            }
+        }
+        let clear = streams.filter { $0.clear }
+        let pool = clear.isEmpty ? streams : clear
+        guard var best = pool.first else { return nil }
+        for stream in pool.dropFirst()
+        where Self.nativeStreamIsBetter(stream, than: best) {
+            best = stream
+        }
+        return best.url
+    }
+
+    /// v87：url_player_info 二跳（Mineradio 同形：整罐
+    /// Cookie + Referer https://api.qishui.com/ + Web
+    /// UA；失败静默回 nil，由调用方按已收集流定夺）。
+    private func nativePlayerInfo(
+        urlString: String
+    ) async -> [String: Any]? {
+        guard let url = URL(string: urlString) else { return nil }
+        var headers: [String: String] = [
+            "User-Agent": Self.nativeWebUA,
+            "Accept": "application/json,text/plain,*/*",
+            "Referer": "https://api.qishui.com/",
+        ]
+        if let jar = Self.loadPassportCookie(), !jar.isEmpty {
+            headers["Cookie"] = jar
+        }
+        guard let (data, response) = try? await passportRawRequest(
+            url: url, method: "GET", headers: headers),
+              (200..<300).contains(response.statusCode)
+        else { return nil }
+        return QishuiJSON.parse(data)
+    }
+
+    /// v87：歌词改原生（Mineradio handleQishuiLyric 的
+    /// 前两路）：① /luna/pc/track_v2 GET 回包全树找词；
+    /// ② 官方公开 seo_track（beta-luna.douyin.com、无需
+    /// 登录）兜底。KRC 形（[start,dur] 行头）转行级 LRC
+    ///（现行 lrcFromKRC）。开放面 mget 旧路（下方
+    /// lyrics(song:record:)）留树休眠。
+    func lyrics(song: Song) async throws -> String {
+        if let payload = try? await nativeTrackV2Get(id: song.id),
+           let text = Self.nativeLyricText(in: payload) {
+            return Self.nativeLyricNormalized(text)
+        }
+        if let payload = await nativeSeoTrack(id: song.id),
+           let text = Self.nativeLyricText(in: payload) {
+            return Self.nativeLyricNormalized(text)
+        }
+        throw SourceError.noURLReturned
+    }
+
+    private func nativeSeoTrack(
+        id: String
+    ) async -> [String: Any]? {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "beta-luna.douyin.com"
+        components.path = "/luna/h5/seo_track"
+        components.queryItems = [
+            URLQueryItem(name: "track_id", value: id),
+            URLQueryItem(name: "device_platform", value: "web"),
+        ]
+        guard let url = components.url else { return nil }
+        let headers = [
+            "Accept": "application/json,text/plain,*/*",
+            "User-Agent": Self.nativeWebUA,
+            "Referer": "https://www.douyin.com/",
+        ]
+        guard let (data, response) = try? await passportRawRequest(
+            url: url, method: "GET", headers: headers),
+              (200..<300).contains(response.statusCode)
+        else { return nil }
+        return QishuiJSON.parse(data)
+    }
+
+    private static func nativeLyricNormalized(
+        _ text: String
+    ) -> String {
+        let cleaned = text.replacingOccurrences(
+            of: "\0", with: "")
+        if cleaned.range(
+            of: "\\[\\d+,\\d+\\]",
+            options: .regularExpression) != nil,
+           let lrc = lrcFromKRC(cleaned) {
+            return lrc
+        }
+        return cleaned
+    }
+
+    /// v87：全树找歌词原文（Mineradio extractQishuiLyrics
+    /// 的原文侧）：深度 ≤7、节点预算 600；键名含 lyric
+    /// 的节点取文本，路径含 translat / tlyric 的归译文
+    /// 跳过（本路只回原文）；album_tracks 等大列表键不下钻。
+    private static func nativeLyricText(
+        in root: [String: Any]
+    ) -> String? {
+        var found: String?
+        var visited = 0
+        func textFromNode(_ value: Any) -> String {
+            if let text = value as? String {
+                let trimmed = text.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                return trimmed.hasPrefix("http") ? "" : trimmed
+            }
+            guard let dict = value as? [String: Any]
+            else { return "" }
+            var entity = QishuiJSON.obj(dict, "lyric_entity")
+            if entity.isEmpty {
+                entity = QishuiJSON.obj(dict, "original_lyric")
+            }
+            if entity.isEmpty { entity = dict }
+            for key in ["content", "lyric_text", "lyricText",
+                        "text", "original_content",
+                        "originalContent"] {
+                if let child = entity[key] {
+                    let text = textFromNode(child)
+                    if !text.isEmpty { return text }
+                }
+            }
+            return ""
+        }
+        func visit(_ node: Any, path: String, depth: Int) {
+            guard found == nil, depth <= 7, visited < 600
+            else { return }
+            visited += 1
+            if let dict = node as? [String: Any] {
+                for (key, child) in dict {
+                    if found != nil { return }
+                    let childPath = path.isEmpty
+                        ? key : path + "." + key
+                    let lowered = key.lowercased()
+                    if lowered.contains("lyric") {
+                        let isTranslation = childPath.lowercased()
+                            .contains("translat")
+                            || lowered.contains("tlyric")
+                        if !isTranslation {
+                            let text = textFromNode(child)
+                            if !text.isEmpty {
+                                found = text
+                                return
+                            }
+                        }
+                    }
+                    if ["album_tracks", "artist_tracks",
+                        "chart_tracks", "comments", "prompts",
+                        "recommend_media_list"].contains(lowered) {
+                        continue
+                    }
+                    visit(child, path: childPath,
+                          depth: depth + 1)
+                }
+            } else if let array = node as? [Any] {
+                for element in array {
+                    if found != nil { return }
+                    visit(element, path: path, depth: depth + 1)
+                }
+            }
+        }
+        visit(root, path: "", depth: 0)
+        return found
     }
 
     // MARK: 取址（mget → player_info.full.video_model_info → 白名单直链）
