@@ -372,6 +372,9 @@ final class QishuiWebViewStore: ObservableObject {
     /// v93：居中换 scrollIntoView（见 fitZoomMeasured
     /// 注）：手算挪位口径废除，改让 WebKit 滚动机自
     /// 己把标题滚进视口正中。
+    /// v94：中差改 JS 内同空间计算（见 fitZoomMeasured
+    /// 注）：v93 的 Swift 侧混算坐标空间、中差假报 0，
+    /// scrollIntoView 从未触发。
     func fitZoom() async -> String {
         guard let webView else { return "fit:无webView" }
         if fitInFlight { return lastFitLine }
@@ -414,6 +417,14 @@ final class QishuiWebViewStore: ObservableObject {
     /// vvS（visualViewport.scale）、中差N（同 rect
     /// 口径的横向差），下轮定因靠原值。标题量不到则
     /// 不缀、行为与 v91 逐字同。
+    /// v94：中差口径纠错——v93 的中差在 Swift 侧以
+    /// rect 中心（视觉视口 CSS 像素，pz0.34 时视口
+    /// 约 1300 CSS px 宽）减 iw/2（点口径 442/2），
+    /// 两空间混算，设备实证假报 0 而弹窗实偏左。改
+    /// 由 JS 在同一空间内算 delta = rect 中心 −
+    /// visualViewport.width/2 回传（tdelta），Swift
+    /// 只取数判门；fit 行 vvS 换 vvW（visualViewport
+    /// .width 整数，pz0.34 时应约 1300）。
     private func fitZoomMeasured(
         webView: WKWebView
     ) async -> String {
@@ -443,6 +454,7 @@ final class QishuiWebViewStore: ObservableObject {
             }
           }
           var title=null;
+          var titleRaw=null;
           if(marker){
             var tEls=document.querySelectorAll('div,span,p,h1,h2,h3,h4');
             var tBest=null;
@@ -453,12 +465,12 @@ final class QishuiWebViewStore: ObservableObject {
               if(tt.indexOf('登录汽水音乐合作平台')<0){continue;}
               if(!tBest||tt.length<(tBest.innerText||'').length){tBest=te;}
             }
-            if(tBest){var tr=tBest.getBoundingClientRect();title={l:Math.round(tr.left),t:Math.round(tr.top),w:Math.round(tr.width),h:Math.round(tr.height)};}
+            if(tBest){var tr=tBest.getBoundingClientRect();titleRaw=tr;title={l:Math.round(tr.left),t:Math.round(tr.top),w:Math.round(tr.width),h:Math.round(tr.height)};}
           }
           var cw=Math.max(
             document.documentElement ? (document.documentElement.scrollWidth || 0) : 0,
             document.body ? (document.body.scrollWidth || 0) : 0);
-          return JSON.stringify({cardL:card?card.l:null, cardT:card?card.t:null, cardW:card?card.w:null, marker:marker, title:title, sx:Math.round(window.scrollX||0), vvs:(window.visualViewport?window.visualViewport.scale:null), cw:cw, iw:window.innerWidth});
+          return JSON.stringify({cardL:card?card.l:null, cardT:card?card.t:null, cardW:card?card.w:null, marker:marker, title:title, sx:Math.round(window.scrollX||0), vvw:(window.visualViewport?Math.round(window.visualViewport.width):null), tdelta:(titleRaw&&window.visualViewport)?Math.round(titleRaw.left+titleRaw.width/2-window.visualViewport.width/2):null, cw:cw, iw:window.innerWidth});
         })()
         """
         let raw = await evaluateJS(js)
@@ -483,23 +495,30 @@ final class QishuiWebViewStore: ObservableObject {
         // 距上次调用 ≥1 秒时，对标题元素发一次
         // scrollIntoView，让 WebKit 滚动机把它带到视
         // 口正中，收敛靠下拍复量同口径中差 ≤14 停手。
+        // v94：中差改认 JS 同空间回传的 tdelta、
+        // fit 行 vvS 换 vvW（见 titleDelta 处注）。
         let titleObj = obj["title"] as? [String: Any]
         let titleL = titleObj?["l"] as? Int
         let titleT = titleObj?["t"] as? Int
         let titleW = titleObj?["w"] as? Int
         let titleH = titleObj?["h"] as? Int
+        // v94：中差只认 JS 回传的 tdelta——v93 在
+        // Swift 侧拿客户端坐标的 rect 中心减点口径的
+        // iw/2，两套坐标空间混算：设备实证 rect 中心
+        // 221 恰撞点中心 221，中差假报 0、弹窗明明
+        // 偏左 ~146pt 而 scrollIntoView 永不触发。
+        // tdelta 已在 JS 内以 visualViewport.width
+        // 同空间（rect 同为视觉视口 CSS 像素）算完
+        // 回传，这里只取数，Swift 不再自算。
         let titleDelta: CGFloat? =
-            (titleL != nil && titleW != nil)
-            ? CGFloat(titleL!) + CGFloat(titleW!) / 2 - iw / 2
-            : nil
+            (obj["tdelta"] as? Int).map { CGFloat($0) }
         var titleSuffix = ""
         if let titleL, let titleT, let titleW, let titleH {
             let sx = obj["sx"] as? Int ?? 0
             titleSuffix = " 题[\(titleL) \(titleT)"
                 + " \(titleW) \(titleH)] sx\(sx)"
-            if let vvs = obj["vvs"] as? CGFloat {
-                titleSuffix += " vvS"
-                    + String(format: "%.2f", vvs)
+            if let vvw = obj["vvw"] as? Int {
+                titleSuffix += " vvW\(vvw)"
             }
             if let delta = titleDelta {
                 titleSuffix += " 中差\(Int(delta))"
