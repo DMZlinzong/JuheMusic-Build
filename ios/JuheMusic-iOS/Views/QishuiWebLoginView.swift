@@ -260,6 +260,9 @@ final class QishuiWebViewStore: ObservableObject {
     private(set) var fitConverged = false
     private var fitInFlight = false
     private var lastFitLine = "fit:未量"
+    /// v93：上次对标题调 scrollIntoView 的时刻（节流
+    /// ≥1 秒一发，见 fitZoomMeasured 的居中步）。
+    private var lastTitleCenterAt: Date?
 
     /// v75 JS 其一（单一来源，Coordinator 与本类共用）：
     /// 改写 viewport——该站写死 maximum-scale=1、
@@ -366,6 +369,9 @@ final class QishuiWebViewStore: ObservableObject {
     /// v92：弹窗居中（见 fitZoomMeasured 注）：兜底只
     /// 贴宽不居中、弹窗钉左缘被切，按弹窗标题中心逐
     /// 拍挪 contentOffset.x 居中。
+    /// v93：居中换 scrollIntoView（见 fitZoomMeasured
+    /// 注）：手算挪位口径废除，改让 WebKit 滚动机自
+    /// 己把标题滚进视口正中。
     func fitZoom() async -> String {
         guard let webView else { return "fit:无webView" }
         if fitInFlight { return lastFitLine }
@@ -392,14 +398,22 @@ final class QishuiWebViewStore: ObservableObject {
     /// （验证码页签无码 / 码未渲染）→ 退 v89 整页兜底；
     /// 弹窗开→关迁移（连续 2 拍不在场才认关、复位 1.0
     /// 一次）与 v84 无弹窗不复位规矩不变。
-    /// v92：居中步——弹窗在场期间（码锚 / 兜底两路都
-    /// 走），JS 另定位弹窗标题（自有文本含「登录汽水
-    /// 音乐合作平台」的可见元素、取最短匹配）回其
-    /// getBoundingClientRect 中心；Swift 按 (中心差)
-    /// / 当前缩放逐拍修 contentOffset.x，|偏差| ≤6pt
-    /// 判已居中，fit 行缀「·已居中」或「·中差N」；本
-    /// 拍已改缩放/挪卡时只报余差不叠加位移。标题量不
-    /// 到则不缀、行为与 v91 逐字同。
+    /// v93：居中步重做——v92 真机实证：Swift 按标题
+    /// rect 手算 (中心差)/缩放 修 contentOffset.x，
+    /// fit 行自报「·已居中」而截图里卡片仍钉左缘被
+    /// 切：量到的 rect 与视觉位置根本对不上（pageZoom
+    /// 下坐标空间混杂），手算口径不再迭代。改走
+    /// WebKit 自家滚动机：弹窗在场期间逐拍量标题 rect
+    /// 中心与视口中心（同为 getBoundingClientRect /
+    /// innerWidth 客户端坐标），横向差 >14pt 且本拍
+    /// 没动过缩放/卡位、上次调用距今 ≥1 秒时，对标题
+    /// 元素调 scrollIntoView({block:"center",
+    /// inline:"center"}) 让它自己滚到正中；差 ≤14pt
+    /// 停手。fit 行不再自报居中，只缀原始量值：题[L
+    /// T W H]（客户端坐标整数）、sx（scrollX）、
+    /// vvS（visualViewport.scale）、中差N（同 rect
+    /// 口径的横向差），下轮定因靠原值。标题量不到则
+    /// 不缀、行为与 v91 逐字同。
     private func fitZoomMeasured(
         webView: WKWebView
     ) async -> String {
@@ -428,7 +442,7 @@ final class QishuiWebViewStore: ObservableObject {
               }
             }
           }
-          var titleCX=null;
+          var title=null;
           if(marker){
             var tEls=document.querySelectorAll('div,span,p,h1,h2,h3,h4');
             var tBest=null;
@@ -439,12 +453,12 @@ final class QishuiWebViewStore: ObservableObject {
               if(tt.indexOf('登录汽水音乐合作平台')<0){continue;}
               if(!tBest||tt.length<(tBest.innerText||'').length){tBest=te;}
             }
-            if(tBest){var tr=tBest.getBoundingClientRect();titleCX=tr.left+tr.width/2;}
+            if(tBest){var tr=tBest.getBoundingClientRect();title={l:Math.round(tr.left),t:Math.round(tr.top),w:Math.round(tr.width),h:Math.round(tr.height)};}
           }
           var cw=Math.max(
             document.documentElement ? (document.documentElement.scrollWidth || 0) : 0,
             document.body ? (document.body.scrollWidth || 0) : 0);
-          return JSON.stringify({cardL:card?card.l:null, cardT:card?card.t:null, cardW:card?card.w:null, marker:marker, titleCX:titleCX, cw:cw, iw:window.innerWidth});
+          return JSON.stringify({cardL:card?card.l:null, cardT:card?card.t:null, cardW:card?card.w:null, marker:marker, title:title, sx:Math.round(window.scrollX||0), vvs:(window.visualViewport?window.visualViewport.scale:null), cw:cw, iw:window.innerWidth});
         })()
         """
         let raw = await evaluateJS(js)
@@ -457,26 +471,48 @@ final class QishuiWebViewStore: ObservableObject {
         let cw = obj["cw"] as? CGFloat ?? 0
         let iw = obj["iw"] as? CGFloat
             ?? webView.bounds.width
-        // v92：弹窗居中评估——整页兜底只贴宽、从不居中，
-        // 弹窗恒钉左缘被切（v91 竖屏设备实证）。标题元素
-        // （JS 按「登录汽水音乐合作平台」自有文本定位、
-        // 取最短匹配）在场时，按 (标题中心 − 视口中心)
-        // / 当前缩放换算 contentOffset 口径的横向偏差：
-        // |偏差| ≤6pt 判已居中；本拍若已改缩放或挪了卡
-        // 片，居中只报余差不叠加位移（防两套位移同拍打
-        // 架），下一拍再施加，跨拍收敛。标题量不到则无
-        // 后缀、行为与 v91 逐字同。
-        let titleCX = obj["titleCX"] as? CGFloat
-        let centerDelta: CGFloat? = titleCX.map {
-            ($0 - iw / 2) / max(pz0, 0.01)
-        }
-        func centerSuffix(apply: Bool) -> String {
-            guard let delta = centerDelta else { return "" }
-            if abs(delta) <= 6 { return "·已居中" }
-            if apply {
-                webView.scrollView.contentOffset.x += delta
+        // v93：弹窗标题原始量值 + scrollIntoView 居中——
+        // v92 的手算挪位（rect 中心差 / 缩放 → 修
+        // contentOffset.x）真机自报已居中而卡片仍钉左
+        // 缘，量值与视觉对不上，整套废除。这里只做两
+        // 件可核的事：① 把标题 rect（客户端坐标整数）
+        // / scrollX / visualViewport.scale / 同口径横
+        // 向中差原样缀进 fit 行，下轮定因靠原值，不再
+        // 自报「已居中」；② 横向中差 >14pt、本拍没动
+        // 过视图（缩放/挪卡由调用点以 viewMoved 告知）、
+        // 距上次调用 ≥1 秒时，对标题元素发一次
+        // scrollIntoView，让 WebKit 滚动机把它带到视
+        // 口正中，收敛靠下拍复量同口径中差 ≤14 停手。
+        let titleObj = obj["title"] as? [String: Any]
+        let titleL = titleObj?["l"] as? Int
+        let titleT = titleObj?["t"] as? Int
+        let titleW = titleObj?["w"] as? Int
+        let titleH = titleObj?["h"] as? Int
+        let titleDelta: CGFloat? =
+            (titleL != nil && titleW != nil)
+            ? CGFloat(titleL!) + CGFloat(titleW!) / 2 - iw / 2
+            : nil
+        var titleSuffix = ""
+        if let titleL, let titleT, let titleW, let titleH {
+            let sx = obj["sx"] as? Int ?? 0
+            titleSuffix = " 题[\(titleL) \(titleT)"
+                + " \(titleW) \(titleH)] sx\(sx)"
+            if let vvs = obj["vvs"] as? CGFloat {
+                titleSuffix += " vvS"
+                    + String(format: "%.2f", vvs)
             }
-            return "·中差\(Int(delta))"
+            if let delta = titleDelta {
+                titleSuffix += " 中差\(Int(delta))"
+            }
+        }
+        func centerTitleIfNeeded(viewMoved: Bool) async {
+            guard let delta = titleDelta, abs(delta) > 14,
+                  !viewMoved else { return }
+            if let last = self.lastTitleCenterAt,
+               Date().timeIntervalSince(last) < 1 { return }
+            self.lastTitleCenterAt = Date()
+            _ = await self.evaluateJS(
+                Self.titleScrollIntoViewJS)
         }
         // v91：码锚贴合（弹窗在场且卡片量到）——v80 老
         // 公式：目标只按卡宽算、卡左缘拉回屏左；缩放差
@@ -492,7 +528,11 @@ final class QishuiWebViewStore: ObservableObject {
                 pz0 * webView.bounds.width / cardW))
             let applied = abs(pz0 - target) > 0.02
             let needNudge = abs(cardL) > 6
-            let needCenter = centerDelta.map { abs($0) > 6 } ?? false
+            // v93：居中未收敛（标题中差 >14）不算合——
+            // 快拍继续跟进 scrollIntoView（只作收敛门，
+            // 不再拿它算任何位移）。
+            let needCenter = titleDelta
+                .map { abs($0) > 14 } ?? false
             if !applied && !needNudge && !needCenter {
                 fitConverged = true
                 return "fit:码锚 W\(Int(cardW)) L\(Int(cardL))"
@@ -500,8 +540,8 @@ final class QishuiWebViewStore: ObservableObject {
                     + " pz\(Self.zoomText(pz0))"
                     + " 目标\(Self.zoomText(target))"
                     + " 已合"
-                    + centerSuffix(apply: false)
                     + " 源码锚 CW\(Int(cw)) IW\(Int(iw))"
+                    + titleSuffix
             }
             fitConverged = false
             if applied {
@@ -512,17 +552,18 @@ final class QishuiWebViewStore: ObservableObject {
                 webView.scrollView.contentOffset.x += cardL
                 nudged = true
             }
-            // 本拍动过缩放/卡片时居中只报余差，下一拍再施加。
-            let centerText = centerSuffix(
-                apply: !applied && !nudged)
+            // 本拍动过缩放/卡位时不发 scrollIntoView（防
+            // 两套位移同拍打架），下一拍再居中。
+            await centerTitleIfNeeded(
+                viewMoved: applied || nudged)
             return "fit:码锚 W\(Int(cardW)) L\(Int(cardL))"
                 + " T\(Int(cardT))"
                 + " pz\(Self.zoomText(pz0))→\(Self.zoomText(webView.pageZoom))"
                 + " 目标\(Self.zoomText(target))"
                 + (applied ? " 已应用" : " 差门跳过")
                 + (nudged ? " 挪位" : "")
-                + centerText
                 + " 源码锚 CW\(Int(cw)) IW\(Int(iw))"
+                + titleSuffix
         }
         // v89：CW 可信门——根文档滚动宽正常应在数千以
         // 内且大于可视宽；越界（>3000）或不大于 IW 都说明
@@ -544,19 +585,23 @@ final class QishuiWebViewStore: ObservableObject {
                 if applied {
                     webView.pageZoom = target
                 }
+                // 本拍改了缩放就不发 scrollIntoView，
+                // 下一拍再居中（v93 居中步，兜底同样走）。
+                await centerTitleIfNeeded(viewMoved: applied)
                 return "fit:弹窗在·码未锚·兜底"
                     + " CW\(Int(cw)) IW\(Int(iw))"
                     + " pz\(Self.zoomText(pz0))→\(Self.zoomText(webView.pageZoom))"
                     + " 目标\(Self.zoomText(target))"
                     + (applied ? " 已应用" : " 差门跳过")
-                    + centerSuffix(apply: !applied)
                     + " 源兜底"
+                    + titleSuffix
             }
+            await centerTitleIfNeeded(viewMoved: false)
             return "fit:弹窗在·码未锚 pz\(Self.zoomText(pz0))"
                 + " CW\(Int(cw)) IW\(Int(iw))"
                 + (cwSane ? "" : " CW不可信")
-                + centerSuffix(apply: true)
                 + " 源无"
+                + titleSuffix
         }
         // v90：弹窗开→关迁移——本会话量到过弹窗、现在连
         // 续量不到：第 1 拍只计数不动（防判据漏检单拍误
@@ -614,6 +659,29 @@ final class QishuiWebViewStore: ObservableObject {
             + " 源无"
     }
 
+    /// v93：标题 scrollIntoView JS——定位口径与 fit
+    /// 量测 JS 的标题查找逐字同（自有文本含「登录汽
+    /// 水音乐合作平台」的可见元素、取最短匹配），命
+    /// 中即让 WebKit 滚动机把它滚到视口正中（横竖都
+    /// 居中）。回 'ok' / 'none' 仅作执行确认，不进
+    /// fit 行。
+    private static let titleScrollIntoViewJS = """
+    (function(){
+      function vis(e){if(!e)return false;var r=e.getBoundingClientRect();var s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden';}
+      var els=document.querySelectorAll('div,span,p,h1,h2,h3,h4');
+      var best=null;
+      for(var i=0;i<els.length;i++){
+        var e=els[i];
+        if(!vis(e)){continue;}
+        var t=e.innerText||'';
+        if(t.indexOf('登录汽水音乐合作平台')<0){continue;}
+        if(!best||t.length<(best.innerText||'').length){best=e;}
+      }
+      if(best){best.scrollIntoView({block:'center',inline:'center'});return 'ok';}
+      return 'none';
+    })()
+    """
+
     /// v84：诊断小字用缩放值格式（两位小数）。
     private static func zoomText(_ z: CGFloat) -> String {
         String(format: "%.2f", z)
@@ -636,6 +704,7 @@ final class QishuiWebViewStore: ObservableObject {
         fitAbsentStreak = 0
         fitDashboardRestored = false
         fitConverged = false
+        lastTitleCenterAt = nil
         lastFitLine = "fit:未量"
     }
 
