@@ -956,6 +956,17 @@ final class QishuiClient: ObservableObject {
                 unique.append(candidate)
             }
         }
+        // v92：胜者 meProfile 兜底补标——验证胜出时已随
+        // 候选表落盘，但表若被旧版写过、标记丢失，定序
+        // 这里按 sessionWinnerID 再补一次：胜者置顶且
+        // meProfile 为真，原生拉探针的「·me有档」才名
+        // 副其实（v91 设备：探针收口候选无此标记）。
+        if let winnerID = sessionWinnerID {
+            for idx in unique.indices
+            where candidateID(unique[idx]) == winnerID {
+                unique[idx].meProfile = true
+            }
+        }
         let winner = sessionWinnerID
         return unique.enumerated().sorted { a, b in
             let aWin = winner != nil
@@ -1296,6 +1307,27 @@ final class QishuiClient: ObservableObject {
             }
             if result.verdict == .ok, result.hasProfile {
                 Self.sessionWinnerShape = shape
+                // v92：无候选旧路胜出也落胜者身份——存量
+                // 候选表里值与本轮 sessionid 相同者即胜
+                // 者，标 meProfile 并记胜者 ID，原生拉定
+                // 序与探针标记有据可依（此前本支只记形
+                // 状，候选身份无人落盘）。
+                var savedCandidates = Self.loadSessionCandidates()
+                if !savedCandidates.isEmpty,
+                   let header = Self.nativeSessionCookieHeader(
+                    from: candidate) {
+                    let value = String(header
+                        .dropFirst("sessionid=".count)
+                        .dropLast())
+                    if let idx = savedCandidates.firstIndex(
+                        where: { $0.value == value }) {
+                        savedCandidates[idx].meProfile = true
+                        Self.saveSessionCandidates(
+                            savedCandidates)
+                        Self.sessionWinnerID = Self.candidateID(
+                            savedCandidates[idx])
+                    }
+                }
                 noteWebLoginProbe(.ok)
                 savePassportCookie(candidate)
                 savePassportNickname(result.nickname)
@@ -2563,10 +2595,16 @@ final class QishuiClient: ObservableObject {
     /// （信封 0、解析 0 首、但 data 层有内容）：候选轮
     /// 转据此停转（会话已找对，问题不在候选）；只有
     /// status_info 的空信封 real=false。
+    /// v92：retryable 再加 empty——该发是不是空信封
+    /// （无 data 载荷，顶层键 ⊆ {status_info,
+    /// status_code} 或包体 ≤200 字节）：空信封恒
+    /// retryable、real=false，绝不作 definitive 收口；
+    /// 只有带真 data 载荷的回包才配判「集合真空」。
+    /// 双主机全空（allEmpty）是胜者形状复试的触发条件。
     private enum NativeFetchAttempt {
         case success([Song])
         case definitive(probe: String)
-        case retryable(probe: String, real: Bool)
+        case retryable(probe: String, real: Bool, empty: Bool)
     }
 
     /// v79：原生面拉喜欢集（GET /luna/pc/me/
@@ -2610,11 +2648,22 @@ final class QishuiClient: ObservableObject {
     /// 落开放面（探针照记）；空信封 / 网络 / 业务码
     /// 才换下一候选。全败回 nil，探针拼实际收口的
     /// 那枚候选标记。
+    /// v92：胜者形状复试——v91 设备实证验证胜者（设
+    /// 置页已显昵称）领衔的拉取仍全败、收口探针停在
+    /// 无「·me有档」的候选上：S1 单枚头在 /me 被认、
+    /// 在集合端点未必被认，验证若靠 S2/S3 胜出，拉取
+    /// 只发 S1 形就恒回空信封。故全候选在双主机皆回
+    /// 空信封（everyEmpty）且胜者形状为 S2/S3 时，用
+    /// 胜者形状复刻头（nativeWinningCookieHeader：
+    /// S3 回存量整罐、S2 回胜者值 + 同域 sessionid_
+    /// ss，与验证同一套拼头口径）对胜者候选再跑一轮
+    /// 双主机，仍败才收口。
     private func nativeLikedSongs(
         candidates: [QishuiSessionCandidate]
     ) async -> [Song]? {
         var lastProbe = "原生拉[err地址]"
         var used: QishuiSessionCandidate?
+        var everyEmpty = true
         for candidate in candidates {
             used = candidate
             let outcome = await nativeFetchAllHosts(
@@ -2630,7 +2679,29 @@ final class QishuiClient: ObservableObject {
                     .probeWithCandidate(outcome.probe, candidate)
                 return songs
             }
-            if outcome.real { break }
+            if outcome.real {
+                everyEmpty = false
+                break
+            }
+            if !outcome.allEmpty { everyEmpty = false }
+        }
+        if everyEmpty, let winner = candidates.first,
+           let shape = Self.sessionWinnerShape,
+           shape == "S2" || shape == "S3",
+           let shapeHeader = Self.nativeWinningCookieHeader() {
+            let retry = await nativeFetchAllHosts(
+                cookieHeader: shapeHeader)
+            lastProbe = retry.probe
+            used = winner
+            if let songs = retry.songs {
+                Self.sessionWinnerID =
+                    Self.candidateID(winner)
+                // 胜者形状保持 S2/S3 不改写：本集正是靠
+                // 它拉通的（与 S1 支记 S1 的口径对称）。
+                nativeFetchProbeSegment = Self
+                    .probeWithCandidate(retry.probe, winner)
+                return songs
+            }
         }
         nativeFetchProbeSegment = Self.probeWithCandidate(
             lastProbe, used)
@@ -2642,11 +2713,16 @@ final class QishuiClient: ObservableObject {
     /// success 回歌集并立停，definitive 立停，
     /// retryable 换下一家。real = 本轮任一发回过真
     /// 信封（definitive 恒真，见 NativeFetchAttempt）。
+    /// v92：加 allEmpty——本轮每一发都是空信封（候选
+    /// 路据此触发胜者形状复试，见 nativeLikedSongs
+    /// (candidates:)）。
     private func nativeFetchAllHosts(
         cookieHeader: String
-    ) async -> (songs: [Song]?, probe: String, real: Bool) {
+    ) async -> (songs: [Song]?, probe: String,
+                real: Bool, allEmpty: Bool) {
         var lastProbe = "原生拉[err地址]"
         var sawReal = false
+        var allEmpty = true
         for host in Self.nativeFetchHosts {
             guard let url = nativeWebURL(
                 host: host,
@@ -2657,15 +2733,17 @@ final class QishuiClient: ObservableObject {
             switch await nativeFetchAttempt(
                 url: url, cookieHeader: cookieHeader) {
             case .success(let songs):
-                return (songs, "原生拉[回\(songs.count)]", true)
+                return (songs, "原生拉[回\(songs.count)]",
+                        true, false)
             case .definitive(let probe):
-                return (nil, probe, true)
-            case .retryable(let probe, let real):
+                return (nil, probe, true, false)
+            case .retryable(let probe, let real, let empty):
                 lastProbe = probe
                 if real { sawReal = true }
+                if !empty { allEmpty = false }
             }
         }
-        return (nil, lastProbe, sawReal)
+        return (nil, lastProbe, sawReal, allEmpty)
     }
 
     /// v86：探针段拼候选标记——域名小写去前导点，
@@ -2699,12 +2777,13 @@ final class QishuiClient: ObservableObject {
                 headers: Self.nativeWebHeaders(
                     cookieHeader: cookieHeader, isPost: false))
         } catch {
-            return .retryable(probe: "原生拉[err网络]", real: false)
+            return .retryable(
+                probe: "原生拉[err网络]", real: false, empty: false)
         }
         guard (200..<300).contains(response.statusCode) else {
             return .retryable(
                 probe: "原生拉[err\(response.statusCode)]",
-                real: false)
+                real: false, empty: false)
         }
         let rawHead = String(
             (String(data: data, encoding: .utf8) ?? "")
@@ -2713,7 +2792,7 @@ final class QishuiClient: ObservableObject {
             // v84：解析失败探针补包体总长（原话仍留前 60 字）。
             return .retryable(
                 probe: "原生拉[原话 长\(data.count) \(rawHead)]",
-                real: false)
+                real: false, empty: false)
         }
         // 业务 err 防御判读：顶层 / data 层的 error_code /
         // err_no / status_code 任一非 0 即按失败换主机。
@@ -2728,7 +2807,8 @@ final class QishuiClient: ObservableObject {
                 : QishuiJSON.num(dataDict, key)
             if code != 0 {
                 return .retryable(
-                    probe: "原生拉[败 code=\(code)]", real: false)
+                    probe: "原生拉[败 code=\(code)]",
+                    real: false, empty: false)
             }
         }
         var songs: [Song] = []
@@ -2808,8 +2888,18 @@ final class QishuiClient: ObservableObject {
             // 缺失/空）是「找错会话」的信号、候选继续轮
             // 转；data 有内容而解析 0 首是解析侧的事，会
             // 话已找对，停轮转。
+            // v92：空信封显式判——无 data 载荷且（顶层键
+            // ⊆ {status_info, status_code} 或包体 ≤200
+            // 字节）：恒 real=false、empty=true，绝不收
+            // 口（v91 设备 106 字节 status_info 空信封）。
+            let emptyEnvelope = dataDict.isEmpty
+                && (Set(root.keys).isSubset(
+                        of: ["status_info", "status_code"])
+                    || data.count <= 200)
             return .retryable(
-                probe: probe, real: !dataDict.isEmpty)
+                probe: probe,
+                real: !dataDict.isEmpty && !emptyEnvelope,
+                empty: emptyEnvelope)
         }
         return .success(songs)
     }
@@ -3586,8 +3676,15 @@ extension QishuiClient {
         }
         lastCollectionProbe = "探针：\(collectionProbePrefix)"
             + " \(nativeFetchProbeSegment)"
-        throw QishuiError.server(
-            "汽水音乐原生拉取失败，请在设置页重新登录汽水音乐")
+        // v92：失败文案分流——存量原生会话在手时，本轮
+        // 是拉取被回空/拒绝、不是会话失效，绝不写「重新
+        // 登录」误导用户白登（v91 设备实证：设置页明明
+        // 已登录、页脚却喊重新登录）；真无会话才保留
+        // 重登文案。
+        let failureMessage = hasPassport
+            ? "汽水音乐原生拉取被回空/拒绝（会话仍在、未失效，详情见探针）"
+            : "汽水音乐原生拉取失败，请在设置页重新登录汽水音乐"
+        throw QishuiError.server(failureMessage)
     }
 
     /// v87 起休眠（原生 likedSongs() 接管），留树备查。
