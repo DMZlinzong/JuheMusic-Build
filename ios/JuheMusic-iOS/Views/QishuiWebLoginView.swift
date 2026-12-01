@@ -39,7 +39,7 @@ struct QishuiWebLoginView: View {
                     .ignoresSafeArea(edges: .bottom)
                 Divider()
                 VStack(spacing: 8) {
-                    Text("页面打开后会自动帮你弹登录框；没弹出来就点『打开登录弹窗』。也可以双指捏合缩小页面，点右上角『登录』。登录（抖音 App 扫码 / 验证码 / 密码）都在抖音官方弹窗里完成，App 不会接触你输入的内容。登录成功后点『完成登录 / 检测』，App 会当场验证并接上你的汽水账号。")
+                    Text("页面打开后会自动帮你点开登录框；没弹出来就点『打开登录弹窗』，也可以双指捏合缩小页面，点右上角『登录/注册』。登录（验证码 / 扫码）都在汽水官方弹窗里完成，App 不会接触你输入的内容。登录成功后点『完成登录 / 检测』，App 会当场验证并接上你的汽水账号。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -61,7 +61,7 @@ struct QishuiWebLoginView: View {
                 }
                 .padding()
             }
-            .navigationTitle("抖音官网登录")
+            .navigationTitle("汽水官网登录")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -233,12 +233,17 @@ final class QishuiWebViewStore: ObservableObject {
 
     /// v76：登录弹窗开着时把整页缩放到刚好装下（pageZoom 不受
     /// 页面 user-scalable=no 限制）；弹窗不在时恢复 1.0。
+    /// v78：缩放度量改对——分子取 Swift 侧 webView.bounds.width
+    /// （设备点数），分母取页面布局宽度 clientWidth（JS 回传
+    /// lw）；旧公式拿 scrollWidth 当分母，抖音弹窗居中不撑宽
+    /// scrollWidth，缩不到位。lw 缺失/为 0 时回退旧公式兜底。
     func fitZoom() async {
         guard let webView else { return }
         let js = """
         (function(){
           var w = Math.max(document.documentElement ? document.documentElement.scrollWidth : 0,
                            document.body ? document.body.scrollWidth : 0);
+          var lw = document.documentElement ? document.documentElement.clientWidth : 0;
           var dialog = false;
           var all = document.querySelectorAll('div,span,a,button,input');
           for (var i = 0; i < all.length; i++) {
@@ -247,7 +252,7 @@ final class QishuiWebViewStore: ObservableObject {
             var t = e.innerText || e.value || '';
             if (r.width > 0 && r.height > 0 && (t.indexOf('获取验证码') >= 0 || t.indexOf('验证码登录') >= 0)) { dialog = true; break; }
           }
-          return JSON.stringify({w: w, dialog: dialog});
+          return JSON.stringify({w: w, dialog: dialog, lw: lw});
         })()
         """
         let raw = await evaluateJS(js)
@@ -255,7 +260,17 @@ final class QishuiWebViewStore: ObservableObject {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let w = obj["w"] as? CGFloat, w > 0,
               let dialog = obj["dialog"] as? Bool else { return }
-        let target: CGFloat = dialog ? min(1, webView.bounds.width / w) : 1
+        let lw = obj["lw"] as? CGFloat ?? 0
+        let target: CGFloat
+        if dialog {
+            if lw > 0 {
+                target = min(1, max(0.25, webView.bounds.width / lw))
+            } else {
+                target = min(1, webView.bounds.width / w)
+            }
+        } else {
+            target = 1
+        }
         // 变化够大才重设，防抖动；下限 0.25 保底。
         if abs(webView.pageZoom - target) > 0.02 {
             webView.pageZoom = max(0.25, target)
@@ -308,7 +323,7 @@ private struct QishuiWebView: UIViewRepresentable {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
             "AppleWebKit/605.1.15 (KHTML, like Gecko) " +
             "Version/17.4 Safari/605.1.15"
-        if let url = URL(string: "https://www.douyin.com/") {
+        if let url = URL(string: "https://music.douyin.com/") {
             webView.load(URLRequest(url: url))
         }
         store.webView = webView
