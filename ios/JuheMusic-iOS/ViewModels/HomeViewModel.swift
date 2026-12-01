@@ -218,7 +218,8 @@ final class HomeViewModel: ObservableObject {
                 api: api,
                 qqSession: sessionStore.session(for: .qq),
                 neteaseSession: sessionStore.session(for: .netease),
-                qishuiSession: sessionStore.session(for: .qishui)
+                qishuiSession: sessionStore.session(for: .qishui),
+                kugouSession: sessionStore.session(for: .kugou)
             )
             return
         }
@@ -227,6 +228,7 @@ final class HomeViewModel: ObservableObject {
             qqSession: sessionStore.session(for: .qq),
             neteaseSession: sessionStore.session(for: .netease),
             qishuiSession: sessionStore.session(for: .qishui),
+            kugouSession: sessionStore.session(for: .kugou),
             force: false,
             syncSource: "自动"
         )
@@ -240,7 +242,8 @@ final class HomeViewModel: ObservableObject {
             api: api,
             qqSession: sessionStore.session(for: .qq),
             neteaseSession: sessionStore.session(for: .netease),
-            qishuiSession: sessionStore.session(for: .qishui)
+            qishuiSession: sessionStore.session(for: .qishui),
+            kugouSession: sessionStore.session(for: .kugou)
         )
     }
 
