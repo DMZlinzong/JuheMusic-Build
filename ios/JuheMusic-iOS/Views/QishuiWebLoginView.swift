@@ -231,57 +231,79 @@ final class QishuiWebViewStore: ObservableObject {
         return r.isEmpty ? "notfound" : r
     }
 
-    /// v76：登录弹窗开着时把整页缩放到刚好装下（pageZoom 不受
-    /// 页面 user-scalable=no 限制）；弹窗不在时恢复 1.0。
-    /// v78：缩放度量改对——分子取 Swift 侧 webView.bounds.width
-    /// （设备点数），分母取页面布局宽度 clientWidth（JS 回传
-    /// lw）；旧公式拿 scrollWidth 当分母，抖音弹窗居中不撑宽
-    /// scrollWidth，缩不到位。lw 缺失/为 0 时回退旧公式兜底。
+    /// v80：缩放改「量弹窗本身」——轮询 JS 在判出弹窗
+    /// 在场（dialogOpen 判据与 v75 起逐字同）时，从标记
+    /// 元素向上爬到第一个 offsetWidth ≥ 600 的祖先当作
+    /// 弹窗卡片，回传其可视矩形 dlgL/dlgW；Swift 按比
+    /// 例收敛：z' = clamp(pageZoom × bounds.width /
+    /// dlgW, 0.20, 1.0)，弹窗可视宽恰好贴合屏宽；
+    /// dlgL 偏离左缘超 ±6pt 时同轮用 contentOffset.x
+    /// += dlgL 把弹窗左缘拉回屏幕左缘，靠下一轮复测
+    /// 收敛。差 > 0.02 才赋值——用户手动捏合到位后矩
+    /// 形已合屏、公式自然停手，不再跟手指打架（v79 的
+    /// lw 公式量的是版面宽：该站版面宽≈设备宽得出
+    /// ≈1.0，1000px 定宽弹窗居中溢出根本没被量到）。
+    /// 弹窗关闭：pageZoom 复位 1.0 且 contentOffset
+    /// 复位 .zero。JS 的 w/lw 字段本版一并删净。
     func fitZoom() async {
         guard let webView else { return }
         let js = """
         (function(){
-          var w = Math.max(document.documentElement ? document.documentElement.scrollWidth : 0,
-                           document.body ? document.body.scrollWidth : 0);
-          var lw = document.documentElement ? document.documentElement.clientWidth : 0;
-          var dialog = false;
+          var dialog = false, dlgL = null, dlgW = null;
           var all = document.querySelectorAll('div,span,a,button,input');
           for (var i = 0; i < all.length; i++) {
             var e = all[i];
             var r = e.getBoundingClientRect();
             var t = e.innerText || e.value || '';
-            if (r.width > 0 && r.height > 0 && (t.indexOf('获取验证码') >= 0 || t.indexOf('验证码登录') >= 0)) { dialog = true; break; }
+            if (r.width > 0 && r.height > 0 && (t.indexOf('获取验证码') >= 0 || t.indexOf('验证码登录') >= 0)) {
+              dialog = true;
+              var card = e;
+              while (card && !(card.offsetWidth >= 600)) { card = card.parentElement; }
+              if (card) { var cr = card.getBoundingClientRect(); dlgL = cr.left; dlgW = cr.width; }
+              break;
+            }
           }
-          return JSON.stringify({w: w, dialog: dialog, lw: lw});
+          return JSON.stringify({dialog: dialog, dlgL: dlgL, dlgW: dlgW});
         })()
         """
         let raw = await evaluateJS(js)
         guard let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let w = obj["w"] as? CGFloat, w > 0,
               let dialog = obj["dialog"] as? Bool else { return }
-        let lw = obj["lw"] as? CGFloat ?? 0
-        let target: CGFloat
         if dialog {
-            if lw > 0 {
-                target = min(1, max(0.25, webView.bounds.width / lw))
-            } else {
-                target = min(1, webView.bounds.width / w)
+            // 弹窗在场却没量到卡片：本轮不动，等下一轮。
+            guard let dlgW = obj["dlgW"] as? CGFloat, dlgW > 0,
+                  let dlgL = obj["dlgL"] as? CGFloat else { return }
+            let target = min(1, max(0.20,
+                webView.pageZoom * webView.bounds.width / dlgW))
+            if abs(webView.pageZoom - target) > 0.02 {
+                webView.pageZoom = target
+            }
+            if abs(dlgL) > 6 {
+                webView.scrollView.contentOffset.x += dlgL
             }
         } else {
-            target = 1
-        }
-        // 变化够大才重设，防抖动；下限 0.25 保底。
-        if abs(webView.pageZoom - target) > 0.02 {
-            webView.pageZoom = max(0.25, target)
+            if webView.pageZoom != 1 {
+                webView.pageZoom = 1
+            }
+            if webView.scrollView.contentOffset != .zero {
+                webView.scrollView.contentOffset = .zero
+            }
         }
     }
 
     /// v76：离页复位——把 pageZoom 还回 1.0（同步，主线
     /// 程调用；onDisappear / 取消 / 成功关页均经此）。
+    /// v80：contentOffset 一并归零，防弹窗对齐位移被
+    /// 带进下次打开（webView 单例复用）。
     func resetZoom() {
-        guard let webView, webView.pageZoom != 1 else { return }
-        webView.pageZoom = 1
+        guard let webView else { return }
+        if webView.pageZoom != 1 {
+            webView.pageZoom = 1
+        }
+        if webView.scrollView.contentOffset != .zero {
+            webView.scrollView.contentOffset = .zero
+        }
     }
 
     func readSessionCookies() async -> [String: String] {
