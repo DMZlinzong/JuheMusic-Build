@@ -4098,7 +4098,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             URLQueryItem(name: "cid", value: "205360838"),
             URLQueryItem(name: "userid", value: uin),
             URLQueryItem(name: "reqfrom", value: "1"),
-            URLQueryItem(name: "g_tk", value: Self.qqGTk(from: session)),
+            URLQueryItem(name: "g_tk", value: SourceEndpoints.qqGTk(from: session)),
             URLQueryItem(name: "loginUin", value: uin),
             URLQueryItem(name: "hostUin", value: "0"),
             URLQueryItem(name: "format", value: "json"),
@@ -6174,7 +6174,7 @@ enum SourceEndpoints {
     /// 载构造网页口第一发请求必崩（CRASH-AUDIT #1）。位级语
     /// 义与原式逐位一致：不溢出区间结果全等，溢出后按 2^64
     /// 回绕延续同一递推，末尾掩码不变（验算例见 V50-NOTES）。
-    private static func qqGTk(from session: MusicSession) -> String {
+    static func qqGTk(from session: MusicSession) -> String {
         guard let key = qqMusicKey(from: session), !key.isEmpty else {
             return "5381"
         }
