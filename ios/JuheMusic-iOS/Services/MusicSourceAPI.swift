@@ -717,6 +717,13 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     // MARK: - 搜索
 
     func search(keyword: String, source: MusicSource) async throws -> [Song] {
+        // v83：酷狗搜索走 KugouClient（song_search_v2 无签名口，
+        // 游客可搜；有会话时带 userid/token/mid）。
+        if source == .kugou {
+            let session = SessionStore.shared.session(for: .kugou)
+            return try await KugouClient.shared.search(
+                keyword: keyword, session: session)
+        }
         // v28：汽水搜索走 QishuiClient（/search/ 未签名 + client_token，
         // 游标翻页在 client 内）。已存汽水会话时带上 record（换证失败
         // 会顺带点亮过期标记，见 QishuiClient.ticketExpired）。
@@ -838,6 +845,34 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 throw error
             }
         }
+        // v83：酷狗取址走 KugouClient（三路串行回退：H5 网关
+        // 签名路 → 移动老口 → Web 口）。成败写播放诊断（同
+        // 汽水分支口径）；AudioSource.quality 按命中档位映射
+        // （standard → .standard，其余 → .exhigh）。
+        if song.source == .kugou {
+            do {
+                let resolved = try await KugouClient.shared.resolvePlayURL(
+                    song: song, quality: quality, session: session
+                )
+                guard let url = URL(string: resolved.url) else {
+                    throw SourceError.noURLReturned
+                }
+                PlaybackDiagnosticCenter.shared.record(
+                    "酷狗音乐 取址成功（\(url.host ?? "")）"
+                )
+                return AudioSource(
+                    url: url, md5: nil, format: nil,
+                    quality: resolved.level == "standard"
+                        ? .standard : .exhigh,
+                    isDolby: false, isFromCache: false, cacheKey: nil
+                )
+            } catch {
+                PlaybackDiagnosticCenter.shared.record(
+                    "酷狗音乐 取址失败：\(error.localizedDescription)"
+                )
+                throw error
+            }
+        }
         let request: URLRequest
         do {
             request = try SourceEndpoints.resolveRequest(
@@ -895,6 +930,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
         case .qishui:
             // 汽水不经本路（resolveURL 已在 QishuiClient 分支处理），
+            // 仅为穷举完整保留。
+            break
+        case .kugou:
+            // 酷狗不经本路（resolveURL 已在 KugouClient 分支处理），
             // 仅为穷举完整保留。
             break
         }
@@ -1439,6 +1478,17 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     // MARK: - 歌词
 
     func fetchLyrics(song: Song) async throws -> String {
+        // v83：酷狗歌词走 KugouClient（krcs 无授权口，LRC 文本
+        // 直回，复用既有 LRC 解析）。空文本按其他源同口径抛
+        // invalidResponse。
+        if song.source == .kugou {
+            let text = try await KugouClient.shared.lyrics(song: song)
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .isEmpty else {
+                throw SourceError.invalidResponse
+            }
+            return text
+        }
         // v28：汽水歌词走 QishuiClient（实体 lyric_entity；lrc 直回、
         // krc 转行级 LRC）。未签名 mget，有会话时带 record 供换证。
         if song.source == .qishui {
@@ -3105,6 +3155,16 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 song: song, collected: collected,
                 record: QishuiRecord(session: session)
             )
+        case .kugou:
+            // v83（一期）：酷狗收藏全同步（喜欢单认领/拉/加/删）
+            // 是二期，本期只占位抛错——走既有回滚 + NoticeToast
+            // 如实提示，绝不假成功。二期在此接
+            // KugouClient.setCollected。
+            throw SourceError.network(NSError(
+                domain: "JuheMusic.kugouLike", code: -9,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "酷狗收藏同步将在下一版接入，本次没有写入"]
+            ))
         }
     }
 
@@ -3434,6 +3494,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             } catch {
                 return []
             }
+        case .kugou:
+            // v83（一期）：酷狗没有 PlaylistRef 来源（推荐面
+            // 未接、用户歌单是三期），仅为穷举完整保留。
+            return []
         }
     }
 
@@ -5524,6 +5588,9 @@ enum SourceEndpoints {
         case .qishui:
             // 汽水搜索走 QishuiClient 直连，本路不达（仅为穷举完整）。
             throw SourceError.notConfigured("汽水搜索走 QishuiClient 直连")
+        case .kugou:
+            // 酷狗搜索走 KugouClient 直连，本路不达（仅为穷举完整）。
+            throw SourceError.notConfigured("酷狗搜索走 KugouClient 直连")
         }
     }
 
@@ -5556,6 +5623,9 @@ enum SourceEndpoints {
         case .qishui:
             // 汽水取址走 QishuiClient 直连，本路不达（仅为穷举完整）。
             throw SourceError.notConfigured("汽水取址走 QishuiClient 直连")
+        case .kugou:
+            // 酷狗取址走 KugouClient 直连，本路不达（仅为穷举完整）。
+            throw SourceError.notConfigured("酷狗取址走 KugouClient 直连")
         }
     }
 
@@ -6058,6 +6128,9 @@ enum SourceEndpoints {
         case .qishui:
             // 汽水歌词走 QishuiClient 直连，本路不达（仅为穷举完整）。
             throw SourceError.notConfigured("汽水歌词走 QishuiClient 直连")
+        case .kugou:
+            // 酷狗歌词走 KugouClient 直连，本路不达（仅为穷举完整）。
+            throw SourceError.notConfigured("酷狗歌词走 KugouClient 直连")
         }
     }
 
@@ -6081,6 +6154,9 @@ enum SourceEndpoints {
         case .qishui:
             // 汽水没有推荐面（安卓同样无），首页推荐区不含汽水。
             throw SourceError.notConfigured("汽水音乐没有推荐")
+        case .kugou:
+            // 酷狗猜你喜欢（FM 口）留三期，一期无推荐面。
+            throw SourceError.notConfigured("酷狗音乐没有推荐")
         }
     }
 
