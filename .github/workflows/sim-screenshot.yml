@@ -88,19 +88,29 @@ jobs:
           xcrun simctl boot "$UDID" || true
           xcrun simctl bootstatus "$UDID" -b || true
 
-      - name: Install, launch with SimShot arg, screenshot
+      - name: Install, launch with SimShot arg, screenshots
         run: |
           set -x
           xcrun simctl install "$SIM_UDID" "$APP_PATH"
           xcrun simctl launch "$SIM_UDID" com.example.juhemusic.ios -SimShotQishuiLogin
           # 等页面加载 + 登录弹窗出现 + fit 逐拍收敛。
+          # v96：三连拍（30/60/90 秒）——v95 单张 30 秒图里
+          # 弹窗还没开出来；App 内带 -SimShotQishuiLogin 时
+          # 每 15 秒重试开弹窗，三张里总有一张能框住弹窗。
           sleep 30
-          xcrun simctl io "$SIM_UDID" screenshot qishui-login-portrait.png
-          ls -lh qishui-login-portrait.png
+          xcrun simctl io "$SIM_UDID" screenshot qishui-login-portrait-30.png
+          sleep 30
+          xcrun simctl io "$SIM_UDID" screenshot qishui-login-portrait-60.png
+          sleep 30
+          xcrun simctl io "$SIM_UDID" screenshot qishui-login-portrait-90.png
+          ls -lh qishui-login-portrait-*.png
 
-      - name: Upload screenshot
+      - name: Upload screenshots
         uses: actions/upload-artifact@v4
         with:
           name: sim-screenshot
-          path: qishui-login-portrait.png
+          path: |
+            qishui-login-portrait-30.png
+            qishui-login-portrait-60.png
+            qishui-login-portrait-90.png
           if-no-files-found: error
