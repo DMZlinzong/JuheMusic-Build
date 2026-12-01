@@ -135,6 +135,29 @@ struct QishuiWebLoginView: View {
                     fitDebug = await store.fitZoom()
                 }
             }
+            // v96：模拟器截图自验专用重试——带启动参数
+            // -SimShotQishuiLogin 时（GitHub Mac 构建机截
+            // 图流程），每 15 秒查一次登录弹窗标题在不在
+            // DOM 里：不在就走手动按钮同路 manualOpenLogin
+            // 再点一次，最多 6 次；弹窗一出现即停。v95
+            // 截图实证：进页自动开只发一次、撞上页面未就
+            // 绪时弹窗没开出来，30 秒窗口内再没人重试，
+            // 居中至今未验到。无此参数时本段整体不跑，
+            // 真机行为零变化。
+            .task {
+                guard ProcessInfo.processInfo.arguments
+                    .contains("-SimShotQishuiLogin") else { return }
+                for _ in 0..<6 {
+                    try? await Task.sleep(
+                        nanoseconds: 15_000_000_000)
+                    if Task.isCancelled { return }
+                    if handedOff { return }
+                    if await store.loginDialogTitlePresent() {
+                        return
+                    }
+                    await manualOpenLogin()
+                }
+            }
             // v76：离页必复位（取消/下滑关闭/登录成功均走
             // 这里；本 Store 的 webView 单例复用，脏缩放
             // 绝不能带到下次打开）。
@@ -316,6 +339,28 @@ final class QishuiWebViewStore: ObservableObject {
         let r = await evaluateJS(Self.openLoginJS)
         return r.isEmpty ? "notfound" : r
     }
+
+    /// v96：登录弹窗在场判据（仅模拟器截图自验的重试
+    /// 循环用）——可见元素文本含「登录汽水音乐合作平
+    /// 台」即在场，与 fit 量测 JS 的标题查找同口径。
+    func loginDialogTitlePresent() async -> Bool {
+        await evaluateJS(Self.dialogTitlePresentJS) == "present"
+    }
+
+    /// v96 JS：弹窗标题在场探测（配 loginDialogTitle
+    /// Present 用）。回 "present" / "absent"。
+    private static let dialogTitlePresentJS = """
+    (function(){
+      function vis(e){if(!e)return false;var r=e.getBoundingClientRect();var s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden';}
+      var els=document.querySelectorAll('div,span,p,h1,h2,h3,h4');
+      for(var i=0;i<els.length;i++){
+        var e=els[i];
+        if(!vis(e)){continue;}
+        if((e.innerText||'').indexOf('登录汽水音乐合作平台')>=0){return 'present';}
+      }
+      return 'absent';
+    })()
+    """
 
     /// v80：缩放改「量弹窗本身」——轮询 JS 在判出弹窗
     /// 在场（dialogOpen 判据与 v75 起逐字同）时，从标记
