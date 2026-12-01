@@ -1417,7 +1417,8 @@ final class KugouClient {
     /// fileid 顺手入缓存（删除凭证）；addtime 经
     /// Song.extractFavoriteTime 的量级窗口（秒/毫秒自动判）
     /// 归一成毫秒收藏时间——真实时间戳、原生参与合并排序，
-    /// 不走位次估时。
+    /// 不走位次估时。v91：addtime 若是日期时间字符串，
+    /// 先经 parseKugouDateTimeMs 转 epoch 毫秒再喂判读。
     func songFromPlaylistItem(_ item: [String: Any]) -> Song? {
         let singers = (item["singerinfo"] as? [[String: Any]])
             ?? (item["Singers"] as? [[String: Any]]) ?? []
@@ -1481,11 +1482,64 @@ final class KugouClient {
             ?? item["collect_time"] ?? item["ctime"]
             ?? item["belong_cd_addtime"]
         if let rawAddTime {
+            // v91：字符串形态的 addtime 多半是格式化日期
+            // 时间串（如 "2026-05-01 16:33:21"）而非 epoch
+            // ——extractFavoriteTime 只认数值 / epoch 数字串，
+            // Int64(text) 失败即丢弃（v89/v90 设备时戳
+            // 0/10 的定因）。先把日期时间串转成 epoch 毫秒
+            // 再喂回同一判读（合法窗口同 [2000-01-01,
+            // 明天]）；数值与 epoch 串走原路不动。
+            var feedValue: Any = rawAddTime
+            if let text = rawAddTime as? String,
+               let epochMs = Self.parseKugouDateTimeMs(text) {
+                feedValue = NSNumber(value: epochMs)
+            }
             let favoriteTime = Song.extractFavoriteTime(
-                from: [["collect_time": rawAddTime]])
+                from: [["collect_time": feedValue]])
             if favoriteTime > 0 { song.favoriteTime = favoriteTime }
         }
         return song
+    }
+
+    /// v91：酷狗 addtime 日期时间串 → epoch 毫秒。依次
+    /// 试 "yyyy-MM-dd HH:mm:ss" / ISO8601（带与不带小
+    /// 数秒）/ "yyyy/MM/dd HH:mm:ss"；无时区的串按
+    /// Asia/Shanghai 读（酷狗服务端时间为北京时间）；
+    /// 数字串与解析不出的串回 nil（调用方走原判读）。
+    private static func parseKugouDateTimeMs(
+        _ text: String
+    ) -> Int64? {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, Int64(trimmed) == nil else {
+            return nil
+        }
+        let isoFractional = ISO8601DateFormatter()
+        isoFractional.formatOptions = [
+            .withInternetDateTime, .withFractionalSeconds,
+        ]
+        if let date = isoFractional.date(from: trimmed) {
+            return Int64(date.timeIntervalSince1970 * 1000)
+        }
+        let isoPlain = ISO8601DateFormatter()
+        isoPlain.formatOptions = [.withInternetDateTime]
+        if let date = isoPlain.date(from: trimmed) {
+            return Int64(date.timeIntervalSince1970 * 1000)
+        }
+        let formats = [
+            "yyyy-MM-dd HH:mm:ss", "yyyy/MM/dd HH:mm:ss",
+            "yyyy-MM-dd'T'HH:mm:ss",
+        ]
+        for format in formats {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone =
+                TimeZone(identifier: "Asia/Shanghai")
+            formatter.dateFormat = format
+            if let date = formatter.date(from: trimmed) {
+                return Int64(date.timeIntervalSince1970 * 1000)
+            }
+        }
+        return nil
     }
 
     /// v90：喜欢单首条条目形状探针（纯诊断）——首条顶层
