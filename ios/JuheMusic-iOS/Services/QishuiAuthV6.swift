@@ -14,6 +14,10 @@ import WebKit
 /// /me 只作诊断，见 V99-NOTES）——v98 的 acceptWebLoginCookies
 /// 网页口径验证把 passport 会话整段丢弃，已弃用本路；
 /// QishuiClient 的收藏轮转由 jarPreferred 记接应。
+/// v100：confirmed 但正文无 session_cookie 的补捞——
+/// 顶层信封也查一遍、每发判读落持久探针、确认后先捞
+/// 签名器 WKHTTPCookieStore、仍无则多轮询 4 发，
+/// 设计与起因见 V100-NOTES.md。
 
 // MARK: - 配置（.qishui-qr-login.json，字段名照 Min defaultConfig）
 
@@ -476,6 +480,24 @@ enum QishuiAuthV6 {
         return String(describing: value)
     }
 
+    // MARK: 轮询探针（v100）
+
+    /// v100：poll 判读探针的 UserDefaults 键——逐发
+    /// 累积不覆盖，扫码页状态行下方小字显示最近
+    /// 300 字符，完整内容留 UserDefaults 供判读。
+    static let pollProbeDefaultsKey = "qishui.authv6.pollProbe"
+
+    static var pollProbeText: String {
+        UserDefaults.standard.string(
+            forKey: pollProbeDefaultsKey) ?? ""
+    }
+
+    static func appendPollProbe(_ line: String) {
+        UserDefaults.standard.set(
+            pollProbeText + line + "\n",
+            forKey: pollProbeDefaultsKey)
+    }
+
     /// Min processCheckQrConnectResponse + checkQrConnect
     /// 的 HTTP/JSON 错误口径：成功条件逐字——
     /// error_code==0 且（status=='3' 或 'confirmed' 或带
@@ -499,6 +521,25 @@ enum QishuiAuthV6 {
         }
         let data = QishuiJSON.obj(envelope, "data")
         let errorCode = QishuiJSON.num(data, "error_code")
+        let status = QishuiJSON.str(data, "status")
+        // v100：正文 data 没有时顶层信封再查一遍
+        // session_cookie（服务器对已授权 device_id 的
+        // 下发位置不稳，见 V100-NOTES）。
+        var sessionCookie = QishuiJSON.str(data, "session_cookie")
+        if sessionCookie.isEmpty {
+            sessionCookie = QishuiJSON.str(envelope, "session_cookie")
+        }
+        // v100：每发判读摘要逐发落持久探针（解析成功
+        // 后、任何分支返回前；扫码页小字显示）。
+        let topKeys = envelope.keys.sorted()
+            .joined(separator: ",")
+        let dataKeys = data.keys.sorted()
+            .joined(separator: ",")
+        appendPollProbe(
+            "码\(errorCode) 状态\(status) "
+                + "有cookie\(sessionCookie.isEmpty ? 0 : 1) "
+                + "字节\(body.utf8.count) "
+                + "顶键[\(topKeys)] 数键[\(dataKeys)]")
         if errorCode == 2046,
            let decision = extractMfaDecision(envelope) {
             return .mfa(
@@ -506,8 +547,6 @@ enum QishuiAuthV6 {
                 bizParams: extractBizParams(envelope),
                 raw: body)
         }
-        let status = QishuiJSON.str(data, "status")
-        let sessionCookie = QishuiJSON.str(data, "session_cookie")
         if errorCode == 0,
            status == "3" || status == "confirmed"
             || !sessionCookie.isEmpty {
@@ -691,6 +730,21 @@ final class QishuiSignerStore: ObservableObject {
             arguments: ["decision": decision])
     }
 
+    /// v100：捞本 WebView 自己的 cookie 罐——页内
+    /// XHR 读不到 Set-Cookie（forbidden header），但
+    /// 同源响应的 Set-Cookie 会被 WKWebView 收进
+    /// httpCookieStore，passport 确认后的会话 cookie
+    /// 可能只落在这里。取罐口径照 callJS 的
+    /// continuation 式，不新发明并发方式。
+    func harvestCookies() async -> [HTTPCookie] {
+        await withCheckedContinuation { continuation in
+            webView.configuration.websiteDataStore
+                .httpCookieStore.getAllCookies { cookies in
+                    continuation.resume(returning: cookies)
+                }
+        }
+    }
+
     private func callJS(
         _ functionBody: String, arguments: [String: Any]
     ) async throws -> Any? {
@@ -728,6 +782,7 @@ struct QishuiAuthV6LoginView: View {
     @StateObject private var signer = QishuiSignerStore()
     @Environment(\.dismiss) private var dismiss
     @State private var statusText = "正在启动汽水签名器…"
+    @State private var pollProbeDisplay = ""
     @State private var qrImage: UIImage?
     @State private var mfaActive = false
     @State private var flowTask: Task<Void, Never>?
@@ -760,6 +815,13 @@ struct QishuiAuthV6LoginView: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                             .textSelection(.enabled)
+                        if !pollProbeDisplay.isEmpty {
+                            Text(pollProbeDisplay)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .multilineTextAlignment(.center)
+                                .textSelection(.enabled)
+                        }
                         Button("重新取码") { start() }
                     }
                     .padding()
@@ -785,7 +847,16 @@ struct QishuiAuthV6LoginView: View {
         flowTask?.cancel()
         qrImage = nil
         statusText = "正在启动汽水签名器…"
+        syncPollProbe()
         flowTask = Task { await runFlow() }
+    }
+
+    /// v100：探针显示同步——完整内容在 UserDefaults
+    /// （键 qishui.authv6.pollProbe），页上只显示
+    /// 最近 300 字符。
+    private func syncPollProbe() {
+        pollProbeDisplay = String(
+            QishuiAuthV6.pollProbeText.suffix(300))
     }
 
     private func runFlow() async {
@@ -828,9 +899,11 @@ struct QishuiAuthV6LoginView: View {
                     try QishuiAuthV6.processCheckQrConnectResponse(
                         httpStatus: response.status,
                         body: response.body)
+                syncPollProbe()
                 switch outcome {
                 case .confirmed:
-                    await finishLogin()
+                    await confirmAndFinish(
+                        token: token, lastRaw: response.body)
                     return
                 case .mfa(let decision, let bizParams, let raw):
                     // 2046：回包原文先逐字留在状态行，再
@@ -893,9 +966,11 @@ struct QishuiAuthV6LoginView: View {
                     httpStatus: response.status,
                     body: response.body,
                     resend: true)
+            syncPollProbe()
             switch outcome {
             case .confirmed:
-                await finishLogin()
+                await confirmAndFinish(
+                    token: token, lastRaw: response.body)
             case .mfa(_, _, let raw):
                 statusText = raw
             case .rejected(let raw):
@@ -912,6 +987,93 @@ struct QishuiAuthV6LoginView: View {
         }
     }
 
+    /// 会话类 cookie 的键名口径（捞罐命中判定与
+    /// 「config 里仍无会话 cookie」判定共用）。
+    private static let sessionCookieNames: Set<String> = [
+        "sessionid", "sessionid_ss", "sid_tt", "sid_guard",
+    ]
+
+    /// v100：捞签名器 WebView 的 cookie 罐（见
+    /// signer.harvestCookies）：qishui/douyin 域全取
+    /// 拼串，含会话类键任一即按 Min 合并口径并进
+    /// config.cookie；命中键名记进探针（无命中记
+    /// 空表，供判读区分「罐里根本没有」与「没捞」）。
+    private func harvestSignerCookies() async {
+        let cookies = await signer.harvestCookies()
+        let matched = cookies.filter {
+            $0.domain.contains("qishui.com")
+                || $0.domain.contains("douyin.com")
+        }
+        let hits = matched.map(\.name).filter {
+            Self.sessionCookieNames.contains($0)
+        }
+        QishuiAuthV6.appendPollProbe(
+            "捞罐[\(hits.joined(separator: ","))]")
+        syncPollProbe()
+        guard !hits.isEmpty else { return }
+        let harvested = matched
+            .map { "\($0.name)=\($0.value)" }
+            .joined(separator: "; ")
+        let existing =
+            QishuiAuthV6Runtime.shared.getConfig().cookie
+        let merged = existing
+            + (existing.isEmpty ? "" : "; ")
+            + harvested
+        QishuiAuthV6Runtime.shared.updateConfig {
+            $0.cookie = merged
+        }
+    }
+
+    /// config.cookie 里是否已有会话类 cookie
+    /// （整串拆字典判四键任一非空）。
+    private func configHasSessionCookie() -> Bool {
+        let dict = QishuiAuthV6.parseCookieString(
+            QishuiAuthV6Runtime.shared.getConfig().cookie)
+        return Self.sessionCookieNames.contains {
+            !(dict[$0] ?? "").isEmpty
+        }
+    }
+
+    /// v100：confirmed 的收尾——正文没带 cookie 时
+    /// 两道补捞：先捞签名器 cookie 罐；仍无会话类
+    /// cookie 则多轮询最多 4 发（2.5 秒一发，照单发
+    /// 口径重发 check，出错即停、合并到即停）；仍无
+    /// 照常走 finishLogin，但终局状态行附最后一发
+    /// 回包原文截断（fallbackRaw，见 finishLogin）。
+    private func confirmAndFinish(
+        token: String, lastRaw: String
+    ) async {
+        await harvestSignerCookies()
+        if configHasSessionCookie() {
+            await finishLogin()
+            return
+        }
+        var raw = lastRaw
+        for _ in 0..<4 {
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            if Task.isCancelled { return }
+            do {
+                let payload =
+                    QishuiAuthV6.buildCheckQrConnectPayload(
+                        token: token)
+                let response = try await signer.request(payload)
+                raw = response.body
+                _ = try QishuiAuthV6
+                    .processCheckQrConnectResponse(
+                        httpStatus: response.status,
+                        body: response.body)
+                syncPollProbe()
+            } catch {
+                break
+            }
+            if configHasSessionCookie() {
+                await finishLogin()
+                return
+            }
+        }
+        await finishLogin(fallbackRaw: raw)
+    }
+
     /// session_cookie 已按 Min 口径并进 config.cookie；
     /// v99：落盘改走 adoptAuthV6PassportCookie 无条件
     /// 先存（/me 降为诊断，见 V99-NOTES）——v98 走
@@ -919,10 +1081,18 @@ struct QishuiAuthV6LoginView: View {
     /// 案即整段丢弃 passport 会话，设备实证翻车。候
     /// 选拼装口径不变：整串拆字典、sessionid/
     /// sessionid_ss 以 qishui.com 域作候选。
-    private func finishLogin() async {
+    private func finishLogin(fallbackRaw: String? = nil) async {
         let cookie = QishuiAuthV6Runtime.shared.getConfig().cookie
         guard !cookie.isEmpty else {
-            statusText = "未收到 session_cookie，请重新取码"
+            // v100：补捞仍无时附最后一发回包原文截断
+            // 300 字符供截图判读（照 MFA 分支 raw
+            // 留痕口径）；无原文时保持原句。
+            if let fallbackRaw, !fallbackRaw.isEmpty {
+                statusText = "未收到 session_cookie，请重新取码："
+                    + String(fallbackRaw.prefix(300))
+            } else {
+                statusText = "未收到 session_cookie，请重新取码"
+            }
             return
         }
         statusText = "已收到 session_cookie，正在保存…"
