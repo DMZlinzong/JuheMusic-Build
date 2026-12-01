@@ -774,6 +774,25 @@ final class QishuiClient: ObservableObject {
                 newValue, forKey: pcAppPreferredDefaultsKey)
         }
     }
+    /// v97：Mineradio 安卓版 Web 呈现拉通记——安卓形
+    /// （裸 sessionid + 四 web 参数 + Electron UA、
+    /// api5-lq 先行，见 mineradioAndroidLikedSongs）
+    /// 一旦成集即落盘；写路（nativeAddRequest /
+    /// nativeDeleteRequest）见此记改走同呈现（裸
+    /// sessionid 一枚，不用胜者形状头）。
+    private static let mineradioWebPreferredDefaultsKey =
+        "qishui.collection.mineradioWebPreferred"
+
+    static var mineradioWebPreferred: Bool {
+        get {
+            UserDefaults.standard.bool(
+                forKey: mineradioWebPreferredDefaultsKey)
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue, forKey: mineradioWebPreferredDefaultsKey)
+        }
+    }
     /// v86（汽水合并一行）：原生档案昵称存储键——设置页
     /// 合并行显示它（无则退「已登录」）。
     private static let passportNicknameDefaultsKey =
@@ -2694,6 +2713,27 @@ final class QishuiClient: ObservableObject {
         return nil
     }
 
+    /// v97：安卓形写路凭证头——mineradioWebPreferred
+    /// 在记、且能从存量罐（传入罐优先、落盘罐兜底）
+    /// 摘出裸 sessionid 时，回 `sessionid=<值>;` 单
+    /// 枚头（sessionid 缺失回落 sessionid_ss，
+    /// nativeSessionCookieHeader 口径）；其余情况回
+    /// nil，调用方回落胜者口径现行行为。写路与拉取
+    /// 的安卓形共用这一口，保证呈现逐字一致。
+    private static func mineradioSessionOnlyHeader(
+        fallbackJar: String
+    ) -> String? {
+        guard mineradioWebPreferred else { return nil }
+        if let header = nativeSessionCookieHeader(
+            from: fallbackJar) {
+            return header
+        }
+        if let jar = loadPassportCookie() {
+            return nativeSessionCookieHeader(from: jar)
+        }
+        return nil
+    }
+
     /// v79：原生面删除裸请求（api.qishui.com，不走开放
     /// 面 platform 信封）：改 Mineradio 的 Web 形态
     /// （四项 web 参数 + 只发 sessionid 一枚 +
@@ -2708,8 +2748,16 @@ final class QishuiClient: ObservableObject {
     ) async throws -> [String: Any] {
         // v87：凭证头改胜者口径（nativeWinningCookieHeader，
         // 传入罐只作兜底）——写路与拉取共用同一枚胜者。
-        guard let cookieHeader = Self.nativeWinningCookieHeader(
-                fallbackJar: cookie) else {
+        // v97：安卓形拉通过（mineradioWebPreferred）在
+        // 记时改走安卓形同呈现——裸 sessionid 一枚头
+        // （mineradioSessionOnlyHeader）；胜者形状头
+        // （S3 整罐 / S2 双枚）正是安卓形要剥掉的整罐
+        // 口径，不用；摘不到才回落胜者口径。
+        let androidHeader = Self.mineradioSessionOnlyHeader(
+            fallbackJar: cookie)
+        guard let cookieHeader = androidHeader
+                ?? Self.nativeWinningCookieHeader(
+                    fallbackJar: cookie) else {
             throw QishuiError.server(
                 "汽水原生登录凭证缺 sessionid")
         }
@@ -2718,9 +2766,15 @@ final class QishuiClient: ObservableObject {
             path: "/luna/pc/me/collection/media/delete") else {
             throw QishuiError.server("汽水音乐请求地址构造失败")
         }
-        let body: [String: Any] = [
+        // v97：安卓形呈现下 body 与 add 同形（media +
+        // scene:""，Mineradio §5 两端点同 body）；未
+        // 走安卓形时沿用现行（只有 media，无 scene）。
+        var body: [String: Any] = [
             "media": [["type": "track", "id": id]]
         ]
+        if androidHeader != nil {
+            body["scene"] = ""
+        }
         let (data, response) = try await passportRawRequest(
             url: url, method: "POST",
             headers: Self.nativeWebHeaders(
@@ -2752,8 +2806,15 @@ final class QishuiClient: ObservableObject {
         id: String, cookie: String
     ) async throws -> [String: Any] {
         // v87：凭证头改胜者口径（同 nativeDeleteRequest）。
-        guard let cookieHeader = Self.nativeWinningCookieHeader(
-                fallbackJar: cookie) else {
+        // v97：安卓形同呈现切换（同 nativeDeleteRequest
+        // 注）——mineradioWebPreferred 在记且摘得出裸
+        // sessionid 时用单枚头，否则回落胜者口径。
+        // body 本就 {scene:"", media:[…]}，与安卓形逐
+        // 字同，不动。
+        guard let cookieHeader = Self
+                .mineradioSessionOnlyHeader(fallbackJar: cookie)
+                ?? Self.nativeWinningCookieHeader(
+                    fallbackJar: cookie) else {
             throw QishuiError.server(
                 "汽水原生登录凭证缺 sessionid")
         }
@@ -2912,6 +2973,15 @@ final class QishuiClient: ObservableObject {
     /// 返回 nil 并把本轮探针段记进 nativeFetchProbe-
     /// Segment（回N / err码 / 原话前60字），由调用方
     /// 回落开放面。摘不到 sessionid 按无凭证失败。
+    /// v97：全部轮转之前先跑 Mineradio 安卓版 2.1.8
+    /// 的逐字呈现（mineradioAndroidLikedSongs，轨迹
+    /// 记「安卓形」）——安卓版默认就用 music.douyin.
+    /// com 网页收割会话且 collection 实证可用，与我
+    /// 方会话同出身；其呈现与现行 Web 轮转的差别在
+    /// 主机序（api5-lq 先行）与只用胜者一枚凭证。
+    /// 安卓形成集即收口；被端点认下而集真空（real）
+    /// 同现行 real 口径收口回 nil；全空 / 失败才落
+    /// 下方既有轮转兜底。
     func nativeLikedSongs(cookie: String) async -> [Song]? {
         // v93：逐发轨迹按轮重置（recordFetchAttempt 逐
         // 发累积发布，见轨迹注）。
@@ -2921,6 +2991,16 @@ final class QishuiClient: ObservableObject {
         // 旧行为）。
         let candidates = Self.orderedSessionCandidates(
             Self.loadSessionCandidates())
+        // v97：安卓形先行（见函数头注）。轨迹段由
+        // recordFetchAttempt 逐发累积，与后续轮转同轨。
+        let androidAttempt = await mineradioAndroidLikedSongs(
+            cookie: cookie, candidates: candidates)
+        if let songs = androidAttempt.songs {
+            return songs
+        }
+        if androidAttempt.real {
+            return nil
+        }
         if !candidates.isEmpty {
             return await nativeLikedSongs(candidates: candidates)
         }
@@ -2933,6 +3013,65 @@ final class QishuiClient: ObservableObject {
             cookieHeader: cookieHeader)
         nativeFetchProbeSegment = outcome.probe
         return outcome.songs
+    }
+
+    /// v97：Mineradio 安卓版 2.1.8 的 Web 呈现逐字复刻
+    /// （取证报告 §3.2–3.4 定案）：GET /luna/pc/me/
+    /// collection/mixed，query 恰四项 web 参数
+    /// （aid=386088 / app_name=luna_pc / device_
+    /// platform=web / channel=pc_web，nativeWebURL
+    /// 拼，端点附加只有 cursor / count=50，绝无
+    /// device_id / iid / fp / 版本字段）；Cookie 只发
+    /// 裸 sessionid 一枚——有候选表用胜者（定序首位）
+    /// 的值，无候选表从存量罐摘（nativeSessionCookie-
+    /// Header，sessionid 缺失回落 sessionid_ss），其
+    /// 余整罐一律剥掉（发整罐触发风控，Mineradio 代
+    /// 码注释明示）；UA = 官方 Electron UA
+    /// （nativeWebUA，与 Mineradio qishuiWebHeaders
+    /// 逐字）；无 x-luna 头、无 ticket-guard。主机序
+    /// api5-lq 先行、api.qishui.com 兜底（nativeRead-
+    /// Hosts = Mineradio QISHUI_WEB_API_BASES 读序），
+    /// 第一家失败 / 空信封才换第二家（nativeFetch-
+    /// AllHosts 的 retryable 语义）。轨迹形状记
+    /// 「安卓形」，逐发段与后续轮转同轨累积不互覆。
+    /// 成集（解析 >0 首）：落 mineradioWebPreferred
+    /// （写路随之改走同呈现）、胜者账同 Web 轮转成
+    /// 功口径记 S1，回歌集；real = 任一发被端点认下
+    /// （真载荷，含集真空）——调用方据此收口；全发
+    /// 空信封 / 失败回 (nil, false) 落既有轮转兜底。
+    /// 摘不到 sessionid 不发一枪，回 (nil, false)。
+    private func mineradioAndroidLikedSongs(
+        cookie: String,
+        candidates: [QishuiSessionCandidate]
+    ) async -> (songs: [Song]?, real: Bool) {
+        let cookieHeader: String?
+        if let winner = candidates.first {
+            cookieHeader = "sessionid=\(winner.value);"
+        } else {
+            cookieHeader = Self.nativeSessionCookieHeader(
+                from: cookie)
+        }
+        guard let cookieHeader else {
+            return (nil, false)
+        }
+        let outcome = await nativeFetchAllHosts(
+            cookieHeader: cookieHeader,
+            trailDomain: candidates.first.map {
+                Self.trailDomainText($0) } ?? "罐",
+            hostsOverride: Self.nativeReadHosts,
+            trailShapeOverride: "安卓形")
+        if let songs = outcome.songs {
+            Self.mineradioWebPreferred = true
+            if let winner = candidates.first {
+                Self.sessionWinnerID =
+                    Self.candidateID(winner)
+                // 安卓形正是裸 sessionid 单枚头拉通，
+                // 胜者形状同 Web 轮转 S1 口径。
+                Self.sessionWinnerShape = "S1"
+            }
+            return (songs, true)
+        }
+        return (nil, outcome.real)
     }
 
     /// v86：候选制原生拉——逐候选以 sessionid=<值>;
@@ -3106,17 +3245,23 @@ final class QishuiClient: ObservableObject {
     /// v94：加 trailShapeOverride——PC 整罐发轨迹形
     /// 状记「PC全」，与单枚头「PC」分开（见
     /// pcAppLikedSongs 全罐先行）。
+    /// v97：加 hostsOverride——安卓形呈现主机序须
+    /// api5-lq 先行（Mineradio QISHUI_WEB_API_BASES
+    /// 读序 = nativeReadHosts），与 Web 轮转的
+    /// nativeFetchHosts（api 先行）不同，故由调用方
+    /// 显式给序；不在场逐字旧行为。
     private func nativeFetchAllHosts(
         cookieHeader: String,
         trailDomain: String = "罐",
         pcAppDeviceID: String? = nil,
-        trailShapeOverride: String? = nil
+        trailShapeOverride: String? = nil,
+        hostsOverride: [String]? = nil
     ) async -> (songs: [Song]?, probe: String,
                 real: Bool, allEmpty: Bool) {
         var sawReal = false
         var allEmpty = true
-        let hosts = pcAppDeviceID != nil
-            ? Self.pcAppFetchHosts : Self.nativeFetchHosts
+        let hosts = hostsOverride ?? (pcAppDeviceID != nil
+            ? Self.pcAppFetchHosts : Self.nativeFetchHosts)
         for host in hosts {
             let url: URL?
             if let deviceID = pcAppDeviceID {
