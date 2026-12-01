@@ -13,7 +13,8 @@ struct SearchGroupState {
 @MainActor
 final class HomeViewModel: ObservableObject {
     /// v31：搜索分组与展示顺序恒定（网易云 → QQ音乐 → 汽水，对安卓截图）。
-    static let searchSourceOrder: [MusicSource] = [.netease, .qq, .qishui]
+    /// v83：酷狗加入搜索，排汽水后（四源并发分组）。
+    static let searchSourceOrder: [MusicSource] = [.netease, .qq, .qishui, .kugou]
 
     @Published var keyword = ""
     @Published var searchGroups: [MusicSource: SearchGroupState] = [:]
