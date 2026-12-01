@@ -1419,6 +1419,10 @@ final class KugouClient {
     /// 归一成毫秒收藏时间——真实时间戳、原生参与合并排序，
     /// 不走位次估时。v91：addtime 若是日期时间字符串，
     /// 先经 parseKugouDateTimeMs 转 epoch 毫秒再喂判读。
+    /// v92：候选键链补 "collecttime"（无下划线）——v91
+    /// 设备探针实证喜欢单条目的真时间字段就是它（原值
+    /// 1567426515，epoch 秒），旧链只有 collect_time /
+    /// ctime 等，全落空、时戳恒 0/10。
     func songFromPlaylistItem(_ item: [String: Any]) -> Song? {
         let singers = (item["singerinfo"] as? [[String: Any]])
             ?? (item["Singers"] as? [[String: Any]]) ?? []
@@ -1479,8 +1483,8 @@ final class KugouClient {
             fileIdByHash[song.id.lowercased()] = fileId
         }
         let rawAddTime: Any? = item["addtime"] ?? item["add_time"]
-            ?? item["collect_time"] ?? item["ctime"]
-            ?? item["belong_cd_addtime"]
+            ?? item["collecttime"] ?? item["collect_time"]
+            ?? item["ctime"] ?? item["belong_cd_addtime"]
         if let rawAddTime {
             // v91：字符串形态的 addtime 多半是格式化日期
             // 时间串（如 "2026-05-01 16:33:21"）而非 epoch
