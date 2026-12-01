@@ -864,8 +864,11 @@ final class QishuiClient: ObservableObject {
 
     /// 登录页诊断小字逐发行：时刻 候选域/名 len值长
     /// 形状 主机 HTTP 字节 键[顶层键] 判读。
+    /// v90：最新在前（落盘记录仍是时序正序、只改显示
+    /// 序）——v89 设备实证逐发行被排在普查长文之下、
+    /// 滑不到底等于没记。
     static func webLoginAttemptLines() -> [String] {
-        loadWebLoginAttempts().map { record in
+        loadWebLoginAttempts().reversed().map { record in
             let http = record.httpStatus >= 0
                 ? "\(record.httpStatus)" : "—"
             return "\(record.at) \(record.domain)/"
@@ -889,6 +892,9 @@ final class QishuiClient: ObservableObject {
     }
 
     /// 普查摘要一行（域名 → [名,…]，域名序）。
+    /// v90：每域只列前 12 个名、余数记「+N」（落盘原件
+    /// 不动）——v89 设备 .douyin.com 一域近 40 个名把
+    /// 诊断块撑爆、逐发判读被埋。
     static func webLoginCensusSummary() -> String? {
         guard let data = UserDefaults.standard.data(
                 forKey: webLoginCensusDefaultsKey),
@@ -896,10 +902,12 @@ final class QishuiClient: ObservableObject {
                 [String: [String]].self, from: data),
               !census.isEmpty else { return nil }
         let parts = census.keys.sorted().map { domain in
-            "\(domain)→["
-                + census[domain, default: []]
-                    .joined(separator: ",")
-                + "]"
+            let names = census[domain, default: []]
+            var text = names.prefix(12).joined(separator: ",")
+            if names.count > 12 {
+                text += ",+\(names.count - 12)"
+            }
+            return "\(domain)→[" + text + "]"
         }
         return "普查 " + parts.joined(separator: " ")
     }
@@ -1243,6 +1251,8 @@ final class QishuiClient: ObservableObject {
                         savePassportNickname(result.nickname)
                         Self.syncNativeSessionMarker(
                             nickname: result.nickname)
+                        noteWebLoginSuccess(
+                            nickname: result.nickname)
                         return true
                     }
                     if result.verdict == .ok {
@@ -1291,6 +1301,7 @@ final class QishuiClient: ObservableObject {
                 savePassportNickname(result.nickname)
                 Self.syncNativeSessionMarker(
                     nickname: result.nickname)
+                noteWebLoginSuccess(nickname: result.nickname)
                 return true
             }
             if result.verdict == .ok { sawNoProfile = true }
@@ -1303,6 +1314,17 @@ final class QishuiClient: ObservableObject {
             sawNoProfile ? .noProfile
                 : (rejection ?? .unreachable))
         return false
+    }
+
+    /// v90：网页登录成功全局提示——验证通即关页，页内
+    /// 提示用户看不见，走 AppNotice 全局浮层（带昵称，
+    /// 无昵称只报成功）。两条落盘成功支共用。
+    private func noteWebLoginSuccess(nickname: String?) {
+        if let nickname, !nickname.isEmpty {
+            AppNotice.shared.show("汽水登录成功：\(nickname)")
+        } else {
+            AppNotice.shared.show("汽水登录成功")
+        }
     }
 
     /// v80：网页登录验证三态——ok = 信封全 0；
@@ -1538,12 +1560,103 @@ final class QishuiClient: ObservableObject {
     /// v88：/me 档案命中键——与 nativeMeHasProfile 同
     /// 判据同深度（data 内递归 ≤3 层），回首个命中的
     /// 键名供逐发判读标注；无命中回 nil。
+    /// v90：data 无命中再认 my_info 形（见
+    /// nativeMyInfoHasProfile），命中回 "(my_info)"——
+    /// 逐发判读即「档案✓(my_info)」。
     private static func nativeProfileKey(
         root: [String: Any]
     ) -> String? {
         let data = QishuiJSON.obj(root, "data")
-        guard !data.isEmpty else { return nil }
-        return nativeProfileKeyHit(in: data, depth: 0)
+        if !data.isEmpty,
+           let hit = nativeProfileKeyHit(in: data, depth: 0) {
+            return hit
+        }
+        if nativeMyInfoHasProfile(root: root) {
+            return "(my_info)"
+        }
+        return nil
+    }
+
+    /// v90：my_info 形档案判据——本路（api5-lq）的
+    /// /luna/pc/me 回包把账号档案放在顶层 my_info（与
+    /// data 平级）：v89 设备实证 HTTP 200、5836–5844
+    /// 字节、顶键 [me_tab_sidebar, my_info, my_stats,
+    /// status_code, status_info]，旧判据只搜 data 恒报
+    /// 无档——请求全对、错在判读。my_info 内（递归 ≤3
+    /// 层）须同时见身份键（uid / user_id / id / sec_uid）
+    /// 与名字键（nickname / nick_name / screen_name /
+    /// user_name / name）非空才算档案，防只有默认名的
+    /// 游客形误认。
+    private static func nativeMyInfoHasProfile(
+        root: [String: Any]
+    ) -> Bool {
+        let myInfo = QishuiJSON.obj(root, "my_info")
+        guard !myInfo.isEmpty else { return false }
+        return nativeMyInfoIDHit(in: myInfo, depth: 0) != nil
+            && nativeMyInfoNameHit(in: myInfo, depth: 0) != nil
+    }
+
+    /// my_info 内身份键递归搜索（≤3 层，含子字典与字典
+    /// 数组）：uid / user_id / id / sec_uid 首个非空值
+    /// （数值非 0），回字符串形供 uid 落盘复用。
+    private static func nativeMyInfoIDHit(
+        in dict: [String: Any], depth: Int
+    ) -> String? {
+        for key in ["uid", "user_id", "id", "sec_uid"] {
+            if let text = dict[key] as? String,
+               !text.isEmpty { return text }
+            if let number = dict[key] as? NSNumber,
+               number.int64Value != 0 {
+                return number.stringValue
+            }
+        }
+        guard depth < 3 else { return nil }
+        for value in dict.values {
+            if let sub = value as? [String: Any],
+               let hit = nativeMyInfoIDHit(
+                in: sub, depth: depth + 1) {
+                return hit
+            }
+            if let subs = value as? [[String: Any]] {
+                for sub in subs {
+                    if let hit = nativeMyInfoIDHit(
+                        in: sub, depth: depth + 1) {
+                        return hit
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// my_info 内名字键递归搜索（≤3 层）：nickname /
+    /// nick_name / screen_name / user_name / name 首个
+    /// 非空值。
+    private static func nativeMyInfoNameHit(
+        in dict: [String: Any], depth: Int
+    ) -> String? {
+        for key in ["nickname", "nick_name", "screen_name",
+                    "user_name", "name"] {
+            if let text = dict[key] as? String,
+               !text.isEmpty { return text }
+        }
+        guard depth < 3 else { return nil }
+        for value in dict.values {
+            if let sub = value as? [String: Any],
+               let hit = nativeMyInfoNameHit(
+                in: sub, depth: depth + 1) {
+                return hit
+            }
+            if let subs = value as? [[String: Any]] {
+                for sub in subs {
+                    if let hit = nativeMyInfoNameHit(
+                        in: sub, depth: depth + 1) {
+                        return hit
+                    }
+                }
+            }
+        }
+        return nil
     }
 
     private static func nativeProfileKeyHit(
@@ -1579,12 +1692,18 @@ final class QishuiClient: ObservableObject {
     /// v86：/me 昵称提取——data 内（递归 ≤3 层，与档案
     /// 判据同深）首个非空 nickname / nick_name /
     /// screen_name；无则 nil（设置行退「已登录」）。
+    /// v90：data 无果再取 my_info 名字键（本路真形）。
     private static func nativeProfileNickname(
         root: [String: Any]
     ) -> String? {
         let data = QishuiJSON.obj(root, "data")
-        guard !data.isEmpty else { return nil }
-        return nativeNicknameHit(in: data, depth: 0)
+        if !data.isEmpty,
+           let hit = nativeNicknameHit(in: data, depth: 0) {
+            return hit
+        }
+        let myInfo = QishuiJSON.obj(root, "my_info")
+        guard !myInfo.isEmpty else { return nil }
+        return nativeMyInfoNameHit(in: myInfo, depth: 0)
     }
 
     private static func nativeNicknameHit(
@@ -1618,12 +1737,17 @@ final class QishuiClient: ObservableObject {
     /// nickname / nick_name / screen_name 任一非空（数
     /// 值须非 0）即有档案。只有 status_info 的空信封
     /// data 缺失、恒 false。
+    /// v90：data 无命中再认顶层 my_info 形（见
+    /// nativeMyInfoHasProfile，本路真形）。
     private static func nativeMeHasProfile(
         root: [String: Any]
     ) -> Bool {
         let data = QishuiJSON.obj(root, "data")
-        guard !data.isEmpty else { return false }
-        return nativeProfileHit(in: data, depth: 0)
+        if !data.isEmpty,
+           nativeProfileHit(in: data, depth: 0) {
+            return true
+        }
+        return nativeMyInfoHasProfile(root: root)
     }
 
     private static func nativeProfileHit(
@@ -2203,12 +2327,19 @@ final class QishuiClient: ObservableObject {
     /// v87：/luna/pc/me 取账号 uid（user/playlist 要）：
     /// data 内递归 ≤3 层首个非空 uid / user_id / id
     ///（与 nativeProfileHit 同深同键，改为回值）。
+    /// v90：data 无果再取顶层 my_info 的身份键（本路
+    /// /me 档案在 my_info，uid 同源）。
     private func nativeUserID() async -> String? {
         guard let root = try? await nativeGET(
             path: "/luna/pc/me") else { return nil }
         let data = QishuiJSON.obj(root, "data")
-        guard !data.isEmpty else { return nil }
-        return Self.nativeUserIDHit(in: data, depth: 0)
+        if !data.isEmpty,
+           let hit = Self.nativeUserIDHit(in: data, depth: 0) {
+            return hit
+        }
+        let myInfo = QishuiJSON.obj(root, "my_info")
+        guard !myInfo.isEmpty else { return nil }
+        return Self.nativeMyInfoIDHit(in: myInfo, depth: 0)
     }
 
     private static func nativeUserIDHit(
@@ -2349,6 +2480,78 @@ final class QishuiClient: ObservableObject {
                 allDictArrays(in: inner, depth: depth + 1, into: &out)
             }
         }
+    }
+
+    /// v90：全树找第一组「像曲目」的字典数组（深度 ≤6，
+    /// 与 allDictArrays 同界）：数组里至少一条字典同时
+    /// 带 id 类键与标题类键（见 looksLikeTrack）。
+    private static func firstTrackLikeArray(
+        in value: Any, depth: Int
+    ) -> [[String: Any]]? {
+        guard depth <= 6 else { return nil }
+        if let array = value as? [Any] {
+            let dicts = array.compactMap { $0 as? [String: Any] }
+            if !dicts.isEmpty,
+               dicts.contains(where: Self.looksLikeTrack) {
+                return dicts
+            }
+            for element in array {
+                if let hit = firstTrackLikeArray(
+                    in: element, depth: depth + 1) {
+                    return hit
+                }
+            }
+        } else if let dict = value as? [String: Any] {
+            for inner in dict.values {
+                if let hit = firstTrackLikeArray(
+                    in: inner, depth: depth + 1) {
+                    return hit
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 「像曲目」判据：track_id / id 任一非空（字符串或
+    /// 非 0 数值），且 title / name / track_name /
+    /// song_name / music_name 任一非空。
+    private static func looksLikeTrack(
+        _ dict: [String: Any]
+    ) -> Bool {
+        let hasID = !QishuiJSON.str(dict, "track_id").isEmpty
+            || !QishuiJSON.str(dict, "id").isEmpty
+            || QishuiJSON.num(dict, "track_id") != 0
+            || QishuiJSON.num(dict, "id") != 0
+        guard hasID else { return false }
+        return ["title", "name", "track_name", "song_name",
+                "music_name"].contains {
+            !QishuiJSON.str(dict, $0).isEmpty
+        }
+    }
+
+    /// v90：回包结构探针文本——顶层键（前 8）+ 前两个
+    /// 嵌套容器（字典本体或字典数组首条）的键名（各前
+    /// 8），供 0 首大包体截图定形。
+    private static func shapeProbeText(
+        root: [String: Any]
+    ) -> String {
+        func keyNames(_ dict: [String: Any]) -> String {
+            dict.isEmpty ? "-"
+                : dict.keys.sorted().prefix(8)
+                    .joined(separator: ",")
+        }
+        var containers: [String] = []
+        for key in root.keys.sorted() {
+            if containers.count >= 2 { break }
+            if let dict = root[key] as? [String: Any] {
+                containers.append("\(key){\(keyNames(dict))}")
+            } else if let array = root[key] as? [[String: Any]],
+                      let first = array.first {
+                containers.append("\(key)[\(keyNames(first))]")
+            }
+        }
+        return "顶[\(keyNames(root))]"
+            + " 容[\(containers.joined(separator: " "))]"
     }
 
     /// 原生拉单主机一发的结论：success = 信封 0 且
@@ -2549,6 +2752,17 @@ final class QishuiClient: ObservableObject {
             Self.allDictArrays(in: root, depth: 0, into: &scanned)
             absorb(scanned)
         }
+        // v90：通用回退——结构化提取与全树扫描都没解出时，
+        // 再找全树第一组「像曲目」的字典数组（条目带
+        // track_id / id 且带标题类键）单独喂 absorb：本路
+        // 回包包装形与 data 形不同（/me 已实证顶层
+        // my_info 平级形），集合端点同理可能换壳，靠条目
+        // 形状认歌、不靠键名认路。请求形态不动。
+        if songs.isEmpty,
+           let trackLike = Self.firstTrackLikeArray(
+            in: root, depth: 0) {
+            absorb(trackLike)
+        }
         guard !songs.isEmpty else {
             // v81：信封 0 但解析 0 首不再判死——第一家回
             // 形异/空页时换第二家再试，双主机都空才回
@@ -2582,6 +2796,12 @@ final class QishuiClient: ObservableObject {
                 + " 长\(data.count)"
             if let first = scanned.first {
                 probe += " 扫首[\(keyNames(first))]"
+            }
+            // v90：大包体（>1000 字节）仍 0 首 = 形状没认
+            // 对——补结构探针（顶键 + 前两个嵌套容器的键
+            // 名）进同一粘性段，下轮截图定形。
+            if data.count > 1000 {
+                probe += " 形[\(Self.shapeProbeText(root: root))]"
             }
             probe += "]"
             // v86：real 只认 data 层有内容——空信封（data
