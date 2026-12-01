@@ -593,19 +593,26 @@ final class LoginService: NSObject, ObservableObject {
     /// v21：QQ 音乐扫码路径额外带 encryptUin 与 Login 响应原样 loginType——
     /// 用户数据接口（每日推荐 / 我喜欢）的硬前提，见 qqMusicQRLogin。
     /// ptlogin 兜底路径没有这两个值，保持 nil（收藏会提示重新登录）。
+    /// v82：尾加 accountID / credential 两个带默认值的参数（网页收割路
+    /// 专用重载）——给了就用给的（收割 uin 与按优先级序拼好的整串），
+    /// 没给逐字走旧路（cookieJar 取 uin、cookieHeader 拼串），扫码各
+    /// 调用点零改动。
     private func qqSaveSession(
         nickname: String?, encryptUin: String? = nil, loginType: Int? = nil,
-        uin: String? = nil, musicKey: String? = nil
+        uin: String? = nil, musicKey: String? = nil,
+        accountID: String? = nil, credential: String? = nil
     ) async {
-        let accountID = cookieJar["uin"] ?? ""
-        guard !accountID.isEmpty else {
+        let resolvedAccountID = accountID ?? cookieJar["uin"] ?? ""
+        guard !resolvedAccountID.isEmpty else {
             return fail("登录成功，但没拿到账号信息，请重试")
         }
-        let credential = Self.cookieHeader(from: cookieJar)
+        let resolvedCredential = credential
+            ?? Self.cookieHeader(from: cookieJar)
         var session = MusicSession(
-            source: .qq, accountID: accountID, server: nil,
+            source: .qq, accountID: resolvedAccountID, server: nil,
             provider: "qqmusic", revision: 0,
-            credential: credential.isEmpty ? nil : credential,
+            credential: resolvedCredential.isEmpty
+                ? nil : resolvedCredential,
             expiresAt: nil, displayName: nickname
         )
         session.qqEncryptUin = encryptUin
@@ -1250,6 +1257,228 @@ final class LoginService: NSObject, ObservableObject {
         }
     }
 
+
+    // MARK: - QQ：网页收割备用登录（v82，移植设计 A）
+
+    /// 收割登录分级（Mineradio 2.2.0 qqCookieHasLogin /
+    /// qqCookieHasPlaybackLogin 同口径，设计单 A.2）：只有
+    /// p_skey / skey 一类网页票据 = 半登录（loginOnly）；
+    /// 拿到 qm_keyst 等播放级票据才算满（playback）。
+    enum QQWebLoginGrade {
+        case none, loginOnly, playback
+    }
+
+    /// 收割拼串的优先级序（Mineradio QQ_LOGIN_COOKIE_
+    /// PRIORITY，设计单 A.1）：按此序在前拼 Cookie 串，
+    /// 其余键排序随后。整串照存进会话 credential（我方
+    /// QQ 栈从 credential 反解 musickey / login_type）。
+    static let qqWebCookiePriority = [
+        "uin", "qqmusic_uin", "wxuin", "login_type",
+        "qm_keyst", "qqmusic_key", "p_skey", "skey",
+        "psrf_qqopenid", "psrf_qqunionid", "psrf_qqaccess_token",
+        "psrf_qqrefresh_token", "wxopenid", "wxunionid",
+        "wxrefresh_token", "wxskey", "p_uin", "ptcz", "RK",
+    ]
+
+    /// 收割 uin 取值：login_type==2（微信）取 wxuin，否则
+    /// uin ‖ qqmusic_uin ‖ wxuin ‖ p_uin；去非数字（微信
+    /// wxuin 带 "o" 前缀一并剥掉）。
+    static func qqWebUin(from harvested: [String: String]) -> String {
+        let raw: String?
+        if harvested["login_type"] == "2" {
+            raw = harvested["wxuin"]
+        } else {
+            raw = harvested["uin"] ?? harvested["qqmusic_uin"]
+                ?? harvested["wxuin"] ?? harvested["p_uin"]
+        }
+        return (raw ?? "").filter { $0 >= "0" && $0 <= "9" }
+    }
+
+    /// 分级判定：uin 非空是两级共同前提；playbackKey =
+    /// qm_keyst ‖ qqmusic_key ‖ music_key ‖ wxskey；
+    /// musicKey（登录级）再加 p_skey / skey / psrf_qq*
+    /// token / wxrefresh_token（设计单 A.2 键集逐字）。
+    static func qqWebGrade(
+        of harvested: [String: String]
+    ) -> QQWebLoginGrade {
+        guard !qqWebUin(from: harvested).isEmpty else {
+            return .none
+        }
+        func has(_ keys: [String]) -> Bool {
+            keys.contains { !(harvested[$0] ?? "").isEmpty }
+        }
+        if has(["qm_keyst", "qqmusic_key", "music_key",
+                "wxskey"]) {
+            return .playback
+        }
+        if has(["qm_keyst", "qqmusic_key", "music_key",
+                "p_skey", "skey", "psrf_qqaccess_token",
+                "psrf_qqrefresh_token", "wxrefresh_token",
+                "wxskey"]) {
+            return .loginOnly
+        }
+        return .none
+    }
+
+    /// 按优先级序拼整串 Cookie（空值不收；优先级外的键
+    /// 按名排序随后），与 Mineradio 的存盘串同法。
+    static func qqWebCookieHeader(
+        from harvested: [String: String]
+    ) -> String {
+        var parts: [String] = []
+        var used: Set<String> = []
+        for key in Self.qqWebCookiePriority {
+            if let value = harvested[key], !value.isEmpty {
+                parts.append("\(key)=\(value)")
+                used.insert(key)
+            }
+        }
+        for key in harvested.keys.sorted() where !used.contains(key) {
+            if let value = harvested[key], !value.isEmpty {
+                parts.append("\(key)=\(value)")
+            }
+        }
+        return parts.joined(separator: "; ")
+    }
+
+    /// 网页口 g_tk 标准算法：5381 起、逐字 hash +=
+    /// (hash << 5) + code、末尾 & 0x7fffffff——与
+    /// MusicSourceAPI.qqGTk 逐位一致（UInt64 溢出安全
+    /// 写法，同 V50 口径）。注意本文件既有的 hash33 是
+    /// ptlogin 专用（h=0 起、喂 qrsig，见 qqPollOnce），
+    /// 两者种子不同、不可混用。
+    static func qqWebGTk(_ musicKey: String) -> String {
+        var hash: UInt64 = 5381
+        for scalar in musicKey.unicodeScalars {
+            hash = hash &+ ((hash &<< 5) &+ UInt64(scalar.value))
+        }
+        return String(hash & 0x7fffffff)
+    }
+
+    /// v82：QQ 网页收割的落盘入口（QQWebLoginView 调用）。
+    /// 照 neteaseAcceptWebLoginCookies 的形态：本地分级门
+    /// （只收播放级，半登录绝不落盘覆盖旧会话）→ 停旧任务
+    /// → 在线校验（fcg_get_profile_homepage，设计单 A.3）
+    /// → qqSaveSession 落盘 → 状态机变 success。校验不过
+    /// 一律不落盘：失败态写清原因，返回 false 让登录页留
+    /// 橙字提示、继续轮询等下一批 Cookie。
+    /// encryptUin / loginType 收割拿不到：同账号旧会话
+    /// （扫码登录留下的）有值时继承——两者都是账号级稳定
+    /// 值、不随登录方式变（设计单 A.4 对策）；账号不同
+    /// 不继承。
+    func qqAcceptWebLoginCookies(
+        _ harvested: [String: String]
+    ) async -> Bool {
+        guard Self.qqWebGrade(of: harvested) == .playback else {
+            return false
+        }
+        let uin = Self.qqWebUin(from: harvested)
+        guard !uin.isEmpty else { return false }
+        // 已提交到这条路：停掉可能在跑的扫码任务，免得它
+        // 随后把状态覆盖掉（neteaseAccept 同款）。
+        let previous = pollTask
+        pollTask = nil
+        previous?.cancel()
+        await previous?.value
+        if Task.isCancelled { return false }
+        self.source = .qq
+        let credential = Self.qqWebCookieHeader(from: harvested)
+        let musicKey = [harvested["qm_keyst"],
+                        harvested["qqmusic_key"],
+                        harvested["music_key"],
+                        harvested["wxskey"]]
+            .compactMap { $0 }
+            .first { !$0.isEmpty }
+        let gTk = musicKey.map(Self.qqWebGTk) ?? "5381"
+        var components = URLComponents(
+            string: "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg")
+        components?.queryItems = [
+            URLQueryItem(name: "cid", value: "205360838"),
+            URLQueryItem(name: "userid", value: uin),
+            URLQueryItem(name: "reqfrom", value: "1"),
+            URLQueryItem(name: "g_tk", value: gTk),
+            URLQueryItem(name: "loginUin", value: uin),
+            URLQueryItem(name: "hostUin", value: "0"),
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "inCharset", value: "utf8"),
+            URLQueryItem(name: "outCharset", value: "utf-8"),
+            URLQueryItem(name: "notice", value: "0"),
+            URLQueryItem(name: "platform", value: "yqq.json"),
+            URLQueryItem(name: "needNewCode", value: "0"),
+        ]
+        guard let url = components?.url else { return false }
+        var request = URLRequest(url: url)
+        request.setValue(credential, forHTTPHeaderField: "Cookie")
+        request.setValue(QQDevice.userAgent,
+                         forHTTPHeaderField: "User-Agent")
+        let data: Data
+        do {
+            let (rawData, response) = try await urlSession
+                .data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode) else {
+                await MainActor.run {
+                    self.state = .failed("网页登录校验未通过")
+                    self.statusDetail = "网页里已完成登录，但账号校验请求没成功（网络或服务异常）。请确认网络正常，再点一次检测。"
+                }
+                return false
+            }
+            data = rawData
+        } catch {
+            if Task.isCancelled { return false }
+            await MainActor.run {
+                self.state = .failed("网页登录校验未通过")
+                self.statusDetail = "网页里已完成登录，但账号校验请求没成功（网络或服务异常）。请确认网络正常，再点一次检测。"
+            }
+            return false
+        }
+        guard let json = try? JSONSerialization
+                .jsonObject(with: data) as? [String: Any] else {
+            await MainActor.run {
+                self.state = .failed("网页登录校验未通过")
+                self.statusDetail = "网页里已完成登录，但账号校验回包解析不了。请再点一次检测。"
+            }
+            return false
+        }
+        let code = json["code"] as? Int
+        let resultCode = json["result"] as? Int
+        let creator = (json["data"] as? [String: Any])?["creator"]
+            as? [String: Any]
+        let nickname = creator?["nick"] as? String
+        // code==1000 / result==301 = 资料不可用（会话异常，
+        // 设计单 A.3）；code 非 0 且连昵称都没有，同按未过
+        // 处理——宁可不落盘，也不存一份没验过的会话。
+        if code == 1000 || resultCode == 301
+            || ((code ?? 0) != 0 && (nickname ?? "").isEmpty) {
+            await MainActor.run {
+                self.state = .failed("网页登录校验未通过")
+                self.statusDetail = "网页里已完成登录，但账号校验没过（服务器没返回账号资料，会话可能异常）。请确认网页里登录的是你的 QQ 账号，再点一次检测。"
+            }
+            return false
+        }
+        // 同账号旧会话继承 encryptUin / loginType（账号级
+        // 稳定值）；账号不同绝不串。
+        var inheritedEncryptUin: String? = nil
+        var inheritedLoginType: Int? = nil
+        if let old = sessionStore.session(for: .qq),
+           old.accountID == uin {
+            inheritedEncryptUin = old.qqEncryptUin
+            inheritedLoginType = old.qqLoginType
+        }
+        await qqSaveSession(
+            nickname: nickname,
+            encryptUin: inheritedEncryptUin,
+            loginType: inheritedLoginType,
+            uin: uin,
+            musicKey: [harvested["qm_keyst"],
+                       harvested["qqmusic_key"]]
+                .compactMap { $0 }
+                .first { !$0.isEmpty },
+            accountID: uin,
+            credential: credential
+        )
+        return true
+    }
 
     // MARK: - 汽水：抖音 OAuth 扫码（v28）
 
