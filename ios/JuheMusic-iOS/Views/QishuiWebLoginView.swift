@@ -133,8 +133,11 @@ struct QishuiWebLoginView: View {
         if !manual, fingerprint == attemptedFingerprint { return }
         validating = true
         attemptedFingerprint = fingerprint
+        // v86：候选（带域名）一并交验证——扁平字典只作
+        // 整罐落盘与指纹，验哪枚 sessionid 靠候选逐个试。
+        let candidates = await store.readSessionCandidates()
         let ok = await QishuiClient.shared
-            .acceptWebLoginCookies(cookies)
+            .acceptWebLoginCookies(cookies, candidates: candidates)
         validating = false
         if ok {
             handedOff = true
@@ -357,6 +360,31 @@ final class QishuiWebViewStore: ObservableObject {
         where cookie.domain.contains("douyin.com")
             || cookie.domain.contains("qishui.com") {
             result[cookie.name] = cookie.value
+        }
+        return result
+    }
+
+    /// v86：候选制收割——sessionid / sessionid_ss 连同
+    /// 各自的 cookie 域名一并带回（readSessionCookies 的
+    /// 扁平字典按名覆盖、跨域同名只剩一枚，原生拉可能
+    /// 拿错域的那枚回空信封，v85 定界）。域名/取值域与
+    /// 扁平路一致（douyin.com / qishui.com 系）。
+    func readSessionCandidates() async -> [QishuiSessionCandidate] {
+        guard let webView else { return [] }
+        let store = webView.configuration.websiteDataStore.httpCookieStore
+        let all: [HTTPCookie] = await withCheckedContinuation { continuation in
+            store.getAllCookies { continuation.resume(returning: $0) }
+        }
+        var result: [QishuiSessionCandidate] = []
+        for cookie in all
+        where (cookie.domain.contains("douyin.com")
+                || cookie.domain.contains("qishui.com"))
+            && (cookie.name == "sessionid"
+                || cookie.name == "sessionid_ss")
+            && !cookie.value.isEmpty {
+            result.append(QishuiSessionCandidate(
+                domain: cookie.domain, name: cookie.name,
+                value: cookie.value))
         }
         return result
     }
