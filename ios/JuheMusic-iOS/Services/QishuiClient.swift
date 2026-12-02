@@ -509,7 +509,7 @@ final class QishuiClient: ObservableObject {
 
     var favoriteDiagnosticReport: String {
         """
-        汽水诊断 · v119
+        汽水诊断 · v120
         导出时间 \(Date().ISO8601Format())
 
         \(favoriteReadReport)
@@ -3460,6 +3460,37 @@ final class QishuiClient: ObservableObject {
         throw lastError
     }
 
+    private func nativePCRequest(
+        path: String, cookieHeader: String, extra: [(String, String)] = [],
+        body: [String: Any]? = nil
+    ) async throws -> [String: Any] {
+        guard let sessionID = Self.sessionIDValue(fromHeader: cookieHeader),
+              let url = nativePcAppURL(
+                host: Self.nativeWriteHost, path: path,
+                deviceID: passportDeviceID, extra: extra) else {
+            throw QishuiError.server("汽水官网会话缺少有效登录信息")
+        }
+        let payload = try body.map { try JSONSerialization.data(withJSONObject: $0) }
+        var headers = Self.nativePcAppHeaders(cookieHeader: "sessionid=\(sessionID);")
+        if payload != nil {
+            headers["Referer"] = "https://www.qishui.com/"
+        }
+        let (data, response) = try await passportRawRequest(
+            url: url, method: payload == nil ? "GET" : "POST",
+            headers: headers, body: payload)
+        guard (200..<300).contains(response.statusCode) else {
+            throw QishuiError.server("汽水 PC 接口 HTTP \(response.statusCode)")
+        }
+        guard let root = QishuiJSON.parse(data), !root.isEmpty else {
+            throw QishuiError.server("汽水 PC 接口返回格式异常")
+        }
+        let code = Self.nativeEnvelopeError(root)
+        guard code == 0 else {
+            throw QishuiError.server("汽水 PC 接口业务码 \(code)")
+        }
+        return root
+    }
+
     private func matchingNativeCollection(record: QishuiRecord) async throws -> [Song]? {
         guard let header = nativeHeader,
               await acceptsWebAccount(header: header, scanUID: record.uid) else { return nil }
@@ -3469,17 +3500,25 @@ final class QishuiClient: ObservableObject {
         var cursor = ""
         while seenCursors.count < 500, seenCursors.insert(cursor).inserted {
             try Task.checkCancellation()
-            let root = try await nativeGET(
-                path: "/luna/pc/me/collection/mixed",
-                extra: [("cursor", cursor), ("count", "50")],
-                cookieOverride: header)
+            let root = try await nativePCRequest(
+                path: "/luna/pc/me/collection/mixed", cookieHeader: header,
+                extra: [("cursor", cursor), ("count", "50")])
             let data = QishuiJSON.obj(root, "data")
-            for entry in collectionEntriesAll(from: data.isEmpty ? root : data) {
+            let source = data.isEmpty ? root : data
+            var entries = collectionEntriesAll(from: source)
+            if entries.isEmpty {
+                Self.allDictArrays(in: source, depth: 0, into: &entries)
+            }
+            for entry in entries {
                 _ = appendTracks(fromCollectionEntry: entry, into: &songs)
             }
-            let source = data.isEmpty ? root : data
-            let next = QishuiJSON.str(source, "next_cursor")
-            let hasMore = QishuiJSON.bool(source, "has_more")
+            let next = [source, root].lazy.compactMap { holder in
+                ["next_cursor", "nextCursor"].map { QishuiJSON.str(holder, $0) }
+                    .first { !$0.isEmpty }
+            }.first ?? ""
+            let hasMore = [source, root].contains {
+                QishuiJSON.bool($0, "has_more") || QishuiJSON.bool($0, "hasMore")
+            }
             if next.isEmpty || next == cursor {
                 if hasMore { throw QishuiError.server("汽水官网收藏分页未完成") }
                 var seen = Set<String>()
@@ -3549,9 +3588,17 @@ final class QishuiClient: ObservableObject {
         guard !record.uid.isEmpty, let header = nativeHeader else {
             throw QishuiError.server("请先完成汽水扫码登录和官网登录")
         }
-        let result = await nativeMeCapture(cookieHeader: header)
-        guard result.hasProfile, let nickname = result.nickname, !nickname.isEmpty else {
-            throw QishuiError.server("目前无法读取汽水官网账号，请重新官网登录")
+        let pcProfile = try? await nativePCRequest(path: "/luna/pc/me", cookieHeader: header)
+        let pcNickname = pcProfile.flatMap(Self.nativeProfileNickname)
+        let nickname: String
+        if let pcNickname, !pcNickname.isEmpty {
+            nickname = pcNickname
+        } else {
+            let result = await nativeMeCapture(cookieHeader: header)
+            guard result.hasProfile, let name = result.nickname, !name.isEmpty else {
+                throw QishuiError.server("目前无法读取汽水官网账号，请重新官网登录")
+            }
+            nickname = name
         }
         return (nickname, webBinding(header: header, scanUID: record.uid))
     }
@@ -3664,6 +3711,9 @@ final class QishuiClient: ObservableObject {
             guard await acceptsWebAccount(header: cookieHeader, scanUID: expectedUID) else {
                 throw QishuiError.server("汽水网页登录与当前扫码账号无法核对")
             }
+            return try await nativePCRequest(
+                path: "/luna/pc/me/collection/media/delete", cookieHeader: cookieHeader,
+                body: ["media": [["type": "track", "id": id]], "scene": ""])
         }
         guard let url = nativeWebURL(
             host: Self.nativeWriteHost,
@@ -9316,6 +9366,25 @@ extension QishuiClient {
 
         if let header = nativeHeader,
            await acceptsWebAccount(header: header, scanUID: record.uid) {
+            do {
+                let trackID = song.qishuiTrackID.flatMap {
+                    Self.isValidQishuiTrackID($0) ? $0 : nil
+                } ?? song.id
+                let payload = try await nativePCRequest(
+                    path: "/luna/pc/track_v2", cookieHeader: header,
+                    body: ["track_id": trackID, "media_type": "track",
+                           "queue_type": "favorite_track_playlist", "scene_name": "library"])
+                if let url = await nativeBestPlayURL(fromTrackV2: payload) {
+                    routes.append("PC 接口成功")
+                    return url
+                }
+                routes.append("PC 接口未提供可直接播放的地址")
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                routes.append("PC 接口失败")
+                failures.append("PC：\(error.localizedDescription)")
+            }
             do {
                 let url = try await resolvePlayURL(song: song)
                 routes.append("官网成功")
