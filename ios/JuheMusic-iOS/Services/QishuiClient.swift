@@ -3533,7 +3533,7 @@ final class QishuiClient: ObservableObject {
 
     private func webBinding(header: String, scanUID: String) -> String {
         let payload = Data((scanUID + "\n" + header).utf8)
-        return SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        return CryptoKit.SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
     }
 
     private func acceptsWebAccount(header: String, scanUID: String) async -> Bool {
