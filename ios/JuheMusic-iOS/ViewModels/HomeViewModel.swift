@@ -7,6 +7,14 @@ struct SearchGroupState {
     var songs: [Song] = []
     var isLoading = false
     var errorText: String?
+    /// v113（V99-SPEC 1）：展开态——展开显示全部已拉结果
+    /// （收起只显示前 20 首）；loadedAll = 已拉全量；
+    /// isLoadingAll = 全量拉取在途；expandErrorText =
+    /// 全量拉取失败小字（保留已加载部分、不整组报错）。
+    var expanded = false
+    var isLoadingAll = false
+    var loadedAll = false
+    var expandErrorText: String?
 }
 
 /// 首页 ViewModel：搜索（400ms 防抖、三源并发分组）+ 推荐加载。
@@ -83,6 +91,8 @@ final class HomeViewModel: ObservableObject {
     private var searchGeneration = 0
     private var searchFetchTasks: [MusicSource: Task<Void, Never>] = [:]
     private var searchWatchdogs: [MusicSource: Task<Void, Never>] = [:]
+    /// v113：展开拉全量的逐源任务（新搜索一代全部作废）。
+    private var searchExpandTasks: [MusicSource: Task<Void, Never>] = [:]
 
     /// 关键词变化时调用：400ms 防抖后三源并发搜索（v31 安卓同款分组）。
     /// 每源独立落地：先回来的先显示，失败只写进自己组的小字。
@@ -104,6 +114,8 @@ final class HomeViewModel: ObservableObject {
         searchFetchTasks = [:]
         for task in searchWatchdogs.values { task.cancel() }
         searchWatchdogs = [:]
+        for task in searchExpandTasks.values { task.cancel() }
+        searchExpandTasks = [:]
         let keyword = keyword.trimmingCharacters(in: .whitespaces)
         guard !keyword.isEmpty else {
             searchGroups = [:]
@@ -178,6 +190,53 @@ final class HomeViewModel: ObservableObject {
     private func refreshSearchingFlag() {
         isSearching = Self.searchSourceOrder.contains {
             searchGroups[$0]?.isLoading == true
+        }
+    }
+
+    /// v113（V99-SPEC 1）：展开 / 收起一格。收起只翻标记
+    /// （已拉全量保留，再展开不重拉）；展开且未拉全时走
+    /// api.searchAll 按平台翻页拉到尽头，落地条件与首面
+    /// 同口径（代次未变）；失败只写 expandErrorText、
+    /// 保留已加载的前 20 首，不整组报错。
+    func toggleSearchExpand(_ source: MusicSource) {
+        guard var state = searchGroups[source] else { return }
+        if state.expanded {
+            state.expanded = false
+            searchGroups[source] = state
+            return
+        }
+        state.expanded = true
+        searchGroups[source] = state
+        guard !state.loadedAll, !state.isLoadingAll,
+              state.errorText == nil else { return }
+        let keyword = keyword.trimmingCharacters(in: .whitespaces)
+        guard !keyword.isEmpty else { return }
+        let generation = searchGeneration
+        searchGroups[source]?.isLoadingAll = true
+        searchGroups[source]?.expandErrorText = nil
+        searchExpandTasks[source]?.cancel()
+        let api = api
+        searchExpandTasks[source] = Task {
+            let result: Result<[Song], Error>
+            do {
+                result = .success(try await api.searchAll(
+                    keyword: keyword, source: source))
+            } catch {
+                result = .failure(error)
+            }
+            guard generation == self.searchGeneration,
+                  var current = self.searchGroups[source]
+            else { return }
+            current.isLoadingAll = false
+            switch result {
+            case .success(let songs):
+                current.songs = Self.deduplicated(songs)
+                current.loadedAll = true
+            case .failure(let error):
+                current.expandErrorText = Self.searchErrorText(
+                    error, source: source)
+            }
+            self.searchGroups[source] = current
         }
     }
 
