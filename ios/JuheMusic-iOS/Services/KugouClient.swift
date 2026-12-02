@@ -542,12 +542,51 @@ final class KugouClient {
     func search(
         keyword: String, session: MusicSession?
     ) async throws -> [Song] {
+        try await searchPage(
+            keyword: keyword, page: 1, session: session).songs
+    }
+
+    /// v113（V99-SPEC 1）：搜索全量——page 步进翻页，直到
+    /// 累计达 data.total 或短页（搜索格展开拉全量用）。
+    /// 按 FileHash 去重保序，页上限 50 防失控。
+    func searchAll(
+        keyword: String, session: MusicSession?
+    ) async throws -> [Song] {
+        var collected: [Song] = []
+        var seen = Set<String>()
+        var page = 1
+        for _ in 0..<50 {
+            let result: (songs: [Song], total: Int)
+            do {
+                result = try await searchPage(
+                    keyword: keyword, page: page, session: session)
+            } catch {
+                // 首面失败照抛；后续页失败收口回已拉部分。
+                if collected.isEmpty { throw error }
+                break
+            }
+            for song in result.songs
+            where seen.insert(song.id).inserted {
+                collected.append(song)
+            }
+            if result.songs.count < 20
+                || collected.count >= result.total { break }
+            page += 1
+        }
+        return collected
+    }
+
+    /// 搜索单页（v113 自 search 抽出，形状逐字不变，只
+    /// page 可变）；total 取 data.total（无则本页条数）。
+    private func searchPage(
+        keyword: String, page: Int, session: MusicSession?
+    ) async throws -> (songs: [Song], total: Int) {
         let auth = Self.auth(for: session)
         guard let url = Self.makeURL(
             "https://songsearch.kugou.com/song_search_v2",
             query: [
                 ("keyword", keyword),
-                ("page", "1"),
+                ("page", String(page)),
                 ("pagesize", "20"),
                 ("userid", auth.userid.isEmpty ? "-1" : auth.userid),
                 ("clientver", "2000"),
@@ -567,7 +606,10 @@ final class KugouClient {
             url: url, headers: Self.baseHeaders(auth: auth))
         let data = json["data"] as? [String: Any]
         let lists = data?["lists"] as? [[String: Any]] ?? []
-        return lists.compactMap(Self.song(fromSearchItem:))
+        let total = data.map { Int(QishuiJSON.num($0, "total")) }
+            ?? lists.count
+        return (lists.compactMap(Self.song(fromSearchItem:)),
+                total > 0 ? total : lists.count)
     }
 
     /// mapKugouSearchItem 移植：FileHash 主键；歌手取 Singers
