@@ -67,24 +67,12 @@ struct QishuiWebLoginView: View {
                             .foregroundStyle(.orange)
                             .multilineTextAlignment(.center)
                     }
-                    if let fitDebug {
-                        Text(fitDebug)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
-                    if !diagLines.isEmpty {
-                        ScrollView {
-                            Text(diagLines.joined(separator: "\n"))
-                                .font(.system(.caption2,
-                                              design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.leading)
-                                .frame(maxWidth: .infinity,
-                                       alignment: .leading)
-                        }
-                        .frame(maxHeight: 132)
-                    }
+                    // v114（正式版清理）：原 fitDebug 行
+                    //（fit:…量测小字）与 diagLines 滚动区
+                    //（逐发记录 + 普查，含网罐域/裸指类
+                    // 探针）已删渲染；fitDebug / diagLines
+                    // 状态与 refreshDiag / fitZoom 赋值照常
+                    // 内部留痕，UI 不再显示（见 V114-NOTES）。
                     Button("完成登录 / 检测") {
                         Task { await check(manual: true) }
                     }
