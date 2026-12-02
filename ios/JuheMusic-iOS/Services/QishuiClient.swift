@@ -505,15 +505,18 @@ final class QishuiClient: ObservableObject {
     private var favoriteReadReport = "尚未读取收藏"
     private var favoriteWriteReport = "尚未操作收藏"
     private var favoriteDetailReport = ""
+    private var playbackRouteReport = "尚未尝试播放"
 
     var favoriteDiagnosticReport: String {
         """
-        汽水收藏诊断 · v117
+        汽水诊断 · v118
         导出时间 \(Date().ISO8601Format())
 
         \(favoriteReadReport)
 
         \(favoriteWriteReport)
+
+        \(playbackRouteReport)
         """
     }
 
@@ -5059,16 +5062,17 @@ final class QishuiClient: ObservableObject {
                 path: path, body: body, signed: signed, record: record
             )
         } catch QishuiError.accessTokenInvalid {
+            if signed {
+                markTicketExpired()
+                throw QishuiError.loginExpired("err 28001003：登录请求被拒绝，请重新扫码")
+            }
             invalidateClientToken()
             do {
                 return try await platformOnce(
                     path: path, body: body, signed: signed, record: record
                 )
             } catch QishuiError.accessTokenInvalid {
-                markTicketExpired()
-                throw QishuiError.loginExpired(
-                    "err 28001003：access_token 无效（换证重试后仍失败）"
-                )
+                throw QishuiError.server("err 28001003：公开接口换证后仍被拒绝")
             }
         }
     }
@@ -8747,16 +8751,20 @@ extension QishuiClient {
     /// 白名单沿用现行 isTrustedURL。开放面 mget 旧路
     ///（下方 resolvePlayURL(song:record:)）留树休眠。
     func resolvePlayURL(song: Song) async throws -> String {
-        let payload: [String: Any]
-        if let posted = try? await nativeTrackV2Post(id: song.id),
-           Self.nativeEnvelopeError(posted) == 0 {
-            payload = posted
-        } else {
-            payload = try await nativeTrackV2Get(id: song.id)
+        do {
+            let posted = try await nativeTrackV2Post(id: song.id)
+            if Self.nativeEnvelopeError(posted) == 0,
+               let url = await nativeBestPlayURL(fromTrackV2: posted) {
+                return url
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
         }
-        guard let url = await nativeBestPlayURL(
-            fromTrackV2: payload) else {
-            throw QishuiError.server("汽水音乐没有返回可播放地址")
+        let payload = try await nativeTrackV2Get(id: song.id)
+        guard let url = await nativeBestPlayURL(fromTrackV2: payload) else {
+            throw QishuiError.server("汽水官网没有返回可直接播放的地址")
         }
         return url
     }
@@ -9062,9 +9070,8 @@ extension QishuiClient {
             }
         }
         let clear = streams.filter { $0.clear }
-        let pool = clear.isEmpty ? streams : clear
-        guard var best = pool.first else { return nil }
-        for stream in pool.dropFirst()
+        guard var best = clear.first else { return nil }
+        for stream in clear.dropFirst()
         where Self.nativeStreamIsBetter(stream, than: best) {
             best = stream
         }
@@ -9255,22 +9262,45 @@ extension QishuiClient {
             throw QishuiError.server("汽水音乐需要登录后播放，请先扫码登录")
         }
         var failures: [String] = []
-        for signed in [true, false] {
+        var routes: [String] = []
+        defer {
+            playbackRouteReport = "播放取址 · 曲目 \(Self.shortHash(song.id)) · "
+                + routes.joined(separator: " / ")
+        }
+
+        if !record.uid.isEmpty, let header = nativeHeader,
+           await nativeUserID(cookieHeader: header) == record.uid {
             do {
-                let url = try await resolvePlayURLOnce(
-                    song: song, record: record, signed: signed
-                )
-                if !signed { clearTicketExpired() }
+                let url = try await resolvePlayURL(song: song)
+                routes.append("官网成功")
                 return url
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
-                failures.append(
-                    "\(signed ? "登录" : "公开")：\(error.localizedDescription)"
-                )
+                routes.append("官网失败")
+                failures.append("官网：\(error.localizedDescription)")
+            }
+        } else {
+            routes.append("官网未连接同一账号")
+        }
+        for signed in [true, false] {
+            let label = signed ? "扫码登录" : "公开接口"
+            do {
+                try Task.checkCancellation()
+                let url = try await resolvePlayURLOnce(
+                    song: song, record: record, signed: signed)
+                routes.append("\(label)成功")
+                return url
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                routes.append("\(label)失败")
+                failures.append("\(label)：\(error.localizedDescription)")
             }
         }
         throw QishuiError.server(
-            "汽水音乐取址失败（\(failures.joined(separator: "；"))）"
-        )
+            "汽水音乐播放失败。可在设置重新扫码或使用同一账号完成汽水官网登录。"
+            + failures.joined(separator: "；"))
     }
 
     /// 单路取址（签名与否由 signed 决定），逻辑与旧 resolvePlayURL 一致。

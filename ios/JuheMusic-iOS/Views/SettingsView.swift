@@ -5,6 +5,7 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @StateObject private var loginService = LoginService.shared
+    @ObservedObject private var qishuiClient = QishuiClient.shared
     @State private var showLoginSheet = false
     @State private var loginSource: MusicSource = .qq
     @State private var cacheSizeText = ""
@@ -19,7 +20,7 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v117")
+                        Text("iOS 版 v118")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
@@ -98,6 +99,12 @@ struct SettingsView: View {
                 Section("汽水收藏") {
                     if SessionStore.shared.isLoggedIn(.qishui) {
                         Button("汽水官网登录") { showQishuiWebLogin = true }
+                        if qishuiClient.ticketExpired {
+                            Button("重新扫码登录汽水") {
+                                loginSource = .qishui
+                                showLoginSheet = true
+                            }
+                        }
                     }
                     Button("生成汽水收藏日志") {
                         let file = FileManager.default.temporaryDirectory
