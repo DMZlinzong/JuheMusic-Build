@@ -18,6 +18,16 @@ final class PlaybackDiagnosticCenter {
     }
 }
 
+/// v114：播放模式——顺序 / 随机两态，由 PlaybackService
+/// 统一持有（播放卡片与播放页两处按钮同源同状态），
+/// UserDefaults 持久化，重启保持上次模式。只影响「下一首」
+/// 的选法（自然播完推进 / 失败自动跳歌 / 手动下一曲共用
+/// next() 一条路）；上一曲仍按队列序位。
+enum PlayMode: String {
+    case sequential
+    case shuffle
+}
+
 /// 播放服务：AVPlayer 封装 + 播放队列 + 续播恢复 + 锁屏/控制中心。
 /// 对标安卓 MusicService（MediaSessionService）+ PlayerController：
 /// - 播放/暂停/上一曲/下一曲/进度条；
@@ -43,6 +53,10 @@ final class PlaybackService: NSObject, ObservableObject {
     /// 明确失败态（无 item 在播、进度归零、图标为播放态），播放页在标题
     /// 下方显著展示本文案，不再只有底部诊断小字；下一次 play() 开始时清掉。
     @Published private(set) var playbackError: String?
+    /// v114：当前播放模式（顺序/随机）。两处切换按钮
+    /// （底部播放卡片、播放页控制行）都读它、都调
+    /// togglePlayMode()，天然同源同状态。
+    @Published private(set) var playMode: PlayMode = .sequential
     /// v22：当前歌曲实际命中的音质文案（进度条中间的质量标签用，如「极高音质」）。
     @Published private(set) var currentQualityText: String?
 
@@ -55,6 +69,9 @@ final class PlaybackService: NSObject, ObservableObject {
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
     private var endObservation: NSObjectProtocol?
+    /// v114：播放中途失败（AVPlayerItemFailedToPlayToEndTime）
+    /// 观察者——已开播后地址过期/断流的失败路，deinit 摘除。
+    private var endFailureObservation: NSObjectProtocol?
     private var lastSavedPosition: TimeInterval = 0
     private var restoredOnce = false
     private var pendingSeek: TimeInterval?
@@ -67,6 +84,13 @@ final class PlaybackService: NSObject, ObservableObject {
     /// item 成功 readyToPlay 时清零。
     private var autoSkipTask: Task<Void, Never>?
     private var autoSkipStreak = 0
+    /// v114：失败汇合去重——已记过失败的 playGeneration。
+    /// 同一首歌的一次失败可能同时惊动 item.failed 与
+    /// 中途失败两路观察者，同代次只记一次（一次浮窗、
+    /// 一次计数、一次调度），防双弹双跳。
+    private var failureNotedGeneration = 0
+    /// v114：播放模式持久化键（存 PlayMode.rawValue）。
+    private static let playModeDefaultsKey = "playback.playMode"
     private var cancellables = Set<AnyCancellable>()
 
     init(
@@ -80,6 +104,10 @@ final class PlaybackService: NSObject, ObservableObject {
         self.sessionStore = sessionStore
         self.queueStore = queueStore
         super.init()
+        // v114：恢复上次播放模式（UserDefaults；无存值
+        // 回顺序）。赶在续播恢复（App .task）之前落位，
+        // 恢复播放后的推进即按上次模式。
+        playMode = Self.loadPlayMode()
         PlaybackDiagnosticCenter.shared.onUpdate = { [weak self] line in
             Task { @MainActor [weak self] in
                 self?.lastDiagnostic = line
@@ -97,6 +125,9 @@ final class PlaybackService: NSObject, ObservableObject {
         }
         if let endObservation {
             NotificationCenter.default.removeObserver(endObservation)
+        }
+        if let endFailureObservation {
+            NotificationCenter.default.removeObserver(endFailureObservation)
         }
     }
 
@@ -131,7 +162,15 @@ final class PlaybackService: NSObject, ObservableObject {
         let generation = playGeneration
         // v113：新一发播放作废待发的自动跳歌（手动切歌/
         // 点播优先，自动跳本身也经此路、代次校验兜底）。
-        autoSkipTask?.cancel()
+        // v114（紧急修复）：先摘句柄再取消——保证被取消
+        // 的永远是「待发」任务。旧写法直接 cancel 存储
+        // 句柄：自动跳歌任务本体经 next() 调本函数时，
+        // 句柄指的正是正在执行的它自己，自取消会让下面
+        // resolve 的网络 await 抛 CancellationError、
+        // 自动推进到的歌静默不起播（见 V114-NOTES 根因）。
+        let pendingSkip = autoSkipTask
+        autoSkipTask = nil
+        pendingSkip?.cancel()
         isLoading = true
         playbackError = nil
         lyrics = .empty
@@ -146,10 +185,13 @@ final class PlaybackService: NSObject, ObservableObject {
             await loadLyrics(for: song, generation: generation)
         } catch {
             guard generation == playGeneration else { return }
-            if error is CancellationError {
-                isLoading = false
-                return
-            }
+            // v114（紧急修复）：代次未变时 CancellationError
+            // 也按失败收敛，不再静默返回。旧实现在此 return
+            // 会留下「无 item、无错误文案、不出声」的僵尸
+            // 态——自动跳歌自取消毒化的最终落点正是这里。
+            // 被新一发取代的旧发已由上方代次守卫拦下，走
+            // 到这里的取消只可能是污染性的，按取址失败
+            // 同路收敛（浮窗 + 跳歌，整圈停调兜底防循环）。
             enterFailedState(song: song, error: error)
         }
         if generation == playGeneration {
@@ -177,10 +219,28 @@ final class PlaybackService: NSObject, ObservableObject {
         // v113（V99-SPEC 2）：取址失败——先弹全局浮窗
         // （AppNotice，与登录成功同层），2 秒后自动切
         // 下一首（scheduleAutoSkip 内部门控整圈停调）。
-        autoSkipStreak += 1
+        // v114：改为走统一汇合点 noteFailureAndScheduleSkip
+        //（三路同口径同守卫，见其注释）。
         if let message = playbackError {
-            AppNotice.shared.show(message)
+            noteFailureAndScheduleSkip(message: message)
         }
+    }
+
+    /// v114：三路播放失败的统一汇合点——取址抛错
+    /// （play() catch → enterFailedState）、item 加载失败
+    /// （status .failed 观察者）、播放中途失败
+    /// （AVPlayerItemFailedToPlayToEndTime 观察者）都从这
+    /// 里过：连续失败计数 +1、AppNotice 全局浮窗、
+    /// scheduleAutoSkip 调度 2 秒跳歌。同口径同守卫：
+    /// 同一代次只记一次（failureNotedGeneration 去重，
+    /// 防两路观察者对同一 item 双记）；整圈停调与代次
+    /// 绑定在 scheduleAutoSkip 内；readyToPlay 清零计数
+    /// 在 startItem 观察者内。
+    private func noteFailureAndScheduleSkip(message: String) {
+        guard failureNotedGeneration != playGeneration else { return }
+        failureNotedGeneration = playGeneration
+        autoSkipStreak += 1
+        AppNotice.shared.show(message)
         scheduleAutoSkip()
     }
 
@@ -197,6 +257,15 @@ final class PlaybackService: NSObject, ObservableObject {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard let self, !Task.isCancelled,
                   generation == self.playGeneration else { return }
+            // v114（紧急修复）：推进前先摘除本任务句柄。
+            // 本任务正是经 next() → play() 推进的那一发，
+            // play() 入口要作废「待发跳歌」——句柄不先摘，
+            // 被作废的就是正在执行的自己（自取消毒化，
+            // 见 play() 入口注释与 V114-NOTES 根因）。摘
+            // 柄与推进之间无挂起点（MainActor 串行），
+            // 顺序确定；摘后 play() 的 cancel 落空，自动
+            // 推进与手动播放走完全等价的重置。
+            self.autoSkipTask = nil
             await self.next()
         }
     }
@@ -240,9 +309,47 @@ final class PlaybackService: NSObject, ObservableObject {
         }
     }
 
+    /// v114：切换播放模式（顺序 ⇄ 随机）——两处按钮
+    /// （播放卡片、播放页）共用。落盘持久化 + AppNotice
+    /// 轻提示当前模式。
+    func togglePlayMode() {
+        playMode = playMode == .sequential ? .shuffle : .sequential
+        UserDefaults.standard.set(
+            playMode.rawValue, forKey: Self.playModeDefaultsKey)
+        AppNotice.shared.show(
+            playMode == .shuffle ? "随机播放" : "顺序播放")
+    }
+
+    private static func loadPlayMode() -> PlayMode {
+        guard let raw = UserDefaults.standard.string(
+                forKey: playModeDefaultsKey),
+              let mode = PlayMode(rawValue: raw) else {
+            return .sequential
+        }
+        return mode
+    }
+
     func next() async {
         guard !queue.isEmpty else { return }
-        let nextIndex = (currentIndex + 1) % queue.count
+        // v114：选「下一首」按当前模式——顺序 = 队列序位
+        // 下一首；随机 = 全队列随机抽一首且避开当前这首
+        //（队列只剩一首时只能是它自己）。自然播完推进、
+        // 失败自动跳歌、手动下一曲都经本函数，一处生效。
+        let nextIndex: Int
+        switch playMode {
+        case .sequential:
+            nextIndex = (currentIndex + 1) % queue.count
+        case .shuffle:
+            if queue.count > 1 {
+                var candidate = currentIndex
+                while candidate == currentIndex {
+                    candidate = Int.random(in: 0..<queue.count)
+                }
+                nextIndex = candidate
+            } else {
+                nextIndex = currentIndex
+            }
+        }
         currentIndex = nextIndex
         currentSong = queue[nextIndex]
         persistProgress(force: true)
@@ -350,6 +457,11 @@ final class PlaybackService: NSObject, ObservableObject {
                 let message = observed.error?.localizedDescription ?? "未知播放错误"
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    // v114：现任校验——失败的 item 必须仍是
+                    // 当前 item 才处理；被换掉的旧 item 迟到
+                    // 失败直接丢弃，不给用户的新歌记跳。
+                    guard self.player.currentItem === observed
+                    else { return }
                     self.isPlaying = false
                     // v32（BUG 1）：item 加载失败同样进显著失败态（与
                     // 取址失败一致），不只写底部诊断小字。
@@ -362,11 +474,12 @@ final class PlaybackService: NSObject, ObservableObject {
                     // v113（V99-SPEC 2）：item 加载失败同走
                     // 全局浮窗 + 2 秒自动跳歌（与取址失败
                     // enterFailedState 同口径）。
-                    self.autoSkipStreak += 1
+                    // v114：走统一汇合点（同代次去重，见
+                    // noteFailureAndScheduleSkip）。
                     if let notice = self.playbackError {
-                        AppNotice.shared.show(notice)
+                        self.noteFailureAndScheduleSkip(
+                            message: notice)
                     }
-                    self.scheduleAutoSkip()
                 }
                 return
             }
@@ -375,7 +488,12 @@ final class PlaybackService: NSObject, ObservableObject {
                 guard let self else { return }
                 // v113：真播起来了——连续失败计数清零，
                 // 自动跳歌的整圈停调重新计。
+                // v114：失败记账全清零——计数、汇合去重
+                // 标记一并归零，待发跳歌已在 play() 入口
+                // 摘除；下一首（无论手动还是自动推进到
+                // 的）都从干净态起步，不继承上一首失败。
                 self.autoSkipStreak = 0
+                self.failureNotedGeneration = 0
                 if let seek = self.pendingSeek {
                     self.pendingSeek = nil
                     self.player.seek(to: CMTime(seconds: seek, preferredTimescale: 600))
@@ -455,6 +573,39 @@ final class PlaybackService: NSObject, ObservableObject {
                 await self?.next()
             }
         }
+        // v114：播放中途失败——item 已开播后地址过期/断流
+        // 失败（AVPlayerItemFailedToPlayToEndTime）。此前
+        // 无人观察：播放静默僵住、isPlaying 假活、无浮窗
+        // 不跳歌。现与取址失败同一收敛：通知 item 必须是
+        // 当前 item 才处理，先写诊断行（enterFailedState
+        // 的文案优先取诊断行），再走 enterFailedState →
+        // 统一汇合点浮窗 + 2 秒跳歌（同代次去重防与
+        // status .failed 对同一 item 双记）。
+        endFailureObservation = NotificationCenter.default
+            .addObserver(
+                forName: .AVPlayerItemFailedToPlayToEndTime,
+                object: nil, queue: .main
+            ) { [weak self] notification in
+                guard let self else { return }
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          let item = notification.object
+                            as? AVPlayerItem,
+                          item === self.player.currentItem,
+                          let song = self.currentSong else { return }
+                    let error = notification.userInfo?[
+                        AVPlayerItemFailedToPlayToEndTimeErrorKey
+                    ] as? Error
+                    let message = error?.localizedDescription
+                        ?? "未知播放错误"
+                    PlaybackDiagnosticCenter.shared.record(
+                        "播放器错误（\(song.source.displayName)）：\(message)"
+                    )
+                    self.enterFailedState(
+                        song: song,
+                        error: error ?? SourceError.noURLReturned)
+                }
+            }
     }
 
     private func configureInterruptionHandling() {
