@@ -8233,12 +8233,13 @@ extension QishuiClient {
         var outcomes: [String] = []
         let operation = collected ? "收藏" : "取消收藏"
         defer {
+            let savedBinding = UserDefaults.standard.string(forKey: Self.confirmedWebBindingKey)
+            let isConfirmed = nativeHeader.map {
+                savedBinding == webBinding(header: $0, scanUID: record.uid)
+            } ?? false
             favoriteWriteReport = "\(operation) · 曲目 \(Self.shortHash(trackID))"
                 + " · 网页会话 \(passportCookie == nil ? "无" : "有")"
-                + " · 手动确认 \(nativeHeader.map { header in
-                    UserDefaults.standard.string(forKey: Self.confirmedWebBindingKey)
-                        == webBinding(header: header, scanUID: record.uid)
-                } == true ? "有效" : "无")"
+                + " · 手动确认 \(isConfirmed ? "有效" : "无")"
                 + "\n" + outcomes.joined(separator: "\n")
         }
         let action = collected ? 1 : 0
