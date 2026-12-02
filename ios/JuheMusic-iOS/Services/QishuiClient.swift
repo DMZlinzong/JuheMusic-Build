@@ -1326,7 +1326,16 @@ final class QishuiClient: ObservableObject {
     /// 存 `qishui.web.fullJarProbe`（指纹口径同
     /// sessionFingerprint：sessionid 优先、缺失退
     /// sessionid_ss；只记名与指纹、绝不记值）。
-    static func saveWebFullJar(_ jar: [String: String]) {
+    /// v111：census 在时探针行在网罐名与网罐指之间插
+    /// 「网罐域 douyin[…] qishui[…]」分域在场段（扁
+    /// 平字典跨域同名覆盖、分不清会话落哪个域，而
+    /// WKWebView fetch 按域名规则发 cookie——落错域
+    /// 等于没会话，见 V111-NOTES）；census 缺省 nil
+    /// 时行为与 v109 逐字同。
+    static func saveWebFullJar(
+        _ jar: [String: String],
+        census: [String: [String]]? = nil
+    ) {
         let clean = jar.filter { !$0.value.isEmpty }
         guard !clean.isEmpty else { return }
         if let data = try? JSONSerialization.data(
@@ -1339,10 +1348,44 @@ final class QishuiClient: ObservableObject {
         let sessionValue = !(clean["sessionid"] ?? "")
             .isEmpty
             ? clean["sessionid"] : clean["sessionid_ss"]
-        let line = "网罐名[\(names)] 网罐指["
+        var line = "网罐名[\(names)] "
+        if let census {
+            line += webFullJarDomainLine(census) + " "
+        }
+        line += "网罐指["
             + "\(sessionFingerprint(sessionValue))]"
         UserDefaults.standard.set(
             line, forKey: webFullJarProbeDefaultsKey)
+    }
+
+    /// v111：分域在场表——census（域名 → 名单普查）
+    /// 按域名后缀归 douyin / qishui 两组名集，对六个
+    /// 会话键各记在场 ✓/✗（只记名不记值）。判读只需
+    /// 看 qishui 组里 sessionid / sid_guard 是否 ✓：
+    /// ✓ = 会话落对域、通道 fetch 发得出去；✗ = 落在
+    /// douyin 域、qishui.com 主机收不到（v110 病灶）。
+    static func webFullJarDomainLine(
+        _ census: [String: [String]]
+    ) -> String {
+        let keys = ["sessionid", "sessionid_ss",
+                    "sid_guard", "sid_tt",
+                    "ttwid", "uid_tt"]
+        func groupNames(_ suffix: String) -> Set<String> {
+            var names: Set<String> = []
+            for (domain, list) in census
+            where domain.contains(suffix) {
+                names.formUnion(list)
+            }
+            return names
+        }
+        func groupText(_ suffix: String) -> String {
+            let names = groupNames(suffix)
+            return keys.map {
+                "\($0)\(names.contains($0) ? "✓" : "✗")"
+            }.joined(separator: " ")
+        }
+        return "网罐域 douyin[\(groupText("douyin.com"))]"
+            + " qishui[\(groupText("qishui.com"))]"
     }
 
     /// v109：整罐收割探针行读回（登录页诊断小字用）。
