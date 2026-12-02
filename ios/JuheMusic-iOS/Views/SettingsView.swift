@@ -9,6 +9,9 @@ struct SettingsView: View {
     @State private var loginSource: MusicSource = .qq
     @State private var cacheSizeText = ""
     @State private var cacheCleared = false
+    @State private var showQishuiWebLogin = false
+    @State private var qishuiLogURL: URL?
+    @State private var qishuiLogError = false
 
     var body: some View {
         NavigationStack {
@@ -16,7 +19,7 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v116")
+                        Text("iOS 版 v117")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
@@ -92,6 +95,29 @@ struct SettingsView: View {
                     }
                 }
 
+                Section("汽水收藏") {
+                    if SessionStore.shared.isLoggedIn(.qishui) {
+                        Button("汽水官网登录") { showQishuiWebLogin = true }
+                    }
+                    Button("生成汽水收藏日志") {
+                        let file = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("汽水收藏日志-\(UUID().uuidString.prefix(8)).txt")
+                        do {
+                            try QishuiClient.shared.favoriteDiagnosticReport
+                                .write(to: file, atomically: true, encoding: .utf8)
+                            qishuiLogURL = file
+                        } catch {
+                            qishuiLogError = true
+                        }
+                    }
+                    if let qishuiLogURL {
+                        ShareLink(item: qishuiLogURL) { Label("分享或存储日志", systemImage: "square.and.arrow.up") }
+                    }
+                    if qishuiLogError {
+                        Text("日志保存失败，请重试").font(.caption)
+                    }
+                }
+
                 Section("播放缓存") {
                     HStack {
                         Text("缓存大小")
@@ -115,6 +141,9 @@ struct SettingsView: View {
                 updateCacheSize()
             }
             .onAppear { updateCacheSize() }
+            .sheet(isPresented: $showQishuiWebLogin) {
+                QishuiWebLoginView()
+            }
             .sheet(isPresented: $showLoginSheet, onDismiss: {
                 loginService.cancel()
             }) {

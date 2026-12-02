@@ -501,6 +501,23 @@ struct QishuiRecord {
 final class QishuiClient: ObservableObject {
     static let shared = QishuiClient()
 
+    // 仅供用户主动导出。记录计数、曲目短哈希与结果，不包含会话或原始回包。
+    private var favoriteReadReport = "尚未读取收藏"
+    private var favoriteWriteReport = "尚未操作收藏"
+    private var favoriteDetailReport = ""
+
+    var favoriteDiagnosticReport: String {
+        """
+        汽水收藏诊断 · v117
+        导出时间 \(Date().ISO8601Format())
+
+        \(favoriteReadReport)
+
+        \(favoriteWriteReport)
+        """
+    }
+
+
     /// v28（审计风险 3）：存着的 ticket 换 client_token 失败、或服务端回
     /// 登录失效码时置位——设置页汽水行与首页诊断据此明示
     /// 「登录已过期，请重新扫码」，绝不静默失败。登录成功清零。
@@ -3439,6 +3456,36 @@ final class QishuiClient: ObservableObject {
         throw lastError
     }
 
+    private func matchingNativeCollection(record: QishuiRecord) async throws -> [Song]? {
+        guard !record.uid.isEmpty, let header = nativeHeader,
+              await nativeUserID(cookieHeader: header) == record.uid else { return nil }
+
+        var songs: [Song] = []
+        var seenCursors = Set<String>()
+        var cursor = ""
+        while seenCursors.count < 500, seenCursors.insert(cursor).inserted {
+            try Task.checkCancellation()
+            let root = try await nativeGET(
+                path: "/luna/pc/me/collection/mixed",
+                extra: [("cursor", cursor), ("count", "50")],
+                cookieOverride: header)
+            let data = QishuiJSON.obj(root, "data")
+            for entry in collectionEntriesAll(from: data.isEmpty ? root : data) {
+                _ = appendTracks(fromCollectionEntry: entry, into: &songs)
+            }
+            let source = data.isEmpty ? root : data
+            let next = QishuiJSON.str(source, "next_cursor")
+            let hasMore = QishuiJSON.bool(source, "has_more")
+            if next.isEmpty || next == cursor {
+                if hasMore { throw QishuiError.server("汽水官网收藏分页未完成") }
+                var seen = Set<String>()
+                return songs.filter { seen.insert($0.id).inserted }
+            }
+            cursor = next
+        }
+        throw QishuiError.server("汽水官网收藏分页未完成")
+    }
+
     /// v87：原生 POST（写主机 api.qishui.com 单发，
     /// Mineradio qishuiPcPostJson 同形态：JSON body +
     /// Referer）。只判 HTTP 与可解析性，业务码留调用方
@@ -5576,6 +5623,7 @@ extension QishuiClient {
         firstEntryCreateTimePaths = ""
         createTimePathHitNote = ""
         // 收藏读取与写后复查共用当前扫码账号，不使用另一套网页登录的列表。
+        favoriteReadReport = "读取收藏未完成"
         let playlists = try await accountPlaylists(record: record)
         // v56：歌单普查——全部歌单的 type / 列表计数 / id 短
         // 哈希入探针。设备实证官方 App 我喜欢 5 首、聚合只读
@@ -5901,12 +5949,22 @@ extension QishuiClient {
         if let total = variantA?.totalNum {
             variantProbe += "（共\(total)）"
         }
+        var nativeSongs: [Song] = []
+        var nativeReport = "未连接同一汽水账号"
+        do {
+            if let songs = try await matchingNativeCollection(record: record) {
+                nativeSongs = songs
+                nativeReport = String(songs.count)
+            }
+        } catch {
+            nativeReport = "请求失败"
+        }
         // 合并：歌单序在前、收藏集独有曲目按其自身序追加；去重
         // 按 track id，并把条目级 media_id（qishuiMediaID）当同
         // 一首歌的别名键防两集合命名空间不同造成重复行。
         var merged: [Song] = []
         var seenKeys: Set<String> = []
-        for song in playlistSongs + collected {
+        for song in playlistSongs + collected + nativeSongs {
             var keys = [song.id]
             if let mediaID = song.qishuiMediaID { keys.append(mediaID) }
             if keys.contains(where: { seenKeys.contains($0) }) { continue }
@@ -6061,6 +6119,10 @@ extension QishuiClient {
         // 无 Cookie / 未发时为空串、不拼）。v81：改走幂等
         // 拼尾，与 likedSongs 出口的 defer 收口不重复。
         appendNativeFetchProbeSegmentOnce()
+        favoriteReadReport = "歌单自报 \(liked.trackCount)；歌单合并 \(playlistSongs.count)"
+            + "；收藏集 \(collected.count)；官网收藏 \(nativeReport)；最终 \(merged.count)"
+            + "\n收藏集原始条数 \(counts.joined(separator: "/"))"
+            + "\n" + favoriteDetailReport
         return merged
     }
 
@@ -7179,6 +7241,11 @@ extension QishuiClient {
             || !(playlistTrackIDs + unparsedTrackIDs).allSatisfy(have.contains)) {
             throw QishuiError.server("汽水音乐喜欢歌单返回不完整")
         }
+        let unresolved = Set(playlistTrackIDs + unparsedTrackIDs).subtracting(have)
+        let hashes = unresolved.sorted().prefix(15).map(Self.shortHash)
+        favoriteDetailReport = "最近歌单详情：原始 \(rawTotal)，解析 \(songs.count)"
+            + "，补回 \(playlistIDCompleted)，未解析 \(unpackFailed)，"
+            + "缺失 ID 摘要 \(hashes.isEmpty ? "无" : hashes.joined(separator: ","))"
         return result
     }
 
@@ -8118,6 +8185,13 @@ extension QishuiClient {
         guard Self.isValidQishuiTrackID(trackID) else {
             throw QishuiError.server("汽水音乐歌曲标识无效")
         }
+        var outcomes: [String] = []
+        let operation = collected ? "收藏" : "取消收藏"
+        defer {
+            favoriteWriteReport = "\(operation) · 曲目 \(Self.shortHash(trackID))"
+                + " · 网页会话 \(passportCookie == nil ? "无" : "有")"
+                + "\n" + outcomes.joined(separator: "\n")
+        }
         let action = collected ? 1 : 0
         var kinds: [String] = []
         var summaries: [String] = []
@@ -8266,10 +8340,20 @@ extension QishuiClient {
                 lastShotError = error
                 peek = Self.lastRawPeek
             }
+            guard let reply = data else {
+                outcomes.append("\(kind)：请求失败")
+                return false
+            }
+            let code = Self.collectErrText(reply)
+            guard code == "无" || code == "0" else {
+                outcomes.append("\(kind)：业务码 \(Int64(code).map(String.init) ?? "异常")")
+                return false
+            }
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             let verdict = await verifyUncollectGone(
                 ids: knownIDs, record: record
             )
+            outcomes.append("\(kind)：\(verdict)")
             let gone = verdict == "复查 已变"
             let verdictText = gone ? "复查变"
                 : (verdict == "复查 未变" ? "复查未变" : "复查未知")
@@ -8336,10 +8420,20 @@ extension QishuiClient {
                 lastShotError = error
                 peek = Self.lastRawPeek
             }
+            guard let reply = data else {
+                outcomes.append("官网删除：请求失败或账号无法核对")
+                return false
+            }
+            let code = Self.nativeWriteErrText(reply)
+            guard (code == "无" || code == "0"), Self.nativeEnvelopeError(reply) == 0 else {
+                outcomes.append("官网删除：服务端拒绝")
+                return false
+            }
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             let verdict = await verifyUncollectGone(
                 ids: knownIDs, record: record
             )
+            outcomes.append("官网删除：\(verdict)")
             let gone = verdict == "复查 已变"
             let verdictText = gone ? "复查变"
                 : (verdict == "复查 未变" ? "复查未变" : "复查未知")
@@ -8360,6 +8454,7 @@ extension QishuiClient {
                 for _ in 0..<2 {
                     try await Task.sleep(nanoseconds: 1_200_000_000)
                     if await collectionMembership(ids: knownIDs, record: record) == true {
+                        outcomes.append("已确认收藏")
                         shotNotes.append("复查 已收藏")
                         lastUncollectProbe = probeText()
                         return
@@ -8459,12 +8554,13 @@ extension QishuiClient {
                     kind: "删媒", bareBody: true)
             }
             try Task.checkCancellation()
-            if !stopped {
+            if !stopped, outcomes.contains(where: { $0.contains("复查 ") }) {
                 // 服务端同步可能晚于第一轮复查。
                 try await Task.sleep(nanoseconds: 1_500_000_000)
                 let verdict = await verifyUncollectGone(
                     ids: knownIDs, record: record)
                 shotNotes.append(verdict)
+                outcomes.append("延迟\(verdict)")
                 stopped = verdict == "复查 已变"
             }
             guard stopped else {
@@ -8473,7 +8569,9 @@ extension QishuiClient {
                     throw shotError
                 }
                 throw QishuiError.server(
-                    "汽水音乐尚未确认取消收藏，请稍后刷新后重试")
+                    passportCookie == nil
+                        ? "汽水未确认取消收藏。可在设置补充汽水官网登录后重试"
+                        : "汽水音乐尚未确认取消收藏，可在设置导出日志")
             }
             lastUncollectProbe = probeText()
         } catch {
@@ -8617,6 +8715,12 @@ extension QishuiClient {
                     } catch {
                         complete = false
                     }
+                }
+                do {
+                    if let native = try await matchingNativeCollection(record: record),
+                       containsTarget(native) { return true }
+                } catch {
+                    complete = false
                 }
                 return complete ? false : nil
             }
