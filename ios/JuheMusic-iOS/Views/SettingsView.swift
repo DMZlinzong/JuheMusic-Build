@@ -5,14 +5,10 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @StateObject private var loginService = LoginService.shared
-    @StateObject private var qishuiClient = QishuiClient.shared
     @State private var showLoginSheet = false
-    @State private var showPassportLogin = false
-    @State private var showAuthV6Login = false
     @State private var loginSource: MusicSource = .qq
     @State private var cacheSizeText = ""
     @State private var cacheCleared = false
-    @State private var pcProbeRunning = false
 
     var body: some View {
         NavigationStack {
@@ -20,7 +16,7 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v113")
+                        Text("iOS 版 v114")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
@@ -66,11 +62,13 @@ struct SettingsView: View {
                     // + loginSource=.qishui → QRLoginView →
                     // LoginService.qishuiLoginFlow，唯一能签发
                     // 开放面 record 的链，见 V113-NOTES 审计）。
-                    // 行状态先看 record 会话（数据面身份），其次
-                    // passport；退出分工：record 在场只清 record
-                    // 会话，只有 passport 在场时走既有双清。
-                    // 网页登录（passport 收割）与原生扫码
-                    // （auth-v6）保留为次入口、不再供数据面。
+                    // v114（正式版清理）：汽水只留这一条在用
+                    // 入口——「网页登录」（passport 收割）与
+                    // 「原生扫码」（auth-v6）两按钮、仅 passport
+                    // 在场时的昵称/双清中间态、PC码型探针整行
+                    // 全部删除；行状态只认 record 会话：可用
+                    // 显示账号 + 退出（只清 record 会话），
+                    // 否则只出「登录」。
                     HStack {
                         Text("汽水音乐")
                         Spacer()
@@ -84,64 +82,13 @@ struct SettingsView: View {
                                 sessionStore.clear(.qishui)
                             }
                             .buttonStyle(.borderless)
-                        } else if qishuiClient.passportLoggedIn {
-                            Text(qishuiClient.passportNickname
-                                ?? "已登录")
-                                .foregroundStyle(.secondary)
-                            Button("退出") {
-                                qishuiClient.clearPassportLogin()
-                                sessionStore.clear(.qishui)
-                            }
-                            .buttonStyle(.borderless)
                         } else {
                             Button("登录") {
                                 loginSource = .qishui
                                 showLoginSheet = true
                             }
                             .buttonStyle(.borderless)
-                            Button("网页登录") {
-                                showPassportLogin = true
-                            }
-                            .buttonStyle(.borderless)
-                            Button("原生扫码") {
-                                showAuthV6Login = true
-                            }
-                            .buttonStyle(.borderless)
                         }
-                    }
-                    .sheet(isPresented: $showPassportLogin) {
-                        QishuiWebLoginView()
-                    }
-                    .sheet(isPresented: $showAuthV6Login) {
-                        QishuiAuthV6LoginView()
-                    }
-                    // v96：PC 码型探针（最后一查）——逐字复刻
-                    // Mineradio 的 PC 取码请求，只判回包码型，
-                    // 不扫码、不动登录态；登录与否都可点。结论
-                    // 就地显示且落盘（lastPcCodeProbe），重启
-                    // 回来仍在。
-                    HStack {
-                        Button("PC码型探针") {
-                            pcProbeRunning = true
-                            Task {
-                                _ = await qishuiClient
-                                    .probePcQrCodeType()
-                                pcProbeRunning = false
-                            }
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(pcProbeRunning)
-                        Spacer()
-                        if pcProbeRunning {
-                            Text("取码中…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    if !qishuiClient.lastPcCodeProbe.isEmpty {
-                        Text(qishuiClient.lastPcCodeProbe)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -166,8 +113,6 @@ struct SettingsView: View {
             .navigationTitle("设置")
             .task {
                 updateCacheSize()
-                // v86：老原生会话没存昵称时补拉一次 /me。
-                await qishuiClient.refreshPassportProfileIfNeeded()
             }
             .onAppear { updateCacheSize() }
             .sheet(isPresented: $showLoginSheet, onDismiss: {
