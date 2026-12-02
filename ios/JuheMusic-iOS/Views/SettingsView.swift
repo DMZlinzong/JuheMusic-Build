@@ -20,7 +20,7 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v108")
+                        Text("iOS 版 v109")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
