@@ -1,7 +1,8 @@
 import SwiftUI
 import WebKit
 
-/// v77：汽水网页登录——内嵌抖音官网（www.douyin.com），
+/// v77：汽水网页登录——内嵌汽水官网（v111 起
+/// www.qishui.com，此前为抖音系 music.douyin.com），
 /// 用户在网页里用官方自己的流程
 /// （验证码 / 密码 / 抖音扫码）完成登录；本页只做一件事：
 /// 从 WKWebView 的 httpCookieStore 里读登录结果 cookie，
@@ -212,7 +213,9 @@ struct QishuiWebLoginView: View {
         // 即整罐落盘（qishui.web.fullJar），**不论验证
         // 结论**：本实验验的正是旧验证口径可能拒掉的
         // 那份会话，收割不被它否决（见 V109-NOTES）。
-        QishuiClient.saveWebFullJar(cookies)
+        // v111：同拍 census 一并传入，探针行带分域在场
+        // 表（见 V111-NOTES）。
+        QishuiClient.saveWebFullJar(cookies, census: census)
         validating = false
         refreshDiag()
         if harvestMode {
@@ -875,7 +878,13 @@ private struct QishuiWebView: UIViewRepresentable {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
             "AppleWebKit/605.1.15 (KHTML, like Gecko) " +
             "Version/17.4 Safari/605.1.15"
-        if let url = URL(string: "https://music.douyin.com/") {
+        // v111：初始页换 www.qishui.com（汽水消费者网页
+        // 播放器）——v110 设备实证 music.douyin.com 合作
+        // 平台的会话 cookie 落在 .douyin.com 域，WKWebView
+        // fetch 按域名规则不发给 qishui.com 主机，收藏通
+        // 道根本收不到；换到 qishui.com 本域登录，会话
+        // cookie 直接落对域（见 V111-NOTES）。
+        if let url = URL(string: "https://www.qishui.com/") {
             webView.load(URLRequest(url: url))
         }
         store.webView = webView
