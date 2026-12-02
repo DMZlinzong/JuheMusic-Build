@@ -62,10 +62,10 @@ struct DownloadsView: View {
             }
             .task { reload() }
             .onAppear { reload() }
-            .onChange(of: isActive) { _, active in
+            .onChange(of: isActive) { active in
                 if active { reload() }
             }
-            .onChange(of: downloadService.states) { _, _ in
+            .onChange(of: downloadService.states) { _ in
                 reload()
             }
         }
