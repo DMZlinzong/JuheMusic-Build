@@ -31,6 +31,18 @@ struct MiniPlayerBar: View {
                         .lineLimit(1)
                 }
                 Spacer()
+                // v114：播放模式切换（顺序/随机）——与播放
+                // 页控制行同源同状态（PlaybackService.
+                // playMode），图标随当前模式：顺序 arrow.
+                // right、随机 shuffle。
+                Button {
+                    playback.togglePlayMode()
+                } label: {
+                    Image(systemName: playback.playMode == .shuffle
+                          ? "shuffle" : "arrow.right")
+                        .font(.body)
+                }
+                .buttonStyle(.plain)
                 Button {
                     playback.togglePlayPause()
                 } label: {
@@ -54,12 +66,13 @@ struct MiniPlayerBar: View {
 /// 全屏播放器（v22 按网易云官方播放页改版）：
 /// 封面虚化染色背景 + 居中歌名/歌手头 + 同步歌词（当前行高亮、自动滚动）+
 /// 进度条（已播 / 音质标签 / 总时长）+ 控制行（下载 / 上一曲 / 播放暂停 /
-/// 下一曲 / 队列）。底部一行小字是最近一次播放尝试的诊断（v22 新增，
-/// 播不了时截图这一行即可定位）。
+/// 下一曲 / 队列 / 播放模式）。底部播放诊断小字 v22 新增、v114 正式版
+/// 已删渲染（内部仍发布、供失败文案取用）。
 /// 与参考图的差异（数据/功能不存在，不造假、不放假按钮）：
 /// - 演职员（作词/作曲/编曲…）：Song 模型没有这些数据，整块省略；
 /// - 评论/分享：无此功能，省略；
-/// - 播放模式（循环/随机）：PlaybackService 没有模式状态，省略。
+/// - 播放模式只有顺序/随机两态（v114 新增，见控制行与底部卡片），
+///   单曲循环/列表循环无此状态，省略。
 /// v35（ITEM I）：爱心已接三平台真收藏写接口（见 header 的爱心钮）。
 /// 宽屏（iPad）内容居中限宽 720pt，背景铺满。
 struct PlayerView: View {
@@ -141,15 +154,10 @@ struct PlayerView: View {
                     .padding(.top, 10)
                 transportRow
                     .padding(.top, 14)
-                if let diagnostic = playback.lastDiagnostic {
-                    Text(diagnostic)
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.55))
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 12)
-                }
+                // v114（正式版清理）：原底部播放诊断小字
+                // 行已删（PlaybackService.lastDiagnostic
+                // 内部照常发布、仍供失败文案取用，UI 不再
+                // 渲染，见 V114-NOTES）。
             }
             .padding(.horizontal, 22)
             .padding(.top, 6)
@@ -338,6 +346,15 @@ struct PlayerView: View {
             Spacer()
             Button { showQueue = true } label: {
                 Image(systemName: "music.note.list")
+                    .font(.title2)
+            }
+            Spacer()
+            // v114：播放模式切换（顺序/随机）——与底部
+            // 播放卡片同源同状态（PlaybackService.
+            // playMode / togglePlayMode）。
+            Button { playback.togglePlayMode() } label: {
+                Image(systemName: playback.playMode == .shuffle
+                      ? "shuffle" : "arrow.right")
                     .font(.title2)
             }
         }
