@@ -509,7 +509,7 @@ final class QishuiClient: ObservableObject {
 
     var favoriteDiagnosticReport: String {
         """
-        汽水诊断 · v118
+        汽水诊断 · v119
         导出时间 \(Date().ISO8601Format())
 
         \(favoriteReadReport)
@@ -1763,6 +1763,7 @@ final class QishuiClient: ObservableObject {
     /// v87：原生即唯一登录，SessionStore 标记会话一并清
     ///（v86 设置页退出本来也清 .qishui，双清无害）。
     func clearPassportLogin() {
+        UserDefaults.standard.removeObject(forKey: Self.confirmedWebBindingKey)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.passportCookieService,
@@ -3460,8 +3461,8 @@ final class QishuiClient: ObservableObject {
     }
 
     private func matchingNativeCollection(record: QishuiRecord) async throws -> [Song]? {
-        guard !record.uid.isEmpty, let header = nativeHeader,
-              await nativeUserID(cookieHeader: header) == record.uid else { return nil }
+        guard let header = nativeHeader,
+              await acceptsWebAccount(header: header, scanUID: record.uid) else { return nil }
 
         var songs: [Song] = []
         var seenCursors = Set<String>()
@@ -3528,17 +3529,58 @@ final class QishuiClient: ObservableObject {
     ///（与 nativeProfileHit 同深同键，改为回值）。
     /// v90：data 无果再取顶层 my_info 的身份键（本路
     /// /me 档案在 my_info，uid 同源）。
-    private func nativeUserID(cookieHeader: String? = nil) async -> String? {
-        guard let root = try? await nativeGET(
-            path: "/luna/pc/me", cookieOverride: cookieHeader) else { return nil }
-        let data = QishuiJSON.obj(root, "data")
-        if !data.isEmpty,
-           let hit = Self.nativeUserIDHit(in: data, depth: 0) {
-            return hit
+    private static let confirmedWebBindingKey = "juhe.qishui.confirmedWebBinding"
+
+    private func webBinding(header: String, scanUID: String) -> String {
+        let payload = Data((scanUID + "\n" + header).utf8)
+        return SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func acceptsWebAccount(header: String, scanUID: String) async -> Bool {
+        guard !scanUID.isEmpty else { return false }
+        if UserDefaults.standard.string(forKey: Self.confirmedWebBindingKey)
+            == webBinding(header: header, scanUID: scanUID) {
+            return true
         }
-        let myInfo = QishuiJSON.obj(root, "my_info")
-        guard !myInfo.isEmpty else { return nil }
-        return Self.nativeMyInfoIDHit(in: myInfo, depth: 0)
+        return await nativeUserID(cookieHeader: header) == scanUID
+    }
+
+    func webAccountConfirmation(record: QishuiRecord) async throws -> (name: String, binding: String) {
+        guard !record.uid.isEmpty, let header = nativeHeader else {
+            throw QishuiError.server("请先完成汽水扫码登录和官网登录")
+        }
+        let result = await nativeMeCapture(cookieHeader: header)
+        guard result.hasProfile, let nickname = result.nickname, !nickname.isEmpty else {
+            throw QishuiError.server("目前无法读取汽水官网账号，请重新官网登录")
+        }
+        return (nickname, webBinding(header: header, scanUID: record.uid))
+    }
+
+    func confirmWebAccount(binding: String, scanUID: String) -> Bool {
+        guard let header = nativeHeader,
+              binding == webBinding(header: header, scanUID: scanUID) else { return false }
+        UserDefaults.standard.set(binding, forKey: Self.confirmedWebBindingKey)
+        return true
+    }
+
+    private func nativeUserID(cookieHeader: String? = nil) async -> String? {
+        guard let header = cookieHeader ?? nativeHeader else { return nil }
+        for host in Self.nativeReadHosts {
+            guard !Task.isCancelled,
+                  let url = nativeWebURL(host: host, path: "/luna/pc/me"),
+                  let (body, response) = try? await passportRawRequest(
+                    url: url, method: "GET",
+                    headers: Self.nativeWebHeaders(cookieHeader: header, isPost: false)),
+                  (200..<300).contains(response.statusCode),
+                  let root = QishuiJSON.parse(body),
+                  Self.nativeEnvelopeError(root) == 0 else { continue }
+            let data = QishuiJSON.obj(root, "data")
+            for holder in [QishuiJSON.obj(root, "my_info"), QishuiJSON.obj(data, "my_info")] {
+                if let id = Self.nativeMyInfoIDHit(in: holder, depth: 0) { return id }
+            }
+            if let id = Self.nativeUserIDHit(in: data, depth: 0) { return id }
+        }
+        return nil
     }
 
     private static func nativeUserIDHit(
@@ -3612,15 +3654,14 @@ final class QishuiClient: ObservableObject {
         // 口径，不用；摘不到才回落胜者口径。
         let androidHeader = Self.mineradioSessionOnlyHeader(
             fallbackJar: cookie)
-        guard let cookieHeader = androidHeader
-                ?? Self.nativeWinningCookieHeader(
-                    fallbackJar: cookie) else {
+        let winningHeader = Self.nativeWinningCookieHeader(fallbackJar: cookie)
+        let selectedHeader = expectedUID == nil ? (androidHeader ?? winningHeader) : winningHeader
+        guard let cookieHeader = selectedHeader else {
             throw QishuiError.server(
                 "汽水原生登录凭证缺 sessionid")
         }
         if let expectedUID {
-            guard !expectedUID.isEmpty,
-                  await nativeUserID(cookieHeader: cookieHeader) == expectedUID else {
+            guard await acceptsWebAccount(header: cookieHeader, scanUID: expectedUID) else {
                 throw QishuiError.server("汽水网页登录与当前扫码账号无法核对")
             }
         }
@@ -8194,6 +8235,10 @@ extension QishuiClient {
         defer {
             favoriteWriteReport = "\(operation) · 曲目 \(Self.shortHash(trackID))"
                 + " · 网页会话 \(passportCookie == nil ? "无" : "有")"
+                + " · 手动确认 \(nativeHeader.map { header in
+                    UserDefaults.standard.string(forKey: Self.confirmedWebBindingKey)
+                        == webBinding(header: header, scanUID: record.uid)
+                } == true ? "有效" : "无")"
                 + "\n" + outcomes.joined(separator: "\n")
         }
         let action = collected ? 1 : 0
@@ -9268,8 +9313,8 @@ extension QishuiClient {
                 + routes.joined(separator: " / ")
         }
 
-        if !record.uid.isEmpty, let header = nativeHeader,
-           await nativeUserID(cookieHeader: header) == record.uid {
+        if let header = nativeHeader,
+           await acceptsWebAccount(header: header, scanUID: record.uid) {
             do {
                 let url = try await resolvePlayURL(song: song)
                 routes.append("官网成功")

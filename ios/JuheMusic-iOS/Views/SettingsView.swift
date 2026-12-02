@@ -13,6 +13,11 @@ struct SettingsView: View {
     @State private var showQishuiWebLogin = false
     @State private var qishuiLogURL: URL?
     @State private var qishuiLogError = false
+    @State private var qishuiBinding = ""
+    @State private var qishuiWebName = ""
+    @State private var qishuiBindingMessage = ""
+    @State private var showQishuiConfirmation = false
+    @State private var checkingQishuiWebAccount = false
 
     var body: some View {
         NavigationStack {
@@ -20,7 +25,7 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v118")
+                        Text("iOS 版 v119")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
@@ -99,6 +104,13 @@ struct SettingsView: View {
                 Section("汽水收藏") {
                     if SessionStore.shared.isLoggedIn(.qishui) {
                         Button("汽水官网登录") { showQishuiWebLogin = true }
+                        Button("核对并启用官网账号") {
+                            Task { await prepareQishuiConfirmation() }
+                        }
+                        .disabled(checkingQishuiWebAccount)
+                        if !qishuiBindingMessage.isEmpty {
+                            Text(qishuiBindingMessage).font(.caption)
+                        }
                         if qishuiClient.ticketExpired {
                             Button("重新扫码登录汽水") {
                                 loginSource = .qishui
@@ -148,6 +160,20 @@ struct SettingsView: View {
                 updateCacheSize()
             }
             .onAppear { updateCacheSize() }
+            .alert("确认汽水官网账号", isPresented: $showQishuiConfirmation) {
+                Button("确认同一账号") {
+                    if let record = DefaultMusicSourceAPI.qishuiOpenRecord(),
+                       qishuiClient.confirmWebAccount(binding: qishuiBinding, scanUID: record.uid) {
+                        qishuiBindingMessage = "已启用官网账号，请重试播放和收藏"
+                    } else {
+                        qishuiBindingMessage = "账号已变化，请重新核对"
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                let scanName = sessionStore.session(for: .qishui)?.displayName ?? "当前扫码账号"
+                Text("扫码账号：\(scanName)\n官网账号：\(qishuiWebName)\n确认两者是同一个汽水账号后，再启用官网播放及收藏操作。")
+            }
             .sheet(isPresented: $showQishuiWebLogin) {
                 QishuiWebLoginView()
             }
@@ -157,6 +183,22 @@ struct SettingsView: View {
                 QRLoginView(loginService: loginService)
                     .onAppear { loginService.startLogin(source: loginSource) }
             }
+        }
+    }
+
+    @MainActor
+    private func prepareQishuiConfirmation() async {
+        guard let record = DefaultMusicSourceAPI.qishuiOpenRecord() else { return }
+        checkingQishuiWebAccount = true
+        defer { checkingQishuiWebAccount = false }
+        qishuiBindingMessage = ""
+        do {
+            let profile = try await qishuiClient.webAccountConfirmation(record: record)
+            qishuiBinding = profile.binding
+            qishuiWebName = profile.name
+            showQishuiConfirmation = true
+        } catch {
+            qishuiBindingMessage = error.localizedDescription
         }
     }
 
