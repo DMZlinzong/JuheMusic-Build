@@ -49,13 +49,13 @@ struct HomeView: View {
         NavigationStack {
             content
                 .navigationTitle("聚合音乐")
-                .onChange(of: viewModel.keyword) { _, _ in
+                .onChange(of: viewModel.keyword) { _ in
                     viewModel.searchKeywordChanged()
                 }
                 // v21：登录态变化（登录成功/退出）后自动重拉推荐——v20 之前
                 // 只在首页出现与切音源时拉一次，在设置页登录完回到首页，
                 // 每日推荐/我喜欢永远不刷新。
-                .onChange(of: sessionStore.sessions) { _, _ in
+                .onChange(of: sessionStore.sessions) { _ in
                     Task { await viewModel.loadRecommendations() }
                 }
                 // v38（ITEM R4）：收藏态一变（播放页爱心乐观翻转、
@@ -63,7 +63,7 @@ struct HomeView: View {
                 // 区与状态集对齐——首页列表与英雄区计数即时增/删，
                 // 不再等下次全量刷新；load 后的重建与新区自洽、
                 // reconcile 恒为空操作。
-                .onChange(of: favoritesState.songs) { _, newLikes in
+                .onChange(of: favoritesState.songs) { newLikes in
                     viewModel.recommendationsService
                         .reconcileFavorites(withLikes: newLikes)
                 }
@@ -73,7 +73,7 @@ struct HomeView: View {
                 // ① App 从原平台切回前台；② 在聚合内从别的标签切回
                 // 首页。用户在原平台取消收藏后切回来，列表在短阈值
                 // 外自动对齐，不用重启、不用下拉。
-                .onChange(of: scenePhase) { _, phase in
+                .onChange(of: scenePhase) { phase in
                     if phase == .active {
                         Task { await viewModel.revalidateFavorites() }
                     } else {
@@ -83,7 +83,7 @@ struct HomeView: View {
                         Task { await viewModel.stopFavoritesFastPoll() }
                     }
                 }
-                .onChange(of: isActiveTab) { _, active in
+                .onChange(of: isActiveTab) { active in
                     if active {
                         Task { await viewModel.revalidateFavorites() }
                     }
