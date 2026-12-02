@@ -3464,7 +3464,8 @@ final class QishuiClient: ObservableObject {
         path: String, cookieHeader: String, extra: [(String, String)] = [],
         body: [String: Any]? = nil
     ) async throws -> [String: Any] {
-        guard let sessionID = Self.sessionIDValue(fromHeader: cookieHeader),
+        guard let sessionID = Self.cookieValue(in: cookieHeader, name: "sessionid")
+                ?? Self.cookieValue(in: cookieHeader, name: "sessionid_ss"),
               let url = nativePcAppURL(
                 host: Self.nativeWriteHost, path: path,
                 deviceID: passportDeviceID, extra: extra) else {
