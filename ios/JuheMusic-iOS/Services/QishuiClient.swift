@@ -3385,9 +3385,9 @@ final class QishuiClient: ObservableObject {
     /// UA；读主机 api 先、api5-lq 兜底——网络 / 非 2xx /
     /// 不可解析 / 信封非 0 换下一家，全败抛最后一因）。
     private func nativeGET(
-        path: String, extra: [(String, String)] = []
+        path: String, extra: [(String, String)] = [], cookieOverride: String? = nil
     ) async throws -> [String: Any] {
-        guard let cookieHeader = nativeHeader else {
+        guard let cookieHeader = cookieOverride ?? nativeHeader else {
             throw QishuiError.server("汽水原生登录凭证缺 sessionid")
         }
         var lastError: Error = QishuiError.server(
@@ -3478,9 +3478,9 @@ final class QishuiClient: ObservableObject {
     ///（与 nativeProfileHit 同深同键，改为回值）。
     /// v90：data 无果再取顶层 my_info 的身份键（本路
     /// /me 档案在 my_info，uid 同源）。
-    private func nativeUserID() async -> String? {
+    private func nativeUserID(cookieHeader: String? = nil) async -> String? {
         guard let root = try? await nativeGET(
-            path: "/luna/pc/me") else { return nil }
+            path: "/luna/pc/me", cookieOverride: cookieHeader) else { return nil }
         let data = QishuiJSON.obj(root, "data")
         if !data.isEmpty,
            let hit = Self.nativeUserIDHit(in: data, depth: 0) {
@@ -3551,7 +3551,7 @@ final class QishuiClient: ObservableObject {
     /// 取证口径：先写 lastRawPeek 留原话，再抛。摘不
     /// 到 sessionid 按无凭证抛错（调用方记回抛错）。
     func nativeDeleteRequest(
-        id: String, cookie: String
+        id: String, cookie: String, expectedUID: String? = nil
     ) async throws -> [String: Any] {
         // v87：凭证头改胜者口径（nativeWinningCookieHeader，
         // 传入罐只作兜底）——写路与拉取共用同一枚胜者。
@@ -3567,6 +3567,12 @@ final class QishuiClient: ObservableObject {
                     fallbackJar: cookie) else {
             throw QishuiError.server(
                 "汽水原生登录凭证缺 sessionid")
+        }
+        if let expectedUID {
+            guard !expectedUID.isEmpty,
+                  await nativeUserID(cookieHeader: cookieHeader) == expectedUID else {
+                throw QishuiError.server("汽水网页登录与当前扫码账号无法核对")
+            }
         }
         guard let url = nativeWebURL(
             host: Self.nativeWriteHost,
@@ -5218,8 +5224,11 @@ extension QishuiClient {
         let base = QishuiJSON.obj(entity, "base_info")
         var id = QishuiJSON.str(base, "id")
         if id.isEmpty { id = QishuiJSON.str(entity, "id") }
-        let name = QishuiJSON.str(base, "name")
-        guard !name.isEmpty,
+        let name = [
+            QishuiJSON.str(base, "name"), QishuiJSON.str(base, "title"),
+            QishuiJSON.str(entity, "name"), QishuiJSON.str(entity, "title"),
+        ].first { !$0.isEmpty }
+        guard let name,
               id.count >= 1, id.count <= 30,
               id.allSatisfy({ $0.isNumber && $0.isASCII }) else { return nil }
         let related = QishuiJSON.obj(entity, "related_info")
@@ -5566,19 +5575,7 @@ extension QishuiClient {
         // v60（任务二）：create_time 路径探针按轮重置。
         firstEntryCreateTimePaths = ""
         createTimePathHitNote = ""
-        // v73：原生拉首选——有 passport Cookie 先走原生面
-        // /luna/pc/me/collection/mixed，认出 ≥1 首即以原
-        // 生集发布（本轮不再拉开放面）；失败 / 0 首自动
-        // 回落下方开放面全路（行为与 v72 逐字一致）。探
-        // 针段记 nativeFetchProbeSegment，回落路在组装尾
-        // 拼回 lastCollectionProbe。
-        if let cookie = passportCookie, !cookie.isEmpty,
-           let nativeSongs = await nativeLikedSongs(cookie: cookie) {
-            lastCollectionProbe = "探针：\(collectionProbePrefix)"
-                + " \(nativeFetchProbeSegment)"
-                + " 喜欢集 \(nativeSongs.count)（原生面发布）"
-            return nativeSongs
-        }
+        // 收藏读取与写后复查共用当前扫码账号，不使用另一套网页登录的列表。
         let playlists = try await accountPlaylists(record: record)
         // v56：歌单普查——全部歌单的 type / 列表计数 / id 短
         // 哈希入探针。设备实证官方 App 我喜欢 5 首、聚合只读
@@ -5766,7 +5763,9 @@ extension QishuiClient {
                 doubleFetchNote = " 双拉 \(playlistSongs.count)"
                     + "/\(second.count) #\(firstHash)/#\(secondHash)"
                     + (firstHash == secondHash ? " 同" : " 异")
-                if secondHash != firstHash {
+                // 列表计数支持首拉时，保留更完整的一次详情。
+                if second.count >= playlistSongs.count
+                    || Int64(playlistSongs.count) != usedLiked.trackCount {
                     playlistSongs = second
                 }
             } else {
@@ -5880,34 +5879,27 @@ extension QishuiClient {
         var collected: [Song] = []
         var collectedNote = ""
         var variantProbe = ""
-        do {
-            let variantA = try await collectedSongsVariant(
-                record: record, itemTypes: ["track"], scanAll: false
-            )
-            let variantB = try? await collectedSongsVariant(
-                record: record, itemTypes: nil, scanAll: false
-            )
-            let variantC = try? await collectedSongsVariant(
-                record: record, itemTypes: ["track"], scanAll: true
-            )
-            var seenCollected: Set<String> = []
-            for song in variantA.songs + (variantB?.songs ?? [])
-                + (variantC?.songs ?? []) {
-                if seenCollected.insert(song.id).inserted {
-                    collected.append(song)
-                }
+        let variantA = try? await collectedSongsVariant(
+            record: record, itemTypes: ["track"], scanAll: false)
+        let variantB = try? await collectedSongsVariant(
+            record: record, itemTypes: nil, scanAll: true)
+        let variantC = try? await collectedSongsVariant(
+            record: record, itemTypes: ["track"], scanAll: true)
+        var seenCollected: Set<String> = []
+        for variant in [variantA, variantB, variantC].compactMap({ $0 }) {
+            for song in variant.songs where seenCollected.insert(song.id).inserted {
+                collected.append(song)
             }
-            func rawText(_ variant: CollectionVariantResult?) -> String {
-                guard let variant else { return "错" }
-                return String(variant.raw)
-            }
-            variantProbe = " 变体 a\(variantA.raw)"
-                + "/b\(rawText(variantB))/c\(rawText(variantC))"
-            if let total = variantA.totalNum {
-                variantProbe += "（共\(total)）"
-            }
-        } catch {
+        }
+        if variantA == nil, variantB == nil, variantC == nil {
             collectedNote = "（收藏集拉取失败）"
+        }
+        let counts = [variantA, variantB, variantC].map {
+            $0.map { String($0.raw) } ?? "错"
+        }
+        variantProbe = " 变体 " + counts.joined(separator: "/")
+        if let total = variantA?.totalNum {
+            variantProbe += "（共\(total)）"
         }
         // 合并：歌单序在前、收藏集独有曲目按其自身序追加；去重
         // 按 track id，并把条目级 media_id（qishuiMediaID）当同
@@ -6720,7 +6712,9 @@ extension QishuiClient {
             let entries = scanAll
                 ? collectionEntriesAll(from: data)
                 : collectionEntries(from: data).entries
-            if entries.isEmpty, !requireComplete { break }
+            if requireComplete, data.isEmpty {
+                throw QishuiError.server("汽水音乐收藏集返回不完整")
+            }
             raw += entries.count
             for entry in entries {
                 _ = appendTracks(fromCollectionEntry: entry, into: &songs)
@@ -6734,11 +6728,11 @@ extension QishuiClient {
             if next.isEmpty, !mixed.isEmpty {
                 next = QishuiJSON.str(mixed, "next_cursor")
             }
-            if !hasMore, !requireComplete || next.isEmpty {
-                reachedEnd = true
+            if next.isEmpty {
+                reachedEnd = !hasMore
                 break
             }
-            guard !next.isEmpty, next != cursor else { break }
+            guard next != cursor else { break }
             cursor = next
         }
         var seen: Set<String> = []
@@ -6870,6 +6864,7 @@ extension QishuiClient {
         var seenCursors: Set<String> = []
         var rawTotal = 0
         var unpackFailed = 0
+        var unparsedTrackIDs: [String] = []
         playlistSelfCount = nil
         playlistSelfUpdated = nil
         playlistSelfCountDump = ""
@@ -6946,7 +6941,22 @@ extension QishuiClient {
                 playlistDetailKeys = String(keysText.prefix(220))
             }
             var entries = QishuiJSON.arr(data, "media_entities")
-            if entries.isEmpty { entries = QishuiJSON.arr(data, "media_list") }
+            let fallbackEntries = QishuiJSON.arr(data, "media_list")
+            if entries.isEmpty {
+                entries = fallbackEntries
+            } else {
+                let currentIDs = Set(entries.compactMap {
+                    Self.entryTrackEntityID($0) ?? Self.entryMediaID($0)
+                })
+                entries += fallbackEntries.filter {
+                    guard let id = Self.entryTrackEntityID($0) ?? Self.entryMediaID($0)
+                    else { return false }
+                    return !currentIDs.contains(id)
+                }
+            }
+            if requireComplete, data.isEmpty {
+                throw QishuiError.server("汽水音乐喜欢歌单返回不完整")
+            }
             rawTotal += entries.count
             pageCounts.append(entries.count)
             // v66（任务二）：第一页第一条的 id 空间转储（键名
@@ -7023,6 +7033,10 @@ extension QishuiClient {
                         Self.entryTypeTag(entry))
                 } else {
                     unpackFailed += 1
+                    if let id = [Self.entryTrackEntityID(entry), Self.entryMediaID(entry)]
+                        .compactMap({ $0 }).first(where: Self.isValidQishuiTrackID) {
+                        unparsedTrackIDs.append(id)
+                    }
                     // v61（任务三）：未接受条目留键名与疑似
                     // id/标题——被拒原因（嵌套层级/类型不同
                     // /字段缺失）从形状直接判读。
@@ -7058,7 +7072,7 @@ extension QishuiClient {
                 .contains { QishuiJSON.bool(data, $0) }
             lastHasMore = hasMore
             // v63（任务一）：翻页改口径——不再只信 has_more：
-            // 只要响应给了非空新游标就续翻，硬上限 5 页。
+            // 响应给了非空新游标就续翻，直到终止页或安全上限。
             // has 假且无游标仍是正常收尾（停因记 has假、页探
             // 针不加注）；has 假却有游标 = 服务端自相矛盾，
             // 照翻并在逐页段尾留「has假但有页2」的注。
@@ -7068,13 +7082,13 @@ extension QishuiClient {
             }
             if next == cursor { pageStop = "next同"; break }
             if !hasMore { hasFalseButMore = true }
-            if pageCounts.count >= 5, !requireComplete {
+            if pageCounts.count >= 500 {
                 pageStop = "页上限"
                 break
             }
             cursor = next
         }
-        if requireComplete, pageStop != "has假" || unpackFailed > 0 {
+        if requireComplete, pageStop != "has假" {
             throw QishuiError.server("汽水音乐喜欢歌单返回不完整")
         }
         // v54：页级探针收尾（整段 ≤40 字）：页数、每页原始
@@ -7138,44 +7152,32 @@ extension QishuiClient {
         playlistEntryDump = String(entryDump.prefix(300))
         var seen: Set<String> = []
         var result = songs.filter { seen.insert($0.id).inserted }
-        // v52：ID 全集对差补全——ID 集比实拉多时，缺的多半
-        // 是被服务端从条目里剔掉的不可用曲目（ID 还在册）：
-        // 缺失 ID 逐个走既有曲目详情路（trackEntity，
-        // /media/mget/，与本歌单同 signed 路）解析补回，
-        // 追加到歌单结果尾部；补不到只少补、不抛错（上限
-        // 100 发，防 ID 集命名空间对不上时空转）。
-        if playlistTrackIDs.count > result.count {
-            var have: Set<String> = []
-            for song in result {
-                have.insert(song.id)
-                if let mediaID = song.qishuiMediaID {
-                    have.insert(mediaID)
+        // 比较 ID 本身。条目数相等时，仍可能有另一个 ID 缺失。
+        var have = Set(result.flatMap(Self.collectionTrackIDs))
+        var lookedUp = Set<String>()
+        for id in playlistTrackIDs + unparsedTrackIDs {
+            guard !have.contains(id), lookedUp.insert(id).inserted else { continue }
+            if lookedUp.count > 100 { break }
+            for useSignature in [signed, !signed] {
+                guard let entity = try? await trackEntity(
+                    id: id, record: record, signed: useSignature),
+                    var song = Self.songFromCollectionEntry(entity) else { continue }
+                if song.id != id, song.qishuiMediaID == nil {
+                    song.qishuiMediaID = id
                 }
-            }
-            var attempts = 0
-            for id in playlistTrackIDs where !have.contains(id) {
-                if attempts >= 100 { break }
-                attempts += 1
-                // v57：补全改双路——先本歌单同路（signed 与否
-                // 随歌单路），失败换另一路（与取址 v37 双路同
-                // 口径）；单路被拒不再整首放弃，尝试数仍按 ID
-                // 计、100 上限不变。
-                var entity = try? await trackEntity(
-                    id: id, record: record, signed: signed
-                )
-                if entity == nil {
-                    entity = try? await trackEntity(
-                        id: id, record: record, signed: !signed
-                    )
-                }
-                guard let entity else { continue }
-                if let song = Self.songFromCollectionEntry(entity),
-                   !have.contains(song.id) {
-                    have.insert(song.id)
+                let ids = Self.collectionTrackIDs(song)
+                if have.isDisjoint(with: ids) {
                     result.append(song)
                     playlistIDCompleted += 1
                 }
+                have.formUnion(ids)
+                break
             }
+        }
+        if requireComplete,
+           (unpackFailed > unparsedTrackIDs.count
+            || !(playlistTrackIDs + unparsedTrackIDs).allSatisfy(have.contains)) {
+            throw QishuiError.server("汽水音乐喜欢歌单返回不完整")
         }
         return result
     }
@@ -7363,6 +7365,11 @@ extension QishuiClient {
             playlistTrackIDs = best.ids
             playlistTrackIDSource = best.source
         }
+    }
+
+    private static func collectionTrackIDs(_ song: Song) -> [String] {
+        [song.id, song.qishuiMediaID, song.qishuiTrackID]
+            .compactMap { $0 }.filter(isValidQishuiTrackID)
     }
 
     /// v43（ITEM W1）：条目级 media_id（安卓 songFromEntry 兜底序：
@@ -7572,40 +7579,16 @@ extension QishuiClient {
         if !media.isEmpty, let song = song(from: media, wrappers: [entry]) {
             return attachMediaID(song, entry: entry)
         }
-        var entity = QishuiJSON.obj(entry, "track_entity")
-        if entity.isEmpty {
-            entity = QishuiJSON.obj(
-                QishuiJSON.obj(QishuiJSON.obj(entry, "entity"), "media"),
-                "track_entity"
-            )
-        }
-        if entity.isEmpty {
-            entity = QishuiJSON.obj(media, "track_entity")
-        }
-        if !entity.isEmpty {
-            var base = QishuiJSON.obj(entity, "base_info")
-            if QishuiJSON.str(base, "id").isEmpty {
-                // v40（ITEM Q4）：id 兜底补齐安卓 songFromEntry 的完整
-                // 链——base_info.id 空时依次退 media.media_id →
-                // entry.media_id → entry.id（此前只试 media.media_id，
-                // 前两步都空的条目被整首丢弃；注入值仍过 song(from:)
-                // 的数字 1–30 位校验，坏值成不了行）。
-                var mediaID = QishuiJSON.str(media, "media_id")
-                if mediaID.isEmpty { mediaID = QishuiJSON.str(entry, "media_id") }
-                if mediaID.isEmpty { mediaID = QishuiJSON.str(entry, "id") }
-                if !mediaID.isEmpty {
-                    base["id"] = mediaID
-                    var injected = entity
-                    injected["base_info"] = base
-                    if let hit = attachMediaID(
-                        song(from: injected, wrappers: [entry, media]),
-                        entry: entry) {
-                        return hit
-                    }
-                }
-            } else if let hit = attachMediaID(
-                song(from: entity, wrappers: [entry, media]), entry: entry) {
-                return hit
+        var entity = trackEntity(from: entry)
+        var base = QishuiJSON.obj(entity, "base_info")
+        if !isValidQishuiTrackID(QishuiJSON.str(base, "id")),
+           let id = [QishuiJSON.str(entity, "id"), entryMediaID(entry),
+                     QishuiJSON.str(entry, "id")].compactMap({ $0 })
+                .first(where: isValidQishuiTrackID) {
+            base["id"] = id
+            entity["base_info"] = base
+            if let song = song(from: entity, wrappers: [entry, media]) {
+                return attachMediaID(song, entry: entry)
             }
         }
         // v81 最后一试：裸 entity 本身带 base_info 的形状
@@ -8314,7 +8297,7 @@ extension QishuiClient {
             kinds.append(kind)
             do {
                 let data = try await nativeDeleteRequest(
-                    id: id, cookie: cookie)
+                    id: id, cookie: cookie, expectedUID: record.uid)
                 summaries.append(Self.collectResponseSummary(data))
                 if let echo = Self.collectEcho(data) {
                     lastEcho = echo
@@ -8373,48 +8356,16 @@ extension QishuiClient {
         }
         do {
             if collected {
-                // v73：原生加 = 收藏第一发（有 passport
-                // Cookie 才发）：原生面 POST /luna/pc/me/
-                // collection/media（scene+media，照 ly
-                // likeTrack），记账口径与 sendNativeDelete
-                // 同组（kinds/summaries/lastEcho/sentIDs）。
-                // 回包 err 为无 / 0 即按受理收工——成败由
-                // 后续复查对账定（复查拉取同为原生优先，
-                // 与开放面同轨）；抛错或 err≠0 → 回落下方
-                // 开放面 add 原路（单发 track id、type=
-                // track，与 v72 逐字一致）。
-                if let cookie = passportCookie, !cookie.isEmpty {
-                    let nativeID = entityIDValue ?? trackID
-                    var nativeAccepted = false
-                    do {
-                        let data = try await nativeAddRequest(
-                            id: nativeID, cookie: cookie)
-                        summaries.append(
-                            Self.collectResponseSummary(data))
-                        if let echo = Self.collectEcho(data) {
-                            lastEcho = echo
-                        }
-                        let err = Self.collectErrText(data)
-                        if err == "无" || err == "0" {
-                            kinds.append("原生加")
-                            sentIDs.insert(nativeID)
-                            shotNotes.append("原生加[回\(err)]")
-                            nativeAccepted = true
-                        } else {
-                            shotNotes.append(
-                                "原生加[回\(err) 回落开放面]")
-                        }
-                    } catch {
-                        shotNotes.append("原生加[回抛错 回落开放面]")
-                    }
-                    if nativeAccepted {
+                _ = try await sendOne(id: entityIDValue ?? trackID, kind: "收藏")
+                for _ in 0..<2 {
+                    try await Task.sleep(nanoseconds: 1_200_000_000)
+                    if await collectionMembership(ids: knownIDs, record: record) == true {
+                        shotNotes.append("复查 已收藏")
                         lastUncollectProbe = probeText()
                         return
                     }
                 }
-                _ = try await sendOne(id: trackID, kind: "track")
-                lastUncollectProbe = probeText()
-                return
+                throw QishuiError.server("汽水音乐尚未确认收藏，请刷新后核对")
             }
             // v67（任务四）：mget 只读探针——开打前用
             // media_id 查一次目标歌实体，记首实体 id 尾 +
@@ -8465,7 +8416,8 @@ extension QishuiClient {
             // /media/delete/、第 4 发现行 action=0 兜底；
             // 任一发复查变即停，判据：回 HTML=不存在、回
             // JSON=进入业务层（原话取证见 relayShotV5）。
-            let likedID = lastLikedPlaylistID
+            let likedID = (try? await accountPlaylists(record: record))
+                .flatMap { Self.pickLikedPlaylist(from: $0)?.id } ?? ""
             playlistNote = likedID.isEmpty
                 ? "单id无"
                 : "单尾\(likedID.suffix(6))"
@@ -8614,39 +8566,61 @@ extension QishuiClient {
         return text + "]"
     }
 
-    /// 用签名请求核对喜欢歌单与收藏集，两个来源均确认不存在才算成功。
     private func verifyUncollectGone(
-        ids: Set<String>,
-        record: QishuiRecord
+        ids: Set<String>, record: QishuiRecord
     ) async -> String {
+        switch await collectionMembership(ids: ids, record: record) {
+        case true?: return "复查 未变"
+        case false?: return "复查 已变"
+        case nil: return "复查 未知"
+        }
+    }
+
+    /// 使用与首页相同的账号和收藏来源核对。只有完整读取后才能确认歌曲不存在。
+    private func collectionMembership(
+        ids: Set<String>, record: QishuiRecord
+    ) async -> Bool? {
         func containsTarget(_ songs: [Song]) -> Bool {
-            songs.contains { song in
-                [song.id, song.qishuiMediaID, song.qishuiTrackID]
-                    .compactMap { $0 }.contains { ids.contains($0) }
+            songs.contains { !ids.isDisjoint(with: Self.collectionTrackIDs($0)) }
+        }
+
+        return await DefaultMusicSourceAPI.$bypassResponseCache.withValue(true) {
+            await DefaultMusicSourceAPI.$bustServerCache.withValue(true) {
+                var complete = true
+                if let playlists = try? await accountPlaylists(record: record),
+                   let liked = Self.pickLikedPlaylist(from: playlists) {
+                    let candidates = [liked] + playlists.filter {
+                        $0.id != liked.id && ($0.type == 1 || $0.type == 4)
+                    }
+                    for playlist in candidates {
+                        guard !Task.isCancelled else { return nil }
+                        do {
+                            let songs = try await likedPlaylistSongs(
+                                playlistID: playlist.id, ownerID: playlist.ownerID,
+                                record: record, signed: true, requireComplete: true)
+                            if containsTarget(songs) { return true }
+                        } catch {
+                            complete = false
+                        }
+                    }
+                } else {
+                    complete = false
+                }
+                let itemTypes: [[String]?] = [["track"], nil]
+                for types in itemTypes {
+                    guard !Task.isCancelled else { return nil }
+                    do {
+                        let collection = try await collectedSongsVariant(
+                            record: record, itemTypes: types,
+                            scanAll: true, requireComplete: true)
+                        if containsTarget(collection.songs) { return true }
+                    } catch {
+                        complete = false
+                    }
+                }
+                return complete ? false : nil
             }
         }
-        return await DefaultMusicSourceAPI.$bypassResponseCache
-            .withValue(true) {
-                do {
-                    try Task.checkCancellation()
-                    let playlists = try await accountPlaylists(record: record)
-                    guard let liked = Self.pickLikedPlaylist(from: playlists)
-                    else { return "复查 未知" }
-                    lastLikedPlaylistID = liked.id
-                    let playlistSongs = try await likedPlaylistSongs(
-                        playlistID: liked.id, ownerID: liked.ownerID,
-                        record: record, signed: true, requireComplete: true)
-                    if containsTarget(playlistSongs) { return "复查 未变" }
-
-                    let collection = try await collectedSongsVariant(
-                        record: record, itemTypes: ["track"], scanAll: true,
-                        requireComplete: true)
-                    return containsTarget(collection.songs)
-                        ? "复查 未变" : "复查 已变"
-                } catch {
-                    return "复查 未知"
-                }
-            }
     }
 
     /// 安卓 setSongCollection 的 id 硬校验同款：1–30 位纯数字。
