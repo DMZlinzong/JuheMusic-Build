@@ -1,8 +1,9 @@
 import SwiftUI
 import WebKit
 
-/// v77：汽水网页登录——内嵌汽水官网（v111 起
-/// www.qishui.com，此前为抖音系 music.douyin.com），
+/// v77：汽水网页登录——内嵌汽水官网（music.douyin.com；
+/// v111 曾试换 www.qishui.com，设备实证只有 App 下载页
+/// 无登录，v112 改回，见 V112-NOTES），
 /// 用户在网页里用官方自己的流程
 /// （验证码 / 密码 / 抖音扫码）完成登录；本页只做一件事：
 /// 从 WKWebView 的 httpCookieStore 里读登录结果 cookie，
@@ -216,6 +217,12 @@ struct QishuiWebLoginView: View {
         // v111：同拍 census 一并传入，探针行带分域在场
         // 表（见 V111-NOTES）。
         QishuiClient.saveWebFullJar(cookies, census: census)
+        // v112：同拍把候选表（带域名）另存
+        // `qishui.web.sessionCandidates`——网页通道
+        // 「裸发」（只带一枚 sessionid，见 V112-
+        // NOTES）的候选来源；扁平整罐分不清哪枚落
+        // 哪个域，裸发摘值必须靠这张带域名的表。
+        QishuiClient.saveWebSessionCandidates(candidates)
         validating = false
         refreshDiag()
         if harvestMode {
@@ -878,13 +885,15 @@ private struct QishuiWebView: UIViewRepresentable {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
             "AppleWebKit/605.1.15 (KHTML, like Gecko) " +
             "Version/17.4 Safari/605.1.15"
-        // v111：初始页换 www.qishui.com（汽水消费者网页
-        // 播放器）——v110 设备实证 music.douyin.com 合作
-        // 平台的会话 cookie 落在 .douyin.com 域，WKWebView
-        // fetch 按域名规则不发给 qishui.com 主机，收藏通
-        // 道根本收不到；换到 qishui.com 本域登录，会话
-        // cookie 直接落对域（见 V111-NOTES）。
-        if let url = URL(string: "https://www.qishui.com/") {
+        // v112：初始页改回 music.douyin.com——v111 换
+        // www.qishui.com 设备实证只有 App 下载落地页、
+        // 根本没有登录（用户 12:19「只有下载页 没有
+        // 登陆页」）；Mineradio 的网页收割面本来就是
+        // music.douyin.com（取证报告 §3.1 路线 1），
+        // 其会话落 .douyin.com 域的问题由通道「裸发」
+        // 解（把 sessionid 一枚以 .qishui.com 域写仓
+        // 发射，见 V112-NOTES），不靠换登录页。
+        if let url = URL(string: "https://music.douyin.com/") {
             webView.load(URLRequest(url: url))
         }
         store.webView = webView
