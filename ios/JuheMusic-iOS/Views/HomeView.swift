@@ -203,6 +203,7 @@ struct HomeView: View {
     /// 列内独立纵向滚动（本区给定高度，嵌在首页外层滚动里）；每列
     /// 恒渲染：有结果显结果、无结果显空、失败显原因小字、未开始显
     /// 搜索中，绝不整组消失。
+    /// v113（V99-SPEC 1）：四列改两排两列（见下方网格注）。
     private var searchResultsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -220,13 +221,26 @@ struct HomeView: View {
                 .foregroundStyle(Color.accentColor)
                 .disabled(viewModel.totalSearchCount == 0)
             }
-            HStack(alignment: .top, spacing: 10) {
-                ForEach(HomeViewModel.searchSourceOrder, id: \.self) { source in
-                    searchGroupColumn(source)
+            // v113（V99-SPEC 1）：两排两列——一格一个平台
+            // （网易/QQ 一排、汽水/酷狗一排，顺序同
+            // searchSourceOrder）；总高与 v112 四列同额，
+            // 两排均分，每格内独立滚动。
+            VStack(spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
+                    searchGroupColumn(.netease)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    searchGroupColumn(.qq)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(height: searchRowHeight)
+                HStack(alignment: .top, spacing: 10) {
+                    searchGroupColumn(.qishui)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    searchGroupColumn(.kugou)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(height: searchRowHeight)
             }
-            .frame(height: searchColumnsHeight)
             if !viewModel.isSearching, viewModel.totalSearchCount == 0,
                !viewModel.hasSearchError {
                 Text("没有找到相关歌曲")
@@ -237,17 +251,30 @@ struct HomeView: View {
         }
     }
 
-    /// 三列滚动区高度：屏幕高约六成，夹在 360–560 之间——搜索框、
+    /// 搜索区总高：屏幕高约六成，夹在 360–560 之间——搜索框、
     /// 区头、迷你卡与标签栏之外尽量多给结果区，小屏也不溢出。
     private var searchColumnsHeight: CGFloat {
         min(560, max(360, UIScreen.main.bounds.height * 0.58))
     }
 
-    /// 搜索分组一列：组头（平台名 + 播放本列）+ 状态（加载/失败/
-    /// 无结果）或列内独立滚动的歌曲列。点行以本组为队列、从该首开始播。
+    /// v113：两排均分总高（扣掉排间距 10）。
+    private var searchRowHeight: CGFloat {
+        (searchColumnsHeight - 10) / 2
+    }
+
+    /// 搜索分组一格：组头（平台名 + 播放本列 + 展开/收起）+ 状态
+    /// （加载/失败/无结果）或格内独立滚动的歌曲列。点行以本格
+    /// 当前可见列表为队列、从该首开始播。
+    /// v113（V99-SPEC 1）：收起只显示前 20 首；展开显示全部
+    /// 已拉结果（首次展开触发 searchAll 翻页拉全量，在途显
+    /// 转圈、失败显小字保留前 20 首）。展开按钮只在可能有
+    /// 更多时出现（首面满 20 首或已拉过全量）。
     private func searchGroupColumn(_ source: MusicSource) -> some View {
         let state = viewModel.searchGroups[source]
         let songs = state?.songs ?? []
+        let expanded = state?.expanded == true
+        let displayed = expanded ? songs : Array(songs.prefix(20))
+        let canExpand = songs.count >= 20 || state?.loadedAll == true
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 4) {
                 Text(source.displayName)
@@ -265,6 +292,30 @@ struct HomeView: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(Color.accentColor)
                 .disabled(songs.isEmpty)
+                if state?.isLoadingAll == true {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else if canExpand {
+                    Button {
+                        viewModel.toggleSearchExpand(source)
+                    } label: {
+                        Label(
+                            expanded ? "收起" : "展开",
+                            systemImage: expanded
+                                ? "chevron.up" : "chevron.down"
+                        )
+                        .font(.caption2)
+                        .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.accentColor)
+                }
+            }
+            if let expandError = state?.expandErrorText {
+                Text("展开失败：\(expandError)")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if state == nil || state?.isLoading == true {
                 HStack(spacing: 6) {
@@ -289,7 +340,7 @@ struct HomeView: View {
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(songs) { song in
+                        ForEach(displayed) { song in
                             SearchSongColumnRow(
                                 song: song,
                                 isPlaying: playback.currentSong == song,
@@ -297,7 +348,7 @@ struct HomeView: View {
                             ) {
                                 Task {
                                     await viewModel.playSearchResult(
-                                        song, in: songs, playback: playback
+                                        song, in: displayed, playback: playback
                                     )
                                 }
                             }
