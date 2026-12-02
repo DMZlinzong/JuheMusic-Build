@@ -929,8 +929,16 @@ struct QishuiAuthV6LoginView: View {
                         // v109：网页登录（备用）——打开
                         // 官方网页登录页现登现收整罐
                         //（实验路，见 V109-NOTES）。
+                        // v110：先清仓再开页——持久仓里的
+                        // 旧网页会话会让页面进页即验证自关
+                        //（见 V110-NOTES）；清完才置呈现
+                        // 标志，页面以未登录态打开。
                         Button("网页登录（备用）") {
-                            showWebLoginFallback = true
+                            Task {
+                                await Self
+                                    .clearWebLoginCookies()
+                                showWebLoginFallback = true
+                            }
                         }
                         .font(.caption)
                     }
@@ -938,7 +946,9 @@ struct QishuiAuthV6LoginView: View {
                 }
             }
             .sheet(isPresented: $showWebLoginFallback) {
-                QishuiWebLoginView()
+                // v110：收割模式打开（不自关，见
+                // V110-NOTES）。
+                QishuiWebLoginView(harvestMode: true)
             }
             .navigationTitle("汽水扫码登录")
             .toolbar {
@@ -972,6 +982,37 @@ struct QishuiAuthV6LoginView: View {
         statusText = "正在启动汽水签名器…"
         syncPollProbe()
         flowTask = Task { await runFlow() }
+    }
+
+    /// v110：打开备用网页登录前清仓——WKWebsiteDataStore
+    /// .default() 持久仓里留着的旧网页会话 cookie 会让
+    /// QishuiWebLoginView 进页 2.5 秒自动 check 检出
+    /// 会话键、被 /me 口径认过后自关，新鲜登录根本没机
+    /// 会发生（见 V110-NOTES）。只清 douyin.com /
+    /// qishui.com 两系域（与收割口径同域），其余域一律
+    /// 不动（网易 / QQ 的网页登录态在别的域上）。逐枚
+    /// delete 全 await 完，调用方才置呈现标志。
+    private static func clearWebLoginCookies() async {
+        let cookieStore = WKWebsiteDataStore.default()
+            .httpCookieStore
+        let all: [HTTPCookie] =
+            await withCheckedContinuation { continuation in
+                cookieStore.getAllCookies {
+                    continuation.resume(returning: $0)
+                }
+            }
+        for cookie in all
+        where cookie.domain.contains("douyin.com")
+            || cookie.domain.contains("qishui.com") {
+            await withCheckedContinuation {
+                (continuation: CheckedContinuation<
+                    Void, Never
+                >) in
+                cookieStore.delete(cookie) {
+                    continuation.resume()
+                }
+            }
+        }
     }
 
     /// v108：取消类错误一律良性——CancellationError
