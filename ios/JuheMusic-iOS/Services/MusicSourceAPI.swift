@@ -888,8 +888,9 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             for song in page where seen.insert(song.id).inserted {
                 collected.append(song)
             }
-            let total = ((json["result"] as? [String: Any])?
-                ["songCount"] as? Int) ?? rawCount
+            let resultDict = json["result"] as? [String: Any]
+            let total = (resultDict?["songCount"] as? Int)
+                ?? rawCount
             if page.count < pageSize || rawCount >= total { break }
             offset += pageSize
         }
