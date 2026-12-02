@@ -316,15 +316,27 @@ final class QishuiWebViewStore: ObservableObject {
     private(set) var fitConverged = false
     private var fitInFlight = false
     private var lastFitLine = "fit:未量"
-    /// v93：上次对标题调 scrollIntoView 的时刻（节流
-    /// ≥1 秒一发，见 fitZoomMeasured 的居中步）。
-    private var lastTitleCenterAt: Date?
+    /// v113：视口宽路线状态——fitMetaWide 当前 meta 已
+    /// 被改成内容宽（fitMetaWidth 为写入值，0=未写）；
+    /// fitBoxCenterStreak 盒子中差 ≤8 的连续拍数
+    /// （≥2 判收敛，见 fitZoomMeasured）。
+    private var fitMetaWide = false
+    private var fitMetaWidth = 0
+    private var fitBoxCenterStreak = 0
 
     /// v75 JS 其一（单一来源，Coordinator 与本类共用）：
     /// 改写 viewport——该站写死 maximum-scale=1、
     /// user-scalable=no 禁缩放，桌面宽版式下右上角
     /// 「登录/注册」溢出屏幕点不到；改后允许捏合缩放。
     static let viewportFixJS = #"(function(){var m=document.querySelector('meta[name="viewport"]');if(!m){m=document.createElement('meta');m.setAttribute('name','viewport');document.head.appendChild(m);}m.setAttribute('content','width=device-width, initial-scale=1, minimum-scale=0.25, maximum-scale=5, user-scalable=yes');return 'ok';})()"#
+
+    /// v113：视口宽路线——弹窗在场时把 meta 的 width
+    /// 改成实测内容宽：不写 initial-scale，让 WebKit
+    /// 按视口宽自算初始缩放把整页贴合，fixed 弹窗随
+    /// 之按构造居中于屏幕；还原走 viewportFixJS。
+    static func viewportWideJS(width: Int) -> String {
+        "(function(){var m=document.querySelector('meta[name=\"viewport\"]');if(!m){m=document.createElement('meta');m.setAttribute('name','viewport');document.head.appendChild(m);}m.setAttribute('content','width=\(width), minimum-scale=0.25, maximum-scale=5, user-scalable=yes');return 'ok';})()"
+    }
 
     /// v75 JS 其二（单一来源）：点开登录弹窗。先判已开
     /// （页面上已有可见的「获取验证码 / 验证码登录」=
@@ -503,6 +515,11 @@ final class QishuiWebViewStore: ObservableObject {
     /// visualViewport.width/2 回传（tdelta），Swift
     /// 只取数判门；fit 行 vvS 换 vvW（visualViewport
     /// .width 整数，pz0.34 时应约 1300）。
+    /// v113：居中定版换轨（V98-FIT-ANALYSIS）——量测
+    /// 改弹窗盒子、居中改视口宽路线（弹窗在场写 meta
+    /// width=实测 CW，fixed 弹窗按构造居中），
+    /// scrollIntoView/码锚缩放退役，详见
+    /// fitZoomMeasured 的 v113 注。
     private func fitZoomMeasured(
         webView: WKWebView
     ) async -> String {
@@ -513,6 +530,7 @@ final class QishuiWebViewStore: ObservableObject {
           var all=document.querySelectorAll('div,span,a,button,input');
           for(var i=0;i<all.length;i++){var t=all[i].innerText||all[i].value||'';if(vis(all[i])&&(t.indexOf('获取验证码')>=0||t.indexOf('验证码登录')>=0||t.indexOf('登录汽水音乐合作平台')>=0)){marker=true;break;}}
           var card=null;
+          var cardNode=null;
           if(marker){
             var media=document.querySelectorAll('canvas,img');
             for(var j=0;j<media.length&&!card;j++){
@@ -527,7 +545,7 @@ final class QishuiWebViewStore: ObservableObject {
                 node=node.parentElement;
                 if(!node){break;}
                 var ow=node.offsetWidth||0;
-                if(ow>=600&&ow<=1400){var cr=node.getBoundingClientRect();card={l:cr.left,t:cr.top,w:cr.width};break;}
+                if(ow>=600&&ow<=1400){var cr=node.getBoundingClientRect();card={l:cr.left,t:cr.top,w:cr.width};cardNode=node;break;}
               }
             }
           }
@@ -545,10 +563,29 @@ final class QishuiWebViewStore: ObservableObject {
             }
             if(tBest){var tr=tBest.getBoundingClientRect();titleRaw=tr;title={l:Math.round(tr.left),t:Math.round(tr.top),w:Math.round(tr.width),h:Math.round(tr.height)};}
           }
+          var box=null;
+          var boxRaw=null;
+          if(marker){
+            var bn=tBest||null;
+            for(var bl=0;bl<10&&bn;bl++){
+              bn=bn.parentElement;
+              if(!bn){break;}
+              var bow=bn.offsetWidth||0,boh=bn.offsetHeight||0;
+              if(bow>=500&&bow<=1400&&boh>=300){var br2=bn.getBoundingClientRect();boxRaw=br2;box={l:Math.round(br2.left),t:Math.round(br2.top),w:Math.round(br2.width),h:Math.round(br2.height)};break;}
+            }
+            if(!box&&cardNode){
+              var cn=cardNode;
+              for(var cl=0;cl<10&&cn;cl++){
+                var cow=cn.offsetWidth||0,coh=cn.offsetHeight||0;
+                if(cow>=500&&cow<=1400&&coh>=300){var cr2=cn.getBoundingClientRect();boxRaw=cr2;box={l:Math.round(cr2.left),t:Math.round(cr2.top),w:Math.round(cr2.width),h:Math.round(cr2.height)};break;}
+                cn=cn.parentElement;
+              }
+            }
+          }
           var cw=Math.max(
             document.documentElement ? (document.documentElement.scrollWidth || 0) : 0,
             document.body ? (document.body.scrollWidth || 0) : 0);
-          return JSON.stringify({cardL:card?card.l:null, cardT:card?card.t:null, cardW:card?card.w:null, marker:marker, title:title, sx:Math.round(window.scrollX||0), vvw:(window.visualViewport?Math.round(window.visualViewport.width):null), tdelta:(titleRaw&&window.visualViewport)?Math.round(titleRaw.left+titleRaw.width/2-window.visualViewport.width/2):null, cw:cw, iw:window.innerWidth});
+          return JSON.stringify({cardL:card?card.l:null, cardT:card?card.t:null, cardW:card?card.w:null, marker:marker, title:title, box:box, bdelta:(boxRaw&&window.visualViewport)?Math.round(boxRaw.left+boxRaw.width/2-window.visualViewport.width/2):null, sx:Math.round(window.scrollX||0), vvw:(window.visualViewport?Math.round(window.visualViewport.width):null), cw:cw, iw:window.innerWidth});
         })()
         """
         let raw = await evaluateJS(js)
@@ -561,144 +598,86 @@ final class QishuiWebViewStore: ObservableObject {
         let cw = obj["cw"] as? CGFloat ?? 0
         let iw = obj["iw"] as? CGFloat
             ?? webView.bounds.width
-        // v93：弹窗标题原始量值 + scrollIntoView 居中——
-        // v92 的手算挪位（rect 中心差 / 缩放 → 修
-        // contentOffset.x）真机自报已居中而卡片仍钉左
-        // 缘，量值与视觉对不上，整套废除。这里只做两
-        // 件可核的事：① 把标题 rect（客户端坐标整数）
-        // / scrollX / visualViewport.scale / 同口径横
-        // 向中差原样缀进 fit 行，下轮定因靠原值，不再
-        // 自报「已居中」；② 横向中差 >14pt、本拍没动
-        // 过视图（缩放/挪卡由调用点以 viewMoved 告知）、
-        // 距上次调用 ≥1 秒时，对标题元素发一次
-        // scrollIntoView，让 WebKit 滚动机把它带到视
-        // 口正中，收敛靠下拍复量同口径中差 ≤14 停手。
-        // v94：中差改认 JS 同空间回传的 tdelta、
-        // fit 行 vvS 换 vvW（见 titleDelta 处注）。
-        let titleObj = obj["title"] as? [String: Any]
-        let titleL = titleObj?["l"] as? Int
-        let titleT = titleObj?["t"] as? Int
-        let titleW = titleObj?["w"] as? Int
-        let titleH = titleObj?["h"] as? Int
-        // v94：中差只认 JS 回传的 tdelta——v93 在
-        // Swift 侧拿客户端坐标的 rect 中心减点口径的
-        // iw/2，两套坐标空间混算：设备实证 rect 中心
-        // 221 恰撞点中心 221，中差假报 0、弹窗明明
-        // 偏左 ~146pt 而 scrollIntoView 永不触发。
-        // tdelta 已在 JS 内以 visualViewport.width
-        // 同空间（rect 同为视觉视口 CSS 像素）算完
-        // 回传，这里只取数，Swift 不再自算。
-        let titleDelta: CGFloat? =
-            (obj["tdelta"] as? Int).map { CGFloat($0) }
-        var titleSuffix = ""
-        if let titleL, let titleT, let titleW, let titleH {
-            let sx = obj["sx"] as? Int ?? 0
-            titleSuffix = " 题[\(titleL) \(titleT)"
-                + " \(titleW) \(titleH)] sx\(sx)"
-            if let vvw = obj["vvw"] as? Int {
-                titleSuffix += " vvW\(vvw)"
-            }
-            if let delta = titleDelta {
-                titleSuffix += " 中差\(Int(delta))"
+        // v113（居中定版，V98-FIT-ANALYSIS）：量测改弹窗
+        // 盒子、居中改视口宽路线——v94 的中差量的是标题
+        // 条在 442 布局视口内的中心，与屏幕渲染（1280
+        // 文档 × pageZoom）不在一个变换里，中差恒 0 而
+        // 弹窗实偏左 ≈145pt；fixed 弹窗不随文档滚动，
+        // 滚动/挪位居中几何无解（分析 (2)(3)）。本版：
+        // ① 量测自标题元素或码锚向上爬弹窗盒子（第一个
+        // offsetWidth∈[500,1400] 且 offsetHeight≥300 的
+        // 祖先），盒 rect 与盒中差（JS 内以
+        // visualViewport.width 同空间算，bdelta）进 fit
+        // 行，H<300 的量值不入判定（JS 量测门已滤）；
+        // ② 弹窗在场时把 viewport meta 的 width 改为
+        // 实测 CW（钳 1000–1400），布局视口与文档同宽，
+        // fixed 弹窗按构造居中；在场期间 pageZoom 只读
+        // 不写（写 meta 同拍把自家旧 pageZoom 复位
+        // 1.0，缩放交给视口自带初始缩放，不叠两套变换）；
+        // ③ 收敛判据 = |盒中差| ≤8 连续 2 拍；关弹窗
+        // 迁移（连续 2 拍不在场）时 meta 还原
+        // device-width 并走既有复位（见下方迁移支）。
+        // scrollIntoView 居中步与码锚缩放整套退役。
+        let boxObj = obj["box"] as? [String: Any]
+        let boxDelta: CGFloat? =
+            (obj["bdelta"] as? Int).map { CGFloat($0) }
+        var boxSuffix = ""
+        if let boxObj,
+           let boxL = boxObj["l"] as? Int,
+           let boxT = boxObj["t"] as? Int,
+           let boxW = boxObj["w"] as? Int,
+           let boxH = boxObj["h"] as? Int {
+            boxSuffix = " 盒[\(boxL) \(boxT) \(boxW) \(boxH)]"
+            if let delta = boxDelta {
+                boxSuffix += " 中差\(Int(delta))"
             }
         }
-        func centerTitleIfNeeded(viewMoved: Bool) async {
-            guard let delta = titleDelta, abs(delta) > 14,
-                  !viewMoved else { return }
-            if let last = self.lastTitleCenterAt,
-               Date().timeIntervalSince(last) < 1 { return }
-            self.lastTitleCenterAt = Date()
-            _ = await self.evaluateJS(
-                Self.titleScrollIntoViewJS)
-        }
-        // v91：码锚贴合（弹窗在场且卡片量到）——v80 老
-        // 公式：目标只按卡宽算、卡左缘拉回屏左；缩放差
-        // ≤0.02 且左缘偏离 ≤6pt 判「已合」停手。
-        if marker,
-           let cardW = obj["cardW"] as? CGFloat, cardW > 0,
-           let cardL = obj["cardL"] as? CGFloat,
-           let cardT = obj["cardT"] as? CGFloat {
-            fitDialogSeen = true
-            fitAbsentStreak = 0
-            fitDashboardRestored = false
-            let target = min(1, max(0.20,
-                pz0 * webView.bounds.width / cardW))
-            let applied = abs(pz0 - target) > 0.02
-            let needNudge = abs(cardL) > 6
-            // v93：居中未收敛（标题中差 >14）不算合——
-            // 快拍继续跟进 scrollIntoView（只作收敛门，
-            // 不再拿它算任何位移）。
-            let needCenter = titleDelta
-                .map { abs($0) > 14 } ?? false
-            if !applied && !needNudge && !needCenter {
-                fitConverged = true
-                return "fit:码锚 W\(Int(cardW)) L\(Int(cardL))"
-                    + " T\(Int(cardT))"
-                    + " pz\(Self.zoomText(pz0))"
-                    + " 目标\(Self.zoomText(target))"
-                    + " 已合"
-                    + " 源码锚 CW\(Int(cw)) IW\(Int(iw))"
-                    + titleSuffix
-            }
-            fitConverged = false
-            if applied {
-                webView.pageZoom = target
-            }
-            var nudged = false
-            if needNudge {
-                webView.scrollView.contentOffset.x += cardL
-                nudged = true
-            }
-            // 本拍动过缩放/卡位时不发 scrollIntoView（防
-            // 两套位移同拍打架），下一拍再居中。
-            await centerTitleIfNeeded(
-                viewMoved: applied || nudged)
-            return "fit:码锚 W\(Int(cardW)) L\(Int(cardL))"
-                + " T\(Int(cardT))"
-                + " pz\(Self.zoomText(pz0))→\(Self.zoomText(webView.pageZoom))"
-                + " 目标\(Self.zoomText(target))"
-                + (applied ? " 已应用" : " 差门跳过")
-                + (nudged ? " 挪位" : "")
-                + " 源码锚 CW\(Int(cw)) IW\(Int(iw))"
-                + titleSuffix
+        if let vvw = obj["vvw"] as? Int {
+            boxSuffix += " vvW\(vvw)"
         }
         // v89：CW 可信门——根文档滚动宽正常应在数千以
         // 内且大于可视宽；越界（>3000）或不大于 IW 都说明
-        // 量到的不是版面宽，兜底不许据此缩放（v88 的
-        // 21705 缩略图事故防线），fit 行记「CW不可信」带原值。
+        // 量到的不是版面宽，不许据此写 meta（v88 的
+        // 21705 缩略图事故防线），fit 行记「CW不可信」带
+        // 原值。注意 meta 已宽时 IW≈CW、本门恒假——只挡
+        // 首写，已写状态靠 fitMetaWide 维持，不受本门影响。
         let cwSane = cw <= 3000 && cw > iw
-        // v91：弹窗在场但码锚没量到（验证码页签无码 /
-        // 码未渲染完）——在场先记下（关弹窗迁移据此判），
-        // 退 v89 整页兜底贴合；CW 不可信则本拍不动、等
-        // 码锚下一拍命中。
         if marker {
             fitDialogSeen = true
             fitAbsentStreak = 0
             fitDashboardRestored = false
-            fitConverged = false
-            if cwSane, cw > iw * 1.02, iw > 0 {
-                let target = min(1, max(0.20, iw / cw))
-                let applied = abs(pz0 - target) > 0.02
-                if applied {
-                    webView.pageZoom = target
+            var wroteMeta = false
+            if cwSane {
+                let targetWidth = Int(min(1400, max(1000, cw)))
+                if !fitMetaWide || fitMetaWidth != targetWidth {
+                    _ = await evaluateJS(
+                        Self.viewportWideJS(width: targetWidth))
+                    if webView.pageZoom != 1 {
+                        webView.pageZoom = 1
+                    }
+                    fitMetaWide = true
+                    fitMetaWidth = targetWidth
+                    wroteMeta = true
                 }
-                // 本拍改了缩放就不发 scrollIntoView，
-                // 下一拍再居中（v93 居中步，兜底同样走）。
-                await centerTitleIfNeeded(viewMoved: applied)
-                return "fit:弹窗在·码未锚·兜底"
-                    + " CW\(Int(cw)) IW\(Int(iw))"
-                    + " pz\(Self.zoomText(pz0))→\(Self.zoomText(webView.pageZoom))"
-                    + " 目标\(Self.zoomText(target))"
-                    + (applied ? " 已应用" : " 差门跳过")
-                    + " 源兜底"
-                    + titleSuffix
             }
-            await centerTitleIfNeeded(viewMoved: false)
-            return "fit:弹窗在·码未锚 pz\(Self.zoomText(pz0))"
+            if boxObj != nil, let delta = boxDelta {
+                if abs(delta) <= 8 {
+                    fitBoxCenterStreak += 1
+                } else {
+                    fitBoxCenterStreak = 0
+                }
+            } else {
+                fitBoxCenterStreak = 0
+            }
+            fitConverged = fitBoxCenterStreak >= 2
+            return "fit:弹窗在"
+                + boxSuffix
                 + " CW\(Int(cw)) IW\(Int(iw))"
-                + (cwSane ? "" : " CW不可信")
-                + " 源无"
-                + titleSuffix
+                + " meta\(fitMetaWide ? "\(fitMetaWidth)" : "设备宽")"
+                + " pz\(Self.zoomText(pz0))"
+                + (wroteMeta ? " 写meta" : "")
+                + (cwSane || fitMetaWide ? "" : " CW不可信")
+                + " 源视口宽"
         }
         // v90：弹窗开→关迁移——本会话量到过弹窗、现在连
         // 续量不到：第 1 拍只计数不动（防判据漏检单拍误
@@ -708,6 +687,14 @@ final class QishuiWebViewStore: ObservableObject {
         if fitDialogSeen && !fitDashboardRestored {
             fitAbsentStreak += 1
             if fitAbsentStreak >= 2 {
+                // v113：meta 先还原 device-width（视口宽
+                // 路线的另一半），再走既有缩放复位。
+                if fitMetaWide {
+                    _ = await evaluateJS(Self.viewportFixJS)
+                    fitMetaWide = false
+                    fitMetaWidth = 0
+                }
+                fitBoxCenterStreak = 0
                 if webView.pageZoom != 1 {
                     webView.pageZoom = 1
                 }
@@ -756,29 +743,6 @@ final class QishuiWebViewStore: ObservableObject {
             + " 源无"
     }
 
-    /// v93：标题 scrollIntoView JS——定位口径与 fit
-    /// 量测 JS 的标题查找逐字同（自有文本含「登录汽
-    /// 水音乐合作平台」的可见元素、取最短匹配），命
-    /// 中即让 WebKit 滚动机把它滚到视口正中（横竖都
-    /// 居中）。回 'ok' / 'none' 仅作执行确认，不进
-    /// fit 行。
-    private static let titleScrollIntoViewJS = """
-    (function(){
-      function vis(e){if(!e)return false;var r=e.getBoundingClientRect();var s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden';}
-      var els=document.querySelectorAll('div,span,p,h1,h2,h3,h4');
-      var best=null;
-      for(var i=0;i<els.length;i++){
-        var e=els[i];
-        if(!vis(e)){continue;}
-        var t=e.innerText||'';
-        if(t.indexOf('登录汽水音乐合作平台')<0){continue;}
-        if(!best||t.length<(best.innerText||'').length){best=e;}
-      }
-      if(best){best.scrollIntoView({block:'center',inline:'center'});return 'ok';}
-      return 'none';
-    })()
-    """
-
     /// v84：诊断小字用缩放值格式（两位小数）。
     private static func zoomText(_ z: CGFloat) -> String {
         String(format: "%.2f", z)
@@ -801,7 +765,15 @@ final class QishuiWebViewStore: ObservableObject {
         fitAbsentStreak = 0
         fitDashboardRestored = false
         fitConverged = false
-        lastTitleCenterAt = nil
+        // v113：视口宽 meta 与盒子收敛状态一并复位
+        // （meta 还原异步发，不等回值）。
+        if fitMetaWide {
+            fitMetaWide = false
+            fitMetaWidth = 0
+            let fixJS = Self.viewportFixJS
+            Task { await self.evaluateJS(fixJS) }
+        }
+        fitBoxCenterStreak = 0
         lastFitLine = "fit:未量"
     }
 
