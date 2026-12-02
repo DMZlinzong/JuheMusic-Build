@@ -633,6 +633,12 @@ final class QishuiClient: ObservableObject {
     /// 后立即取走拼进该发探针。静态暂存，不影响任何解析
     /// 与判错逻辑。
     static var lastRawPeek: String = ""
+    /// v101：nativeGET 最近一发回包的原文摘录（前 600
+    /// 字 + 顶层键，见 rawExcerptText）。nativeGET 只
+    /// 写、search(keyword:) 入口按次清零：搜索解析失
+    /// 败 / 0 结果时取走附进错误文案。静态暂存，不影
+    /// 响任何解析与判读。
+    static var lastNativeRawExcerpt: String = ""
     /// v70（任务一）：最近一次选中的「我喜欢」歌单 id 原值
     /// （likedSongs / likedFingerprint / verifyUncollectGone
     /// 选单成功时写，完整值不截断）。取消接力 v5 的歌单路
@@ -1118,15 +1124,41 @@ final class QishuiClient: ObservableObject {
     /// 「原生拉[…]」包裹与旧格式同壳。总长上限约
     /// 380 字：超限时保首段与末段，中间自最旧起丢
     /// 弃并以「…」占位（见 cappedTrailText）。
+    /// v101：可选 raw（回包原文摘录，见 rawExcerpt-
+    /// Text）——非 nil 时段尾附「〔原文:…〕」，默认
+    /// nil 不影响既有调用点。
     private func recordFetchAttempt(
         domain: String, shape: String, host: String?,
-        verdict: String, bytes: Int
+        verdict: String, bytes: Int,
+        raw: String? = nil
     ) {
-        fetchAttemptTrail.append(
+        var segment =
             "\(domain)·\(shape)·\(Self.trailHostText(host))"
-            + ":\(verdict)/\(bytes)")
+            + ":\(verdict)/\(bytes)"
+        if let raw {
+            segment += "〔原文:\(raw)〕"
+        }
+        fetchAttemptTrail.append(segment)
         nativeFetchProbeSegment =
             "原生拉[\(Self.cappedTrailText(fetchAttemptTrail))]"
+    }
+
+    /// v101：回包原文摘录（诊断专用，只读不判读）——
+    /// UTF-8 全文前 600 字（超出截断并注总字节数）+
+    /// 顶层键列表（root 为 nil 记「顶键[-]」）。供收
+    /// 藏轨迹段与搜索错误文案同口径附原文。
+    private static func rawExcerptText(
+        data: Data, root: [String: Any]?
+    ) -> String {
+        let full = String(decoding: data, as: UTF8.self)
+        var text = String(full.prefix(600))
+        if full.count > 600 {
+            text += "…(共\(data.count)字节)"
+        }
+        let keys = root.map {
+            $0.keys.sorted().joined(separator: ",")
+        } ?? "-"
+        return text + " 顶键[" + keys + "]"
     }
 
     private static func cappedTrailText(
@@ -2821,14 +2853,24 @@ final class QishuiClient: ObservableObject {
                 guard (200..<300).contains(response.statusCode) else {
                     Self.lastRawPeek = Self.rawPeekSummary(
                         status: response.statusCode, data: data)
+                    // v101：摘录同写（root 尽力解析），供搜索附原文。
+                    Self.lastNativeRawExcerpt = Self.rawExcerptText(
+                        data: data, root: QishuiJSON.parse(data))
                     throw QishuiError.server(
                         "汽水音乐暂时无法连接 (HTTP \(response.statusCode))")
                 }
                 guard let root = QishuiJSON.parse(data) else {
                     Self.lastRawPeek = Self.rawPeekSummary(
                         status: response.statusCode, data: data)
+                    // v101：解析失败正是要读原文的一口（顶键记 -）。
+                    Self.lastNativeRawExcerpt = Self.rawExcerptText(
+                        data: data, root: nil)
                     throw QishuiError.server("汽水音乐数据格式有误")
                 }
+                // v101：解析成功（含信封码非 0）同样留摘录，
+                // 搜索 0 结果 / 信封码抛错时可附。
+                Self.lastNativeRawExcerpt = Self.rawExcerptText(
+                    data: data, root: root)
                 let code = Self.nativeEnvelopeError(root)
                 if code != 0 {
                     throw QishuiError.server(
@@ -3612,9 +3654,11 @@ final class QishuiClient: ObservableObject {
                 .prefix(60))
         guard let root = QishuiJSON.parse(data) else {
             // v84：解析失败探针补包体总长（原话仍留前 60 字）。
+            // v101：轨迹段附回包原文（root 无从解析、顶键记 -）。
             recordFetchAttempt(
                 domain: trailDomain, shape: trailShape,
-                host: host, verdict: "码-2", bytes: data.count)
+                host: host, verdict: "码-2", bytes: data.count,
+                raw: Self.rawExcerptText(data: data, root: nil))
             return .retryable(
                 probe: "原生拉[原话 长\(data.count) \(rawHead)]",
                 real: false, empty: false)
@@ -3631,10 +3675,12 @@ final class QishuiClient: ObservableObject {
                 ? QishuiJSON.num(root, key)
                 : QishuiJSON.num(dataDict, key)
             if code != 0 {
+                // v101：信封码非 0 同属解析后 0 首——轨迹段附原文。
                 recordFetchAttempt(
                     domain: trailDomain, shape: trailShape,
                     host: host, verdict: "码\(code)",
-                    bytes: data.count)
+                    bytes: data.count,
+                    raw: Self.rawExcerptText(data: data, root: root))
                 return .retryable(
                     probe: "原生拉[败 code=\(code)]",
                     real: false, empty: false)
@@ -3727,11 +3773,14 @@ final class QishuiClient: ObservableObject {
                     || data.count <= 200)
             // v93：轨迹判读——空信封记「空」；带真载荷
             // 而 0 首（信封码 0）记「码0」。
+            // v101：本版主目标——0 首段附回包原文逐字读
+            // （106 字节空信封正走此口）。
             recordFetchAttempt(
                 domain: trailDomain, shape: trailShape,
                 host: host,
                 verdict: emptyEnvelope ? "空" : "码0",
-                bytes: data.count)
+                bytes: data.count,
+                raw: Self.rawExcerptText(data: data, root: root))
             return .retryable(
                 probe: probe,
                 real: !dataDict.isEmpty && !emptyEnvelope,
@@ -4370,15 +4419,31 @@ extension QishuiClient {
     /// 面 /search/ + client_token 旧路（下方 search
     /// (keyword:record:)）留树休眠。
     func search(keyword: String) async throws -> [Song] {
+        // v101：摘录按次清零——catch / 0 结果只附本次
+        // 搜索自己收到的回包，不串上一次的陈旧摘录。
+        Self.lastNativeRawExcerpt = ""
         var songs: [Song] = []
         var seen = Set<String>()
         var cursor = "0"
         for _ in 0..<3 {
-            let root = try await nativeGET(
-                path: "/luna/pc/search/track",
-                extra: [("q", keyword), ("cursor", cursor),
-                        ("count", "50"),
-                        ("search_method", "input")])
+            // v101：搜索无自有探针段——nativeGET 抛错时把
+            // 其留下的回包摘录附进错误文案（UI 可见通道），
+            // 取消原样透传不附。
+            let root: [String: Any]
+            do {
+                root = try await nativeGET(
+                    path: "/luna/pc/search/track",
+                    extra: [("q", keyword), ("cursor", cursor),
+                            ("count", "50"),
+                            ("search_method", "input")])
+            } catch {
+                if error is CancellationError { throw error }
+                let excerpt = Self.lastNativeRawExcerpt
+                guard !excerpt.isEmpty else { throw error }
+                throw QishuiError.server(
+                    error.localizedDescription
+                    + "〔原文:\(excerpt)〕")
+            }
             let data = QishuiJSON.obj(root, "data")
             let source = data.isEmpty ? root : data
             var page: [Song] = []
@@ -4418,6 +4483,16 @@ extension QishuiClient {
             guard hasMore, !page.isEmpty,
                   !next.isEmpty, next != cursor else { break }
             cursor = next
+        }
+        // v101（诊断版可见化取舍）：全页 0 结果时把最后
+        // 一页回包摘录附进错误文案抛出——正常空结果亦然，
+        // 定版后应回退为静默空结果（见 V101-NOTES）。
+        if songs.isEmpty {
+            let excerpt = Self.lastNativeRawExcerpt
+            if !excerpt.isEmpty {
+                throw QishuiError.server(
+                    "汽水搜索无结果〔原文:\(excerpt)〕")
+            }
         }
         return songs
     }
