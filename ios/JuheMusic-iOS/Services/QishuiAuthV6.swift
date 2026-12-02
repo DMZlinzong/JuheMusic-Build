@@ -862,6 +862,11 @@ struct QishuiAuthV6LoginView: View {
     private func runFlow() async {
         await signer.waitUntilReady()
         if Task.isCancelled { return }
+        // v106：新一轮取码起点去残留——构造取码请求
+        // 前先剔 config.cookie 里的会话四名，防上一轮
+        // 合并串在本轮继续垫底（poll 拼入新 session_
+        // cookie 后，残留旧值仍可能经捞罐/parse 盖人）。
+        Self.stripSessionCookiesFromConfig()
         do {
             let request = QishuiAuthV6.buildGetQrCodeRequest()
             let response = try await signer.request(request)
@@ -995,9 +1000,10 @@ struct QishuiAuthV6LoginView: View {
 
     /// v100：捞签名器 WebView 的 cookie 罐（见
     /// signer.harvestCookies）：qishui/douyin 域全取
-    /// 拼串，含会话类键任一即按 Min 合并口径并进
-    /// config.cookie；命中键名记进探针（无命中记
-    /// 空表，供判读区分「罐里根本没有」与「没捞」）。
+    /// 拼串，含会话类键任一即并进 config.cookie；命
+    /// 中键名记进探针（无命中记空表，供判读区分「罐
+    /// 里根本没有」与「没捞」）。v106：合并改新会话
+    /// 优先（见函数内注），探针同段加记跳过数「跳N」。
     private func harvestSignerCookies() async {
         let cookies = await signer.harvestCookies()
         let matched = cookies.filter {
@@ -1007,15 +1013,30 @@ struct QishuiAuthV6LoginView: View {
         let hits = matched.map(\.name).filter {
             Self.sessionCookieNames.contains($0)
         }
-        QishuiAuthV6.appendPollProbe(
-            "捞罐[\(hits.joined(separator: ","))]")
-        syncPollProbe()
-        guard !hits.isEmpty else { return }
-        let harvested = matched
-            .map { "\($0.name)=\($0.value)" }
-            .joined(separator: "; ")
+        // v106：新会话优先——拼串前先 parse 现有
+        // config：会话类四名里 config 已有非空值者，
+        // 仓值跳过不拼（防仓里旧 sessionid 拼在 poll
+        // 刚并入的新 session_cookie 之后、经 parse
+        // 后写覆盖把新会话盖掉）；非会话类照旧全拼。
         let existing =
             QishuiAuthV6Runtime.shared.getConfig().cookie
+        let existingDict =
+            QishuiAuthV6.parseCookieString(existing)
+        var skipped = 0
+        var parts: [String] = []
+        for cookie in matched {
+            if Self.sessionCookieNames.contains(cookie.name),
+               !(existingDict[cookie.name] ?? "").isEmpty {
+                skipped += 1
+                continue
+            }
+            parts.append("\(cookie.name)=\(cookie.value)")
+        }
+        QishuiAuthV6.appendPollProbe(
+            "捞罐[\(hits.joined(separator: ","))]跳\(skipped)")
+        syncPollProbe()
+        guard !hits.isEmpty, !parts.isEmpty else { return }
+        let harvested = parts.joined(separator: "; ")
         let merged = existing
             + (existing.isEmpty ? "" : "; ")
             + harvested
@@ -1031,6 +1052,33 @@ struct QishuiAuthV6LoginView: View {
             QishuiAuthV6Runtime.shared.getConfig().cookie)
         return Self.sessionCookieNames.contains {
             !(dict[$0] ?? "").isEmpty
+        }
+    }
+
+    /// v106：把 config.cookie 里的会话四名整段剔除
+    /// 后存回（其余段逐字保留、原序不变）；config
+    /// 为空或剔后无变化则不写。
+    private static func stripSessionCookiesFromConfig() {
+        let runtime = QishuiAuthV6Runtime.shared
+        let cookie = runtime.getConfig().cookie
+        guard !cookie.isEmpty else { return }
+        let kept = cookie.split(separator: ";")
+            .map {
+                $0.trimmingCharacters(in: .whitespaces)
+            }
+            .filter { segment in
+                let name = segment
+                    .split(separator: "=", maxSplits: 1)
+                    .first
+                    .map {
+                        $0.trimmingCharacters(
+                            in: .whitespaces)
+                    } ?? ""
+                return !sessionCookieNames.contains(name)
+            }
+        let stripped = kept.joined(separator: "; ")
+        if stripped != cookie {
+            runtime.updateConfig { $0.cookie = stripped }
         }
     }
 
