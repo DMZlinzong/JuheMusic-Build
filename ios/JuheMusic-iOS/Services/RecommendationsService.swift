@@ -48,12 +48,24 @@ final class FavoritesState: ObservableObject {
 
     private init() {}
 
-    private static func key(_ song: Song) -> String {
-        "\(song.source.rawValue)|\(song.id)"
+    private static func matches(_ favorite: Song, _ song: Song) -> Bool {
+        guard favorite.source == song.source else { return false }
+        if favorite.id == song.id { return true }
+        guard song.source == .qishui else { return false }
+
+        let favoriteIDs = Set(
+            [favorite.id, favorite.qishuiMediaID, favorite.qishuiTrackID]
+                .compactMap { $0 }.filter { !$0.isEmpty })
+        return [song.id, song.qishuiMediaID, song.qishuiTrackID]
+            .compactMap { $0 }.contains { favoriteIDs.contains($0) }
+    }
+
+    func matchingFavorite(for song: Song) -> Song? {
+        songs.first { Self.matches($0, song) }
     }
 
     func contains(_ song: Song) -> Bool {
-        songs.contains { Self.key($0) == Self.key(song) }
+        matchingFavorite(for: song) != nil
     }
 
     /// v65（任务一）：后台对账的失败提示暂存（如 QQ 待定
@@ -100,7 +112,7 @@ final class FavoritesState: ObservableObject {
             if collected {
                 if !self.contains(song) { self.songs.insert(song, at: 0) }
             } else {
-                self.songs.removeAll { Self.key($0) == Self.key(song) }
+                self.songs.removeAll { Self.matches($0, song) }
             }
         }
         if Thread.isMainThread { apply() } else {

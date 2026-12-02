@@ -115,6 +115,7 @@ struct PlayerView: View {
     @ObservedObject private var favorites = FavoritesState.shared
     /// v35（ITEM I）：收藏写失败的就地提示（标题下橙字，与播放错误同款）。
     @State private var favoriteNotice: String?
+    @State private var pendingQishuiFavorites: Set<String> = []
     /// v35（ITEM C）：自绘进度条的拖动中位置（nil = 未拖动）。
     @State private var scrubPosition: TimeInterval?
     private let favoriteAPI = DefaultMusicSourceAPI()
@@ -267,6 +268,8 @@ struct PlayerView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(song.source == .qishui
+                              && pendingQishuiFavorites.contains(song.id))
                     .accessibilityLabel(isFavorite ? "取消收藏" : "收藏")
                 }
             }
@@ -277,15 +280,27 @@ struct PlayerView: View {
     /// 变色、首页红心标记同步），真写接口在后台跑；失败把状态
     /// 翻回去并显示服务端原因，绝不只改本地装成功。
     private func toggleFavorite(_ song: Song) {
-        let target = !favorites.contains(song)
-        favorites.set(song, collected: target)
+        let isQishui = song.source == .qishui
+        if isQishui {
+            guard pendingQishuiFavorites.insert(song.id).inserted else { return }
+        }
+        let existing = favorites.matchingFavorite(for: song)
+        let target = existing == nil
+        let writeSong = isQishui ? (existing ?? song) : song
+        favorites.set(writeSong, collected: target)
         favoriteNotice = nil
         favorites.clearFailureNotice()
         Task {
+            defer {
+                if isQishui { pendingQishuiFavorites.remove(song.id) }
+            }
             do {
-                try await favoriteAPI.setFavorite(song: song, collected: target)
+                try await favoriteAPI.setFavorite(song: writeSong, collected: target)
+                if isQishui, !target {
+                    favorites.set(writeSong, collected: false)
+                }
             } catch {
-                favorites.set(song, collected: !target)
+                favorites.set(writeSong, collected: !target)
                 favoriteNotice = (error as? SourceError)?.displayMessage
                     ?? error.localizedDescription
             }

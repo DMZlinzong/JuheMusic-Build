@@ -6665,13 +6665,15 @@ extension QishuiClient {
     /// scanAll = 提取改走 collectionEntriesAll 全扫），供
     /// likedSongs 三变体探针并集（改法见 V51-NOTES 3b）。
     private func collectedSongsVariant(
-        record: QishuiRecord, itemTypes: [String]?, scanAll: Bool
+        record: QishuiRecord, itemTypes: [String]?, scanAll: Bool,
+        requireComplete: Bool = false
     ) async throws -> CollectionVariantResult {
         var songs: [Song] = []
         var raw = 0
         var totalNum: Int?
         var cursor = ""
         var seenCursors: Set<String> = []
+        var reachedEnd = false
         for _ in 0..<500 {
             guard seenCursors.insert(cursor).inserted else { break }
             var body: [String: Any] = ["count": 100, "cursor": cursor]
@@ -6718,7 +6720,7 @@ extension QishuiClient {
             let entries = scanAll
                 ? collectionEntriesAll(from: data)
                 : collectionEntries(from: data).entries
-            if entries.isEmpty { break }
+            if entries.isEmpty, !requireComplete { break }
             raw += entries.count
             for entry in entries {
                 _ = appendTracks(fromCollectionEntry: entry, into: &songs)
@@ -6732,11 +6734,19 @@ extension QishuiClient {
             if next.isEmpty, !mixed.isEmpty {
                 next = QishuiJSON.str(mixed, "next_cursor")
             }
-            guard hasMore, !next.isEmpty, next != cursor else { break }
+            if !hasMore, !requireComplete || next.isEmpty {
+                reachedEnd = true
+                break
+            }
+            guard !next.isEmpty, next != cursor else { break }
             cursor = next
         }
         var seen: Set<String> = []
         let deduped = songs.filter { seen.insert($0.id).inserted }
+        if requireComplete,
+           !reachedEnd || (totalNum ?? 0) > raw || (raw > 0 && songs.isEmpty) {
+            throw QishuiError.server("汽水音乐收藏集返回不完整")
+        }
         return CollectionVariantResult(
             songs: deduped, raw: raw, totalNum: totalNum
         )
@@ -6853,7 +6863,7 @@ extension QishuiClient {
     /// （安卓 distinctBy qishuiId）。
     private func likedPlaylistSongs(
         playlistID: String, ownerID: String,
-        record: QishuiRecord, signed: Bool
+        record: QishuiRecord, signed: Bool, requireComplete: Bool = false
     ) async throws -> [Song] {
         var songs: [Song] = []
         var cursor = ""
@@ -7058,11 +7068,14 @@ extension QishuiClient {
             }
             if next == cursor { pageStop = "next同"; break }
             if !hasMore { hasFalseButMore = true }
-            if pageCounts.count >= 5 {
+            if pageCounts.count >= 5, !requireComplete {
                 pageStop = "页上限"
                 break
             }
             cursor = next
+        }
+        if requireComplete, pageStop != "has假" || unpackFailed > 0 {
+            throw QishuiError.server("汽水音乐喜欢歌单返回不完整")
         }
         // v54：页级探针收尾（整段 ≤40 字）：页数、每页原始
         // 条数（串过长截断）、has_more 末值、非常规停因。
@@ -8141,8 +8154,12 @@ extension QishuiClient {
         // 否则 qishuiId 本体即是它（解析口径：qishuiId 取自
         // media_id，挂载只在不同值时另存）；track 实体 id 为
         // 解析新捕获的 Song.qishuiTrackID。
-        let mediaIDValue = song.qishuiMediaID ?? trackID
-        let entityIDValue = song.qishuiTrackID
+        let mediaIDValue = song.qishuiMediaID.flatMap {
+            Self.isValidQishuiTrackID($0) ? $0 : nil
+        } ?? trackID
+        let entityIDValue = song.qishuiTrackID.flatMap {
+            Self.isValidQishuiTrackID($0) ? $0 : nil
+        }
         // v67（任务二）：这首歌的全部已知身份（复查判成员
         // 用）——qishuiId 本体 + 挂载的 media_id / track 实体
         // id（有才算），接力每发再并入本发 id。
@@ -8250,15 +8267,16 @@ extension QishuiClient {
         var lastShotError: Error?
         func relayShotV5(
             seq: Int, path: String, kind: String,
-            bareBody: Bool, playlistID: String = ""
+            bareBody: Bool, playlistID: String = "", id: String? = nil
         ) async -> Bool {
+            guard !Task.isCancelled else { return false }
             shotsFired += 1
             Self.lastRawPeek = ""
             var data: [String: Any]?
             var peek = ""
             do {
                 data = try await sendOne(
-                    id: mediaIDValue, kind: kind, path: path,
+                    id: id ?? mediaIDValue, kind: kind, path: path,
                     bareBody: bareBody, playlistID: playlistID)
             } catch {
                 shotThrows += 1
@@ -8266,10 +8284,8 @@ extension QishuiClient {
                 peek = Self.lastRawPeek
             }
             try? await Task.sleep(nanoseconds: 1_200_000_000)
-            var ids = knownIDs
-            ids.insert(mediaIDValue)
             let verdict = await verifyUncollectGone(
-                ids: ids, record: record
+                ids: knownIDs, record: record
             )
             let gone = verdict == "复查 已变"
             let verdictText = gone ? "复查变"
@@ -8319,7 +8335,8 @@ extension QishuiClient {
         // 变即停），探针段形为「原生删[回<err> 复查变/未
         // 变/未知 原话[…]]」。仅当 Keychain 有 passport
         // Cookie 时才发；无则不发、只记未登录、接力照旧。
-        func relayShotNative() async -> Bool {
+        func relayShotNative(id: String) async -> Bool {
+            guard !Task.isCancelled else { return false }
             guard let cookie = passportCookie, !cookie.isEmpty else {
                 shotNotes.append("原生删[未原生登录]")
                 return false
@@ -8330,17 +8347,15 @@ extension QishuiClient {
             var peek = ""
             do {
                 data = try await sendNativeDelete(
-                    id: mediaIDValue, kind: "原生删", cookie: cookie)
+                    id: id, kind: "原生删", cookie: cookie)
             } catch {
                 shotThrows += 1
                 lastShotError = error
                 peek = Self.lastRawPeek
             }
             try? await Task.sleep(nanoseconds: 1_200_000_000)
-            var ids = knownIDs
-            ids.insert(mediaIDValue)
             let verdict = await verifyUncollectGone(
-                ids: ids, record: record
+                ids: knownIDs, record: record
             )
             let gone = verdict == "复查 已变"
             let verdictText = gone ? "复查变"
@@ -8454,39 +8469,59 @@ extension QishuiClient {
             playlistNote = likedID.isEmpty
                 ? "单id无"
                 : "单尾\(likedID.suffix(6))"
-            // v72：原生删 = 第一发（passport Cookie 在才
-            // 发）；复查变即停，不再打开放面四发。
-            var stopped = await relayShotNative()
+            // 有原生会话时优先用专用删除接口，其次用签名取消。
+            // 各路复查均通过后结束，避免继续写同一首歌。
+            try Task.checkCancellation()
+            var stopped = await relayShotNative(id: entityIDValue ?? trackID)
+            if !stopped, mediaIDValue != (entityIDValue ?? trackID),
+               !(passportCookie ?? "").isEmpty {
+                stopped = await relayShotNative(id: mediaIDValue)
+            }
+            if !stopped {
+                stopped = await relayShotV5(
+                    seq: 1, path: "/media/collect/",
+                    kind: "取消收藏", bareBody: false, id: trackID)
+            }
+            if !stopped, mediaIDValue != trackID {
+                stopped = await relayShotV5(
+                    seq: 2, path: "/media/collect/",
+                    kind: "取消收藏·条目", bareBody: false)
+            }
             if likedID.isEmpty {
-                shotNotes.append("消变1 跳过 单id无")
+                shotNotes.append("消变3 跳过 单id无")
             } else if !stopped {
                 stopped = await relayShotV5(
-                    seq: 1, path: "/me/playlist/media/delete",
+                    seq: 3, path: "/me/playlist/media/delete",
                     kind: "删单", bareBody: true,
                     playlistID: likedID)
             }
             if !stopped {
                 stopped = await relayShotV5(
-                    seq: 2, path: "/playlist/media/delete/",
+                    seq: 4, path: "/playlist/media/delete/",
                     kind: "删单2", bareBody: true,
                     playlistID: likedID)
             }
             if !stopped {
                 stopped = await relayShotV5(
-                    seq: 3, path: "/media/delete/",
+                    seq: 5, path: "/media/delete/",
                     kind: "删媒", bareBody: true)
             }
+            try Task.checkCancellation()
             if !stopped {
-                _ = await relayShotV5(
-                    seq: 4, path: "/media/collect/",
-                    kind: "旧action0", bareBody: false)
+                // 服务端同步可能晚于第一轮复查。
+                try await Task.sleep(nanoseconds: 1_500_000_000)
+                let verdict = await verifyUncollectGone(
+                    ids: knownIDs, record: record)
+                shotNotes.append(verdict)
+                stopped = verdict == "复查 已变"
             }
-            // 实发全抛错才按失败收尾（外层 catch 记探针后
-            // 原样抛出，favInstant 对账/提示语义不变）；任
-            // 一发被服务器受理——哪怕没删掉——都不冒泡失败。
-            if shotsFired > 0, shotThrows >= shotsFired,
-               let shotError = lastShotError {
-                throw shotError
+            guard stopped else {
+                if shotsFired > 0, shotThrows >= shotsFired,
+                   let shotError = lastShotError {
+                    throw shotError
+                }
+                throw QishuiError.server(
+                    "汽水音乐尚未确认取消收藏，请稍后刷新后重试")
             }
             lastUncollectProbe = probeText()
         } catch {
@@ -8579,60 +8614,39 @@ extension QishuiClient {
         return text + "]"
     }
 
-    /// v64（汽水附记）：取消收藏写后复查——绕缓存现拉喜欢歌
-    /// 单详情（签名先行、失败换公开，与 likedSongs 同口径），
-    /// 按 track id / 条目 media_id（及 mget 实体 id）判成员：
-    /// 已消失「复查 已变」、仍在「复查 未变」、拉不到或无喜
-    /// 欢歌单「复查 未知」。只读：只借 likedPlaylistSongs 的
-    /// 现拉路径，不走 likedSongs 的收敛/组装/发布。
-    /// v67（任务二）：判成员改 id 集——候选歌的 id /
-    /// qishuiMediaID / qishuiTrackID 任一落进集合即算仍在
-    /// （接力打的 id 空间扩到 track 实体 id 与回显 id，旧的
-    /// 三键签名装不下；集合由 setCollected 按歌的全部已知
-    /// 身份 + 已发 id 组装）。
+    /// 用签名请求核对喜欢歌单与收藏集，两个来源均确认不存在才算成功。
     private func verifyUncollectGone(
         ids: Set<String>,
         record: QishuiRecord
     ) async -> String {
-        var pulled: [Song]?
-        await DefaultMusicSourceAPI.$bypassResponseCache
+        func containsTarget(_ songs: [Song]) -> Bool {
+            songs.contains { song in
+                [song.id, song.qishuiMediaID, song.qishuiTrackID]
+                    .compactMap { $0 }.contains { ids.contains($0) }
+            }
+        }
+        return await DefaultMusicSourceAPI.$bypassResponseCache
             .withValue(true) {
                 do {
-                    let playlists = try await accountPlaylists(
-                        record: record
-                    )
-                    guard let liked = Self.pickLikedPlaylist(
-                        from: playlists
-                    ) else { return }
-                    // v70（任务一）：复查路选单同口径存档。
+                    try Task.checkCancellation()
+                    let playlists = try await accountPlaylists(record: record)
+                    guard let liked = Self.pickLikedPlaylist(from: playlists)
+                    else { return "复查 未知" }
                     lastLikedPlaylistID = liked.id
-                    do {
-                        pulled = try await likedPlaylistSongs(
-                            playlistID: liked.id,
-                            ownerID: liked.ownerID,
-                            record: record, signed: true
-                        )
-                    } catch {
-                        pulled = try await likedPlaylistSongs(
-                            playlistID: liked.id,
-                            ownerID: liked.ownerID,
-                            record: record, signed: false
-                        )
-                    }
+                    let playlistSongs = try await likedPlaylistSongs(
+                        playlistID: liked.id, ownerID: liked.ownerID,
+                        record: record, signed: true, requireComplete: true)
+                    if containsTarget(playlistSongs) { return "复查 未变" }
+
+                    let collection = try await collectedSongsVariant(
+                        record: record, itemTypes: ["track"], scanAll: true,
+                        requireComplete: true)
+                    return containsTarget(collection.songs)
+                        ? "复查 未变" : "复查 已变"
                 } catch {
-                    pulled = nil
+                    return "复查 未知"
                 }
             }
-        guard let songs = pulled else { return "复查 未知" }
-        let stillThere = songs.contains { candidate in
-            if ids.contains(candidate.id) { return true }
-            if let mediaID = candidate.qishuiMediaID,
-               ids.contains(mediaID) { return true }
-            if let trackID = candidate.qishuiTrackID,
-               ids.contains(trackID) { return true }
-            return false
-        }
-        return stillThere ? "复查 未变" : "复查 已变"
     }
 
     /// 安卓 setSongCollection 的 id 硬校验同款：1–30 位纯数字。
