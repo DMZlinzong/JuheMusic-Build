@@ -61,7 +61,7 @@ struct LyricsView: View {
             }
             // v31：滚动区宽度显式收进容器提议宽度，不随内容理想宽度外扩。
             .frame(maxWidth: .infinity)
-            .onChange(of: currentLine?.id) { _, newID in
+            .onChange(of: currentLine?.id) { newID in
                 if let newID {
                     withAnimation(.easeInOut(duration: 0.3)) {
                         proxy.scrollTo(newID, anchor: .center)
