@@ -362,13 +362,14 @@ struct HomeView: View {
     // MARK: - 推荐
 
     /// v27（用户 11-29 11:12 指令）：首页按安卓版截图重排——搜索框下
-    /// 先副标题、「全部喜欢」英雄区、收藏歌曲直列，诊断行在最底部。
+    /// 先副标题、「全部喜欢」英雄区、收藏歌曲直列（诊断行原在最底部，
+    /// v114 正式版已删渲染）。
     /// v28（用户 11-29 11:32/11:33 两次追加纠正）：每日推荐 / 推荐歌单
     /// 从正文撤出、收进英雄区「推荐」按钮的浮窗（RecommendationsSheetView）；
     /// 「收藏歌单」分区整个取消（首页不再有此分区）；收藏歌曲是三平台
     /// 按收藏时间交错合并的单一列表（新收藏在前，homeFeed 合并，
     /// 对标安卓 FavoriteTime），不按平台分组。正文只剩：副标题 →
-    /// 英雄区 → 合并收藏直列 → 诊断行。无收藏区时（本地兜底）其余区
+    /// 英雄区 → 合并收藏直列。无收藏区时（本地兜底）其余区
     /// 原样渲染（快捷搜索）。
     private func recommendationsSection(proxy: ScrollViewProxy) -> some View {
         let service = viewModel.recommendationsService
@@ -410,13 +411,10 @@ struct HomeView: View {
                     sectionBlock(section)
                 }
             }
-            // v21 诊断：各平台逐项成败（含服务端 code）小字显示，
-            // 失败时截图这一行就能定位，不再静默兜底。
-            if let diagnostic = viewModel.recommendationsService.lastDiagnostic {
-                Text(diagnostic)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+            // v114（正式版清理）：首页底部诊断行已删
+            //（RecommendationsService.lastDiagnostic 内部
+            // 照常拼装落盘，正式版 UI 不再渲染，见
+            // V114-NOTES）。
         }
     }
 
