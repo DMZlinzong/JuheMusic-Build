@@ -5417,19 +5417,46 @@ extension QishuiClient {
 
     /// 搜索（/search/，未签名）：游标翻页由本方法内部循环（上限 3 页）。
     /// v87 起休眠（原生 search(keyword:) 接管），留树备查。
+    /// v113：汽水数据面切回开放面，本路复活为主路（见
+    /// V113-NOTES）；页循环抽到 searchPaged，本入口保持
+    /// 3 页上限的原口径。
     func search(keyword: String, record: QishuiRecord?) async throws -> [Song] {
+        try await searchPaged(
+            keyword: keyword, record: record, maxPages: 3,
+            partialOnError: false)
+    }
+
+    /// v113（V99-SPEC 1）：开放面搜索全量——同 /search/
+    /// 游标翻页、页上限放宽到 30 页（搜索格展开拉全量用）。
+    func searchAll(keyword: String, record: QishuiRecord?) async throws -> [Song] {
+        try await searchPaged(
+            keyword: keyword, record: record, maxPages: 30,
+            partialOnError: true)
+    }
+
+    private func searchPaged(
+        keyword: String, record: QishuiRecord?, maxPages: Int,
+        partialOnError: Bool
+    ) async throws -> [Song] {
         let searchID = String(Int(Date().timeIntervalSince1970 * 1000))
         var songs: [Song] = []
         var seen = Set<String>()
         var cursor = "0"
-        for _ in 0..<3 {
-            let data = try await platform(path: "/search/", body: [
-                "q": keyword, "cursor": cursor,
-                "search_id": searchID, "from_search_id": searchID,
-                "search_method": "input", "search_type": "track",
-                "search_scene": "normal", "scene_name": "search",
-                "ab_param": "", "last_viewed_media": [String: Any](),
-            ], signed: false, record: record)
+        for _ in 0..<maxPages {
+            let data: [String: Any]
+            do {
+                data = try await platform(path: "/search/", body: [
+                    "q": keyword, "cursor": cursor,
+                    "search_id": searchID, "from_search_id": searchID,
+                    "search_method": "input", "search_type": "track",
+                    "search_scene": "normal", "scene_name": "search",
+                    "ab_param": "", "last_viewed_media": [String: Any](),
+                ], signed: false, record: record)
+            } catch {
+                // 全量路后续页失败收口回已拉部分；主路照抛。
+                if partialOnError && !songs.isEmpty { break }
+                throw error
+            }
             let groups = QishuiJSON.arr(data, "result_groups")
             guard let group = groups.first(where: {
                 QishuiJSON.str($0, "id") == "tracks"
