@@ -798,6 +798,13 @@ final class QishuiClient: ObservableObject {
         "qishui.web.storeNames"
     private static let webWinnerSourceDefaultsKey =
         "qishui.web.winnerSource"
+    /// v109：网页登录整罐（现登现收）独立存键——与
+    /// passport 罐、网页候选表分开存、互不覆盖；探针
+    /// 行（网罐名 + 网罐指）另存一键（见 V109-NOTES）。
+    private static let webFullJarDefaultsKey =
+        "qishui.web.fullJar"
+    private static let webFullJarProbeDefaultsKey =
+        "qishui.web.fullJarProbe"
 
     static var mineradioWebPreferred: Bool {
         get {
@@ -1225,10 +1232,23 @@ final class QishuiClient: ObservableObject {
     /// 本轮一源未打（无凭证上下文）时不写，免把上轮
     /// 对账值冲成全「-」。
     private func writeWebRotationProbe(
-        jarFP: String, netFP: String, storeFP: String
+        jarFP: String, netFP: String, storeFP: String,
+        fullJarFP: String = "-"
     ) {
         guard !webSourceVerdicts.isEmpty else { return }
         var text = "网页轨"
+        // v109：网罐段居首（轮转次序同：网罐两发先于
+        // 既有源）——指纹在场才拼段，打过的两发各缀
+        // 判读（见 V109-NOTES）。
+        if fullJarFP != "-" {
+            text += " 网罐指[\(fullJarFP)]"
+            if let verdict = webSourceVerdicts["网罐网"] {
+                text += " 网罐网:\(verdict)"
+            }
+            if let verdict = webSourceVerdicts["网罐安"] {
+                text += " 网罐安:\(verdict)"
+            }
+        }
         text += " 罐指[\(jarFP)]"
         if let verdict = webSourceVerdicts["罐"] {
             text += ":\(verdict)"
@@ -1297,6 +1317,63 @@ final class QishuiClient: ObservableObject {
         }
     }
 
+    /// v109：网页登录整罐落盘——网页登录页收割的扁平
+    /// 字典（douyin.com / qishui.com 两域全部名值，现
+    /// 登现收）过滤空值后以 JSON 字典存
+    /// `qishui.web.fullJar`，与 passport 罐、网页候
+    /// 选表分开存、互不覆盖（扫码路与退出均不清它）。
+    /// 同拍把探针行「网罐名[排序名集] 网罐指[指纹]」
+    /// 存 `qishui.web.fullJarProbe`（指纹口径同
+    /// sessionFingerprint：sessionid 优先、缺失退
+    /// sessionid_ss；只记名与指纹、绝不记值）。
+    static func saveWebFullJar(_ jar: [String: String]) {
+        let clean = jar.filter { !$0.value.isEmpty }
+        guard !clean.isEmpty else { return }
+        if let data = try? JSONSerialization.data(
+            withJSONObject: clean) {
+            UserDefaults.standard.set(
+                data, forKey: webFullJarDefaultsKey)
+        }
+        let names = clean.keys.sorted()
+            .joined(separator: ",")
+        let sessionValue = !(clean["sessionid"] ?? "")
+            .isEmpty
+            ? clean["sessionid"] : clean["sessionid_ss"]
+        let line = "网罐名[\(names)] 网罐指["
+            + "\(sessionFingerprint(sessionValue))]"
+        UserDefaults.standard.set(
+            line, forKey: webFullJarProbeDefaultsKey)
+    }
+
+    /// v109：整罐收割探针行读回（登录页诊断小字用）。
+    static func webFullJarProbeLine() -> String? {
+        UserDefaults.standard.string(
+            forKey: webFullJarProbeDefaultsKey)
+    }
+
+    /// v109：网罐整集读回——`qishui.web.fullJar` 的
+    /// JSON 字典按名排序成集；门槛同罐源（含
+    /// sessionid / sessionid_ss 任一非空），否则
+    /// nil（轮转不入列、搜索不直打）。
+    private func webFullJarCookies()
+        -> [(name: String, value: String)]? {
+        guard let data = UserDefaults.standard.data(
+                forKey: Self.webFullJarDefaultsKey),
+              let dict = try? JSONSerialization
+                .jsonObject(with: data)
+                as? [String: String]
+        else { return nil }
+        guard !(dict["sessionid"] ?? "").isEmpty
+                || !(dict["sessionid_ss"] ?? "").isEmpty
+        else { return nil }
+        return dict.keys.sorted().compactMap {
+            name -> (name: String, value: String)? in
+            guard let value = dict[name], !value.isEmpty
+            else { return nil }
+            return (name: name, value: value)
+        }
+    }
+
     /// v105：搜索网页通道的源选择——持久赢家优先
     /// （仓 = 不碰仓、罐 = 整集），赢家缺位 / 罐源不
     /// 可用时回落网源（nativeHeader 胜者头摘
@@ -1321,6 +1398,14 @@ final class QishuiClient: ObservableObject {
            let fullCookies = webJarFullCookies() {
             return (shape: "罐网", cookies: fullCookies)
         }
+        // v109：赢家「网罐网」/「网罐安」——网罐整集
+        // 直打（主机由 webChannelSearchRoot 按 shape
+        // 选，与收藏网罐两发同口径，见 V109-NOTES）。
+        if let winner,
+           winner == "网罐网" || winner == "网罐安",
+           let jarCookies = webFullJarCookies() {
+            return (shape: winner, cookies: jarCookies)
+        }
         guard let header = nativeHeader,
               let sessionID = Self.sessionIDValue(
                 fromHeader: header) else { return nil }
@@ -1343,7 +1428,11 @@ final class QishuiClient: ObservableObject {
         // v108：赢家组合「罐网」的搜索发与收藏罐网发
         // 同口径走 nativeFetchHosts[0]（api 先行）；
         // 其余源逐字旧口径 nativeReadHosts[0]。
+        // v109：赢家「网罐网」同走 nativeFetchHosts
+        // [0]；「网罐安」走默认 nativeReadHosts[0]
+        // （与收藏网罐安发同口径）。
         let host = source.shape == "罐网"
+            || source.shape == "网罐网"
             ? Self.nativeFetchHosts[0]
             : Self.nativeReadHosts[0]
         guard let url = nativeWebURL(
@@ -3740,6 +3829,23 @@ final class QishuiClient: ObservableObject {
             cookies: [(name: String, value: String)]?,
             host: String?
         )] = []
+        // v109：网罐两发居首（见 V109-NOTES）——网页
+        // 登录现登现收的整罐整集：网罐网 = 整集 +
+        // 网形主机（nativeFetchHosts[0]，与罐网发
+        // 同构造）；网罐安 = 整集 + 安卓形构造
+        //（host nil → 通道默认 nativeReadHosts[0]
+        // api5-lq + 四项 web 参数，与 URLSession
+        // 安卓形第一发逐字同一条 URL）。整罐不在
+        // 场整对不入列。
+        let fullJarCookies = webFullJarCookies()
+        if let fullJarCookies {
+            webSources.append(
+                (shape: "网罐网", cookies: fullJarCookies,
+                 host: Self.nativeFetchHosts[0]))
+            webSources.append(
+                (shape: "网罐安", cookies: fullJarCookies,
+                 host: nil))
+        }
         if !storeSnapshot.sessionIDs.isEmpty {
             webSources.append((shape: "仓", cookies: nil,
                                host: nil))
@@ -3780,6 +3886,14 @@ final class QishuiClient: ObservableObject {
         let netFP = Self.sessionFingerprint(winnerID)
         let storeFP = Self.storeSessionFingerprint(
             storeSnapshot.sessionIDs)
+        // v109：网罐指纹（sessionid 优先、缺失退
+        // sessionid_ss，与罐指同摘值口径）。
+        let fullJarSessionID = fullJarCookies?.first(
+            where: { $0.name == "sessionid" })?.value
+            ?? fullJarCookies?.first(
+                where: { $0.name == "sessionid_ss" })?.value
+        let fullJarFP = Self.sessionFingerprint(
+            fullJarSessionID)
         for source in webSources {
             if let songs = await webChannelLikedSongs(
                 cookies: source.cookies,
@@ -3790,7 +3904,7 @@ final class QishuiClient: ObservableObject {
                     forKey: Self.webWinnerSourceDefaultsKey)
                 writeWebRotationProbe(
                     jarFP: jarFP, netFP: netFP,
-                    storeFP: storeFP)
+                    storeFP: storeFP, fullJarFP: fullJarFP)
                 return songs
             }
         }
@@ -3811,7 +3925,8 @@ final class QishuiClient: ObservableObject {
             }
         }
         writeWebRotationProbe(
-            jarFP: jarFP, netFP: netFP, storeFP: storeFP)
+            jarFP: jarFP, netFP: netFP, storeFP: storeFP,
+            fullJarFP: fullJarFP)
         // v99：auth-v6 罐优先两发（见 V99-NOTES）——扫
         // 码落盘的 passport 罐此前在轮转里只以整罐
         // 「PC全」形被拉过，罐摘裸 sessionid 的安卓形
