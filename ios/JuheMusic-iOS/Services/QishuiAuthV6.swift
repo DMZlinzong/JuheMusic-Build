@@ -535,11 +535,21 @@ enum QishuiAuthV6 {
             .joined(separator: ",")
         let dataKeys = data.keys.sorted()
             .joined(separator: ",")
+        // v109：redirect 主机探针——只读既有字段
+        // data.redirect_url 的 host（不记路径与参数；
+        // 无字段 / 不成 URL / 无 host 记 redir=-），
+        // 判读逻辑零改动（见 V109-NOTES）。
+        let redirectValue = QishuiJSON.str(
+            data, "redirect_url")
+        let redirectHost = redirectValue.isEmpty
+            ? "-"
+            : (URL(string: redirectValue)?.host ?? "-")
         appendPollProbe(
             "码\(errorCode) 状态\(status) "
                 + "有cookie\(sessionCookie.isEmpty ? 0 : 1) "
                 + "字节\(body.utf8.count) "
-                + "顶键[\(topKeys)] 数键[\(dataKeys)]")
+                + "顶键[\(topKeys)] 数键[\(dataKeys)]"
+                + " redir=\(redirectHost)")
         if errorCode == 2046,
            let decision = extractMfaDecision(envelope) {
             return .mfa(
@@ -874,6 +884,11 @@ struct QishuiAuthV6LoginView: View {
     /// 「关闭」只取消 flowTask，绝不取消它：页面拆了
     /// confirmAndFinish 照常跑完落盘（见 V108-NOTES）。
     @State private var finishTask: Task<Void, Never>?
+    /// v109：网页登录（备用）入口——设置页「网页登录」
+    /// 按钮只在 passport 未登录时出现，登录态下实验
+    /// 入口不可达；本页加一入口打开同一
+    /// QishuiWebLoginView（见 V109-NOTES）。
+    @State private var showWebLoginFallback = false
 
     var body: some View {
         NavigationStack {
@@ -911,9 +926,19 @@ struct QishuiAuthV6LoginView: View {
                                 .textSelection(.enabled)
                         }
                         Button("重新取码") { start() }
+                        // v109：网页登录（备用）——打开
+                        // 官方网页登录页现登现收整罐
+                        //（实验路，见 V109-NOTES）。
+                        Button("网页登录（备用）") {
+                            showWebLoginFallback = true
+                        }
+                        .font(.caption)
                     }
                     .padding()
                 }
+            }
+            .sheet(isPresented: $showWebLoginFallback) {
+                QishuiWebLoginView()
             }
             .navigationTitle("汽水扫码登录")
             .toolbar {
