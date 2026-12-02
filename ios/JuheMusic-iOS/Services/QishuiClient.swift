@@ -790,6 +790,15 @@ final class QishuiClient: ObservableObject {
     private static let mineradioWebPreferredDefaultsKey =
         "qishui.collection.mineradioWebPreferred"
 
+    /// v105：网页轮转短探针（指纹对账）与上轮仓内
+    /// cookie 名字清单的持久键（见 V105-NOTES）。
+    private static let webRotationProbeDefaultsKey =
+        "qishui.web.rotationProbe"
+    private static let webStoreNamesDefaultsKey =
+        "qishui.web.storeNames"
+    private static let webWinnerSourceDefaultsKey =
+        "qishui.web.winnerSource"
+
     static var mineradioWebPreferred: Bool {
         get {
             UserDefaults.standard.bool(
@@ -1086,6 +1095,12 @@ final class QishuiClient: ObservableObject {
     /// 选/形状无从定界，靠这条轨迹补齐。
     private var fetchAttemptTrail: [String] = []
 
+    /// v105：网页轮转逐源判读账（源名 → verdict，与
+    /// 轨迹段同口径）——recordWebAttempt 记段时同步
+    /// 存入，轮转结束组装持久短探针（指纹对账）。
+    /// nativeLikedSongs 每轮开始时重置。
+    private var webSourceVerdicts: [String: String] = [:]
+
     /// v81：原生拉探针段幂等拼尾——段为空、或
     /// lastCollectionProbe 已含该段时不重复拼。
     /// likedSongs 每条出口（原生成功 / 开放面成功 /
@@ -1094,10 +1109,22 @@ final class QishuiClient: ObservableObject {
     /// accountPlaylists 先抛错时旧三处拼点都到不了，
     /// 原生拉失败原因被吞）。
     private func appendNativeFetchProbeSegmentOnce() {
-        guard !nativeFetchProbeSegment.isEmpty,
-              !lastCollectionProbe.contains(nativeFetchProbeSegment)
-        else { return }
-        lastCollectionProbe += " \(nativeFetchProbeSegment)"
+        if !nativeFetchProbeSegment.isEmpty,
+           !lastCollectionProbe.contains(nativeFetchProbeSegment) {
+            lastCollectionProbe += " \(nativeFetchProbeSegment)"
+        }
+        // v105：网页轮转短探针（持久、短串，见
+        // V105-NOTES）同口径拼尾——它在轨迹
+        // cappedTrailText 的 380 字上限之外，不会
+        // 被省略吃掉；本轮没跑网页轮转时拼的是上轮
+        // 落盘值（与 nativeFetchProbeSegment 的存量
+        // 口径一致）。
+        if let rotation = UserDefaults.standard.string(
+            forKey: Self.webRotationProbeDefaultsKey),
+           !rotation.isEmpty,
+           !lastCollectionProbe.contains(rotation) {
+            lastCollectionProbe += " \(rotation)"
+        }
     }
 
     /// 轨迹段的候选域短名（去前导点、小写，与
@@ -1152,6 +1179,159 @@ final class QishuiClient: ObservableObject {
         fetchAttemptTrail.append(note)
         nativeFetchProbeSegment =
             "原生拉[\(Self.cappedTrailText(fetchAttemptTrail))]"
+    }
+
+    /// v105：会话值指纹（只进探针，绝不记原值、绝不
+    /// 进任何请求）——SHA-256 前 4 个十六进制 + 「·」
+    /// + 值长度，`s=3f9a·32` 式；无值记「-」。
+    private static func sessionFingerprint(
+        _ value: String?
+    ) -> String {
+        guard let value, !value.isEmpty else { return "-" }
+        let hex = SHA256.hash(data: Data(value.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        return "s=\(hex.prefix(4))·\(value.count)"
+    }
+
+    /// v105：仓内 sessionid 指纹——同名多枚且值不同
+    /// 时各值指纹排序后以「+」连接（多枚并存本身就
+    /// 是混串证据）；无值记「-」。
+    private static func storeSessionFingerprint(
+        _ values: [String]
+    ) -> String {
+        let distinct = Set(values.filter { !$0.isEmpty })
+        guard !distinct.isEmpty else { return "-" }
+        return distinct
+            .map { Self.sessionFingerprint($0) }
+            .sorted().joined(separator: "+")
+    }
+
+    /// v105：网页通道一发的记段口——与 recordFetch-
+    /// Attempt 同段式同发布口径，另把 verdict 存进
+    /// webSourceVerdicts[源名] 供轮转结束组装短探针。
+    private func recordWebAttempt(
+        shape: String, host: String?,
+        verdict: String, bytes: Int,
+        raw: String? = nil
+    ) {
+        webSourceVerdicts[shape] = verdict
+        recordFetchAttempt(
+            domain: "网页", shape: shape, host: host,
+            verdict: verdict, bytes: bytes, raw: raw)
+    }
+
+    /// v105：网页轮转短探针组装落盘（UserDefaults
+    /// `qishui.web.rotationProbe`，覆盖写、短串）——
+    /// 三源指纹 + 各源本轮判读（未打的源不拼判读）。
+    /// 本轮一源未打（无凭证上下文）时不写，免把上轮
+    /// 对账值冲成全「-」。
+    private func writeWebRotationProbe(
+        jarFP: String, netFP: String, storeFP: String
+    ) {
+        guard !webSourceVerdicts.isEmpty else { return }
+        var text = "网页轨"
+        text += " 罐指[\(jarFP)]"
+        if let verdict = webSourceVerdicts["罐"] {
+            text += ":\(verdict)"
+        }
+        text += " 网指[\(netFP)]"
+        if let verdict = webSourceVerdicts["网"] {
+            text += ":\(verdict)"
+        }
+        text += " 仓指[\(storeFP)]"
+        if let verdict = webSourceVerdicts["仓"] {
+            text += ":\(verdict)"
+        }
+        UserDefaults.standard.set(
+            text, forKey: Self.webRotationProbeDefaultsKey)
+    }
+
+    /// v105：罐源 cookie 整集（jarPreferred 且罐在
+    /// 时）——sessionid / sessionid_ss / sid_tt /
+    /// sid_guard / uid_tt 有哪枚摘哪枚，至少摘得
+    /// sessionid 或 sessionid_ss 才成集；否则 nil。
+    /// 收藏轮转与搜索通道共用同一组装口径。
+    private func webJarCookies()
+        -> [(name: String, value: String)]? {
+        guard Self.authV6JarPreferred,
+              let jar = Self.loadPassportCookie(),
+              !jar.isEmpty else { return nil }
+        let names = ["sessionid", "sessionid_ss", "sid_tt",
+                     "sid_guard", "uid_tt"]
+        let cookies = names.compactMap {
+            name -> (name: String, value: String)? in
+            guard let value = Self.cookieValue(
+                in: jar, name: name) else { return nil }
+            return (name: name, value: value)
+        }
+        guard cookies.contains(where: {
+            $0.name == "sessionid" || $0.name == "sessionid_ss"
+        }) else { return nil }
+        return cookies
+    }
+
+    /// v105：搜索网页通道的源选择——持久赢家优先
+    /// （仓 = 不碰仓、罐 = 整集），赢家缺位 / 罐源不
+    /// 可用时回落网源（nativeHeader 胜者头摘
+    /// sessionid 一枚）；皆不可用回 nil（搜索不打
+    /// 网页发）。搜索回数不写赢家（赢家只由收藏轮
+    /// 转的回数定，见 nativeLikedSongs）。
+    private func webSearchSource()
+        -> (shape: String,
+            cookies: [(name: String, value: String)]?)? {
+        let winner = UserDefaults.standard.string(
+            forKey: Self.webWinnerSourceDefaultsKey)
+        if winner == "仓" {
+            return (shape: "仓", cookies: nil)
+        }
+        if winner == "罐", let jarCookies = webJarCookies() {
+            return (shape: "罐", cookies: jarCookies)
+        }
+        guard let header = nativeHeader,
+              let sessionID = Self.sessionIDValue(
+                fromHeader: header) else { return nil }
+        return (shape: "网",
+                cookies: [(name: "sessionid",
+                           value: sessionID)])
+    }
+
+    /// v105：搜索网页通道一页（与原生 search 同端点
+    /// 同参数，只换通道）——经 QishuiWebChannel 同一
+    /// 宿主 fetch /luna/pc/search/track，回包摘录同
+    /// nativeGET 口径写 lastNativeRawExcerpt（供最终
+    /// 错误文案附原文）；非 2xx / 不可解析 / 信封码
+    /// 非 0 / 通道失败一律回 nil（由 search 收口）。
+    private func webChannelSearchRoot(
+        keyword: String, cursor: String,
+        source: (shape: String,
+                 cookies: [(name: String, value: String)]?)
+    ) async -> [String: Any]? {
+        let host = Self.nativeReadHosts[0]
+        guard let url = nativeWebURL(
+            host: host,
+            path: "/luna/pc/search/track",
+            extra: [("q", keyword), ("cursor", cursor),
+                    ("count", "50"),
+                    ("search_method", "input")]) else {
+            return nil
+        }
+        let outcome = await QishuiWebChannel.fetchCollection(
+            cookies: source.cookies, target: url)
+        switch outcome {
+        case .failure:
+            return nil
+        case .reply(let status, let body):
+            let data = Data(body.utf8)
+            let root = QishuiJSON.parse(data)
+            Self.lastNativeRawExcerpt = Self.rawExcerptText(
+                data: data, root: root)
+            guard (200..<300).contains(status),
+                  let root,
+                  Self.nativeEnvelopeError(root) == 0 else {
+                return nil
+            }
+            return root
+        }
     }
 
     /// v101：回包原文摘录（诊断专用，只读不判读）——
@@ -1573,6 +1753,15 @@ final class QishuiClient: ObservableObject {
         Self.syncNativeSessionMarker(nickname: nil)
         noteWebLoginSuccess(nickname: nil)
         Self.authV6JarPreferred = true
+        // v105：登录后自动重试——落盘一成即在后台先
+        // 跑一遍原生收藏拉取（网页轮转在内）：常驻赢
+        // 家当场学会、短探针当场刷新，用户回首页第
+        // 一次同步即直达赢家源。回包歌曲本处不消费
+        // （首页同步走正常路重拉）；不阻塞本函数的
+        // /me 诊断与昵称返回，与之并发互不依赖。
+        Task {
+            _ = await self.nativeLikedSongs(cookie: jar)
+        }
         // 诊断 /me：摘不到 sessionid 就跳过（落盘已成）。
         guard let header = Self.nativeSessionCookieHeader(
             from: jar) else { return nil }
@@ -3282,8 +3471,12 @@ final class QishuiClient: ObservableObject {
     /// 先清仓内受管名字旧值防遮蔽。本函数判读与成
     /// 集口径逐字不变，段式 shape 随源名记「网页·
     /// 罐·lq」/「网页·网·lq」。
+    /// v105：入参 cookie 集改 Optional——nil 为第三
+    /// 源「仓」：宿主完全不删不写、仓保持原样发射
+    /// （见 V105-NOTES）；判读改走 recordWebAttempt
+    /// （记段 + 存 webSourceVerdicts 供短探针）。
     private func webChannelLikedSongs(
-        cookies: [(name: String, value: String)],
+        cookies: [(name: String, value: String)]?,
         trailShape: String
     ) async -> [Song]? {
         let host = Self.nativeReadHosts[0]
@@ -3297,24 +3490,24 @@ final class QishuiClient: ObservableObject {
             cookies: cookies, target: url)
         switch outcome {
         case .failure(let message):
-            recordFetchAttempt(
-                domain: "网页", shape: trailShape, host: host,
+            recordWebAttempt(
+                shape: trailShape, host: host,
                 verdict: "码-1", bytes: 0,
                 raw: String(message.prefix(200)))
             return nil
         case .reply(let status, let body):
             let data = Data(body.utf8)
             guard (200..<300).contains(status) else {
-                recordFetchAttempt(
-                    domain: "网页", shape: trailShape, host: host,
+                recordWebAttempt(
+                    shape: trailShape, host: host,
                     verdict: "码\(status)", bytes: data.count,
                     raw: Self.rawExcerptText(
                         data: data, root: QishuiJSON.parse(data)))
                 return nil
             }
             guard let root = QishuiJSON.parse(data) else {
-                recordFetchAttempt(
-                    domain: "网页", shape: trailShape, host: host,
+                recordWebAttempt(
+                    shape: trailShape, host: host,
                     verdict: "码-2", bytes: data.count,
                     raw: Self.rawExcerptText(
                         data: data, root: nil))
@@ -3326,8 +3519,8 @@ final class QishuiClient: ObservableObject {
                     ? QishuiJSON.num(root, key)
                     : QishuiJSON.num(dataDict, key)
                 if code != 0 {
-                    recordFetchAttempt(
-                        domain: "网页", shape: trailShape, host: host,
+                    recordWebAttempt(
+                        shape: trailShape, host: host,
                         verdict: "码\(code)", bytes: data.count,
                         raw: Self.rawExcerptText(
                             data: data, root: root))
@@ -3370,16 +3563,16 @@ final class QishuiClient: ObservableObject {
                     && (Set(root.keys).isSubset(
                             of: ["status_info", "status_code"])
                         || data.count <= 200)
-                recordFetchAttempt(
-                    domain: "网页", shape: trailShape, host: host,
+                recordWebAttempt(
+                    shape: trailShape, host: host,
                     verdict: emptyEnvelope ? "空" : "码0",
                     bytes: data.count,
                     raw: Self.rawExcerptText(
                         data: data, root: root))
                 return nil
             }
-            recordFetchAttempt(
-                domain: "网页", shape: trailShape, host: host,
+            recordWebAttempt(
+                shape: trailShape, host: host,
                 verdict: "回\(songs.count)", bytes: data.count)
             return songs
         }
@@ -3412,6 +3605,7 @@ final class QishuiClient: ObservableObject {
         // v93：逐发轨迹按轮重置（recordFetchAttempt 逐
         // 发累积发布，见轨迹注）。
         fetchAttemptTrail = []
+        webSourceVerdicts = [:]
         // v86：候选制优先——有候选表先走候选路（逐枚试
         // 到真数据）；无候选表走下方旧罐路（回退，逐字
         // 旧行为）。
@@ -3421,41 +3615,30 @@ final class QishuiClient: ObservableObject {
         // 通道多源轮转（见 V104-NOTES 与
         // webChannelLikedSongs）——v103 设备实证通
         // 道已过风控静默层、被业务层拒的是注入的罐
-        // sessionid（码 1000016），本版逐源各打一发
-        // 验会话本身：源一「罐」= jarPreferred 且罐
-        // 在时，罐内 sessionid / sessionid_ss /
-        // sid_tt / sid_guard / uid_tt 整集写仓（有哪
-        // 枚写哪枚，至少摘得 sessionid 或
-        // sessionid_ss 才成源）；源二「网」= 候选胜
-        // 者裸 sessionid 一枚（无候选回落入参
-        // cookie 摘值，同 v103 第三路）。开打前先记
-        // 一段仓内 qishui.com 域 cookie 名字清单
-        // （只记名不记值）；任一源成集直接收口（胜
-        // 者记不落，写路口径不变）；业务码 / 0 首 /
-        // 失败只记段、落下一源；两源皆败原样落下方
-        // 既有轮转。
-        var webSources: [(
-            shape: String,
-            cookies: [(name: String, value: String)]
-        )] = []
-        if Self.authV6JarPreferred,
-           let jar = Self.loadPassportCookie(), !jar.isEmpty {
-            let jarNames = ["sessionid", "sessionid_ss",
-                            "sid_tt", "sid_guard", "uid_tt"]
-            let jarCookies = jarNames.compactMap {
-                name -> (name: String, value: String)? in
-                guard let value = Self.cookieValue(
-                    in: jar, name: name) else { return nil }
-                return (name: name, value: value)
-            }
-            if jarCookies.contains(where: {
-                $0.name == "sessionid"
-                    || $0.name == "sessionid_ss"
-            }) {
-                webSources.append(
-                    (shape: "罐", cookies: jarCookies))
-            }
-        }
+        // sessionid（码 1000016），逐源各打一发验
+        // 会话本身：源「罐」= jarPreferred 且罐在时
+        // 整集写仓；源「网」= 候选胜者裸 sessionid
+        // 一枚（无候选回落入参 cookie 摘值，同
+        // v103 第三路）。任一源成集直接收口（写路
+        // 口径不变）；业务码 / 0 首 / 失败只记段、
+        // 落下一源；全败原样落下方既有轮转。
+        // v105（见 V105-NOTES）：① 轮转次序定为
+        // 仓快照 → 源·仓（不碰仓，仓内有 sessionid
+        // 才打）→ 源·罐 → 源·网；② 三源 sessionid
+        // 以指纹（SHA-256 前 4 位 + 长度，绝不记原
+        // 值）连同各源判读进持久短探针，轮转结束
+        // 落盘、对账混串；③ 任一源回数即把源名落
+        // 盘为常驻赢家（qishui.web.winnerSource），
+        // 此后每轮先打赢家源、全轮转兜底不变；
+        // ④ 仓名字清单只在与上轮不同才记、且记点
+        // 在轮转之后——不占轨迹首段（首段恒为轮转
+        // 第一发的判读段）。
+        let jarCookies = webJarCookies()
+        let jarSessionID = jarCookies?.first(where: {
+            $0.name == "sessionid"
+        })?.value ?? jarCookies?.first(where: {
+            $0.name == "sessionid_ss"
+        })?.value
         var winnerID = candidates.first?.value
         if winnerID == nil,
            let header = Self.nativeSessionCookieHeader(
@@ -3463,29 +3646,73 @@ final class QishuiClient: ObservableObject {
             winnerID = Self.sessionIDValue(
                 fromHeader: header)
         }
-        if let winnerID, !winnerID.isEmpty {
+        if winnerID?.isEmpty == true { winnerID = nil }
+        // 仓快照先于任何一发（卫生删除后仓原值不
+        // 可复得）：名字清单 + 全部 sessionid 值。
+        let storeSnapshot = await QishuiWebChannel
+            .qishuiStoreSnapshot()
+        var webSources: [(
+            shape: String,
+            cookies: [(name: String, value: String)]?
+        )] = []
+        if !storeSnapshot.sessionIDs.isEmpty {
+            webSources.append((shape: "仓", cookies: nil))
+        }
+        if let jarCookies {
+            webSources.append(
+                (shape: "罐", cookies: jarCookies))
+        }
+        if let winnerID {
             webSources.append((
                 shape: "网",
                 cookies: [(name: "sessionid",
                            value: winnerID)]))
         }
-        if !webSources.isEmpty {
-            let storeNames = await QishuiWebChannel
-                .qishuiStoreCookieNames()
-            recordTrailNote(
-                "仓[qishui.com:"
-                    + (storeNames.isEmpty
-                        ? "-"
-                        : storeNames.joined(separator: ","))
-                    + "]")
-            for source in webSources {
-                if let songs = await webChannelLikedSongs(
-                    cookies: source.cookies,
-                    trailShape: source.shape) {
-                    return songs
-                }
+        // 常驻赢家先打（仍在者才提序），其余按
+        // 仓 → 罐 → 网原序兜底。
+        if let winner = UserDefaults.standard.string(
+            forKey: Self.webWinnerSourceDefaultsKey),
+           let idx = webSources.firstIndex(where: {
+               $0.shape == winner
+           }), idx != 0 {
+            let first = webSources.remove(at: idx)
+            webSources.insert(first, at: 0)
+        }
+        let jarFP = Self.sessionFingerprint(jarSessionID)
+        let netFP = Self.sessionFingerprint(winnerID)
+        let storeFP = Self.storeSessionFingerprint(
+            storeSnapshot.sessionIDs)
+        for source in webSources {
+            if let songs = await webChannelLikedSongs(
+                cookies: source.cookies,
+                trailShape: source.shape) {
+                UserDefaults.standard.set(
+                    source.shape,
+                    forKey: Self.webWinnerSourceDefaultsKey)
+                writeWebRotationProbe(
+                    jarFP: jarFP, netFP: netFP,
+                    storeFP: storeFP)
+                return songs
             }
         }
+        // 仓名字清单：与上轮不同才记，记点在轮转
+        // 之后且轨迹非空——永不占首段。
+        let storeNamesText = storeSnapshot.names.isEmpty
+            ? "-" : storeSnapshot.names.joined(
+                separator: ",")
+        if UserDefaults.standard.string(
+            forKey: Self.webStoreNamesDefaultsKey)
+            != storeNamesText {
+            UserDefaults.standard.set(
+                storeNamesText,
+                forKey: Self.webStoreNamesDefaultsKey)
+            if !fetchAttemptTrail.isEmpty {
+                recordTrailNote(
+                    "仓[qishui.com:\(storeNamesText)]")
+            }
+        }
+        writeWebRotationProbe(
+            jarFP: jarFP, netFP: netFP, storeFP: storeFP)
         // v99：auth-v6 罐优先两发（见 V99-NOTES）——扫
         // 码落盘的 passport 罐此前在轮转里只以整罐
         // 「PC全」形被拉过，罐摘裸 sessionid 的安卓形
@@ -4662,28 +4889,81 @@ extension QishuiClient {
         // v101：摘录按次清零——catch / 0 结果只附本次
         // 搜索自己收到的回包，不串上一次的陈旧摘录。
         Self.lastNativeRawExcerpt = ""
+        // v105：URLSession 原生路先行（翻页 + 解析抽
+        // 共用 searchPageLoop，与网页通道同口径）；
+        // 抛错先不收口——网页通道兜底后再按 v101 口
+        // 径抛（原文摘录以最后收到的回包为准）。
+        var nativeError: Error?
+        var songs: [Song] = []
+        do {
+            songs = try await searchPageLoop { cursor in
+                try await self.nativeGET(
+                    path: "/luna/pc/search/track",
+                    extra: [("q", keyword),
+                            ("cursor", cursor),
+                            ("count", "50"),
+                            ("search_method", "input")])
+            }
+        } catch {
+            if error is CancellationError { throw error }
+            nativeError = error
+        }
+        if !songs.isEmpty { return songs }
+        // v105：原生路解析失败 / 0 结果 → 网页通道兜
+        // 底（赢家源，无赢家用网源候选；同一
+        // QishuiWebChannel 宿主，只换通道不换参数与
+        // 解析，见 webChannelSearchRoot）。网页路失
+        // 败按空收口，落下方统一收口。
+        if let source = webSearchSource() {
+            let webSongs = (try? await searchPageLoop {
+                cursor in
+                guard let root = await self
+                    .webChannelSearchRoot(
+                        keyword: keyword, cursor: cursor,
+                        source: source) else {
+                    throw QishuiError.server(
+                        "汽水网页通道搜索未回数据")
+                }
+                return root
+            }) ?? []
+            if !webSongs.isEmpty { return webSongs }
+        }
+        // 两路皆败 / 皆空：沿 v101 口径收口（抛错附
+        // 原文、0 结果附原文）。
+        if let nativeError {
+            let excerpt = Self.lastNativeRawExcerpt
+            guard !excerpt.isEmpty else { throw nativeError }
+            throw QishuiError.server(
+                nativeError.localizedDescription
+                + "〔原文:\(excerpt)〕")
+        }
+        // v101（诊断版可见化取舍）：全页 0 结果时把最后
+        // 一页回包摘录附进错误文案抛出——正常空结果亦然，
+        // 定版后应回退为静默空结果（见 V101-NOTES）。
+        let excerpt = Self.lastNativeRawExcerpt
+        if !excerpt.isEmpty {
+            throw QishuiError.server(
+                "汽水搜索无结果〔原文:\(excerpt)〕")
+        }
+        return []
+    }
+
+    /// v105：搜索翻页 + 解析共用环——fetch 按游标回
+    /// 一页 root，解析逐字沿 v87 现行口径（result_
+    /// groups 逐组取条目走 appendTracks 通用解析、
+    /// 组空回落 collectionEntriesAll；next_cursor /
+    /// has_more 先读 data.search_result、组级兜底；
+    /// 游标翻页上限 3 页）。原生路（nativeGET）与
+    /// 网页通道（webChannelSearchRoot）共用此环，
+    /// 解析口径只有一份。
+    private func searchPageLoop(
+        fetch: (String) async throws -> [String: Any]
+    ) async throws -> [Song] {
         var songs: [Song] = []
         var seen = Set<String>()
         var cursor = "0"
         for _ in 0..<3 {
-            // v101：搜索无自有探针段——nativeGET 抛错时把
-            // 其留下的回包摘录附进错误文案（UI 可见通道），
-            // 取消原样透传不附。
-            let root: [String: Any]
-            do {
-                root = try await nativeGET(
-                    path: "/luna/pc/search/track",
-                    extra: [("q", keyword), ("cursor", cursor),
-                            ("count", "50"),
-                            ("search_method", "input")])
-            } catch {
-                if error is CancellationError { throw error }
-                let excerpt = Self.lastNativeRawExcerpt
-                guard !excerpt.isEmpty else { throw error }
-                throw QishuiError.server(
-                    error.localizedDescription
-                    + "〔原文:\(excerpt)〕")
-            }
+            let root = try await fetch(cursor)
             let data = QishuiJSON.obj(root, "data")
             let source = data.isEmpty ? root : data
             var page: [Song] = []
@@ -4723,16 +5003,6 @@ extension QishuiClient {
             guard hasMore, !page.isEmpty,
                   !next.isEmpty, next != cursor else { break }
             cursor = next
-        }
-        // v101（诊断版可见化取舍）：全页 0 结果时把最后
-        // 一页回包摘录附进错误文案抛出——正常空结果亦然，
-        // 定版后应回退为静默空结果（见 V101-NOTES）。
-        if songs.isEmpty {
-            let excerpt = Self.lastNativeRawExcerpt
-            if !excerpt.isEmpty {
-                throw QishuiError.server(
-                    "汽水搜索无结果〔原文:\(excerpt)〕")
-            }
         }
         return songs
     }
@@ -8784,8 +9054,27 @@ private final class QishuiWebChannel {
         return Set(names).sorted()
     }
 
+    /// v105：仓快照——qishui.com 域 cookie 的名字清
+    /// 单 + 全部 sessionid 值（按仓内原序，含同名多
+    /// 枚）。供轮转驱动在任何一发之前读取：仓指纹与
+    /// 源·仓的发射资格都以此为准（卫生删除后仓原值
+    /// 不可复得）。sessionid 值只在调用方内部用于组
+    /// 装指纹，绝不落盘明文。
+    static func qishuiStoreSnapshot() async
+        -> (names: [String], sessionIDs: [String]) {
+        let store = WKWebsiteDataStore.default()
+            .httpCookieStore
+        let cookies = await allCookies(of: store)
+            .filter { $0.domain.hasSuffix("qishui.com") }
+        return (
+            names: Set(cookies.map { $0.name }).sorted(),
+            sessionIDs: cookies
+                .filter { $0.name == "sessionid" }
+                .map { $0.value })
+    }
+
     static func fetchCollection(
-        cookies: [(name: String, value: String)],
+        cookies: [(name: String, value: String)]?,
         target: URL
     ) async -> QishuiWebFetchOutcome {
         let configuration = WKWebViewConfiguration()
@@ -8813,30 +9102,35 @@ private final class QishuiWebChannel {
         // path / / secure / +7 天，同 v103 单枚口径
         // 扩到整集）；整集一枚都构造不出按 v103 的
         // cookie 构造失败口径回 failure。
+        // v105：cookies 为 nil = 源·仓——完全不删不
+        // 写，仓保持进轮转时的原样，凭仓内既有
+        // cookie 发射（下方清仓 / 写入整段跳过）。
         let cookieStore = webView.configuration
             .websiteDataStore.httpCookieStore
-        await Self.purgeManagedCookies(from: cookieStore)
-        let httpCookies = cookies.compactMap {
-            pair -> HTTPCookie? in
-            HTTPCookie(properties: [
-                .domain: ".qishui.com",
-                .path: "/",
-                .name: pair.name,
-                .value: pair.value,
-                .secure: "TRUE",
-                .expires: Date(
-                    timeIntervalSinceNow: 7 * 24 * 3600),
-            ])
-        }
-        guard !httpCookies.isEmpty else {
-            return .failure("err:cookie 构造失败")
-        }
-        for httpCookie in httpCookies {
-            await withCheckedContinuation { (
-                continuation: CheckedContinuation<Void, Never>
-            ) in
-                cookieStore.setCookie(httpCookie) {
-                    continuation.resume()
+        if let cookies {
+            await Self.purgeManagedCookies(from: cookieStore)
+            let httpCookies = cookies.compactMap {
+                pair -> HTTPCookie? in
+                HTTPCookie(properties: [
+                    .domain: ".qishui.com",
+                    .path: "/",
+                    .name: pair.name,
+                    .value: pair.value,
+                    .secure: "TRUE",
+                    .expires: Date(
+                        timeIntervalSinceNow: 7 * 24 * 3600),
+                ])
+            }
+            guard !httpCookies.isEmpty else {
+                return .failure("err:cookie 构造失败")
+            }
+            for httpCookie in httpCookies {
+                await withCheckedContinuation { (
+                    continuation: CheckedContinuation<Void, Never>
+                ) in
+                    cookieStore.setCookie(httpCookie) {
+                        continuation.resume()
+                    }
                 }
             }
         }
