@@ -745,6 +745,30 @@ final class QishuiSignerStore: ObservableObject {
         }
     }
 
+    /// v107：redirect 补捞——用与本签名器**同一**
+    /// websiteDataStore 的临时 WKWebView 加载给定
+    /// URL，等主帧导航结束或 8 秒超时即返回（成败
+    /// 不抛）：跳转链上的 Set-Cookie 由 WebKit 直接
+    /// 落进共享 httpCookieStore，随后 harvestCookies
+    /// 即可捞到。不用签名器自己的 webView 导航：它
+    /// 承载签名桥 host 页，导航走开 __qishuiRequest
+    /// 就没了；签名器亦无现成 load 方法（只有 init
+    /// 的 loadHTMLString）。等待口径见 QishuiNavi-
+    /// gationWaiter。
+    func followRedirect(_ url: URL) async {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore =
+            webView.configuration.websiteDataStore
+        let temp = WKWebView(
+            frame: .zero, configuration: configuration)
+        temp.customUserAgent = QishuiAuthV6.userAgent
+        let waiter = QishuiNavigationWaiter()
+        temp.navigationDelegate = waiter
+        await waiter.load(temp, url: url)
+        temp.stopLoading()
+        temp.navigationDelegate = nil
+    }
+
     private func callJS(
         _ functionBody: String, arguments: [String: Any]
     ) async throws -> Any? {
@@ -763,6 +787,63 @@ final class QishuiSignerStore: ObservableObject {
                 }
             }
         }
+    }
+}
+
+/// v107：一次性导航等待器——主帧 didFinish / 任一
+/// didFail / 8 秒超时，先到者恢复续体（NSLock 保证
+/// 只恢复一次）。供 followRedirect 的临时 WebView 用。
+private final class QishuiNavigationWaiter: NSObject,
+    WKNavigationDelegate {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var resumed = false
+
+    func load(_ webView: WKWebView, url: URL) async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            self.continuation = continuation
+            lock.unlock()
+            webView.load(URLRequest(url: url))
+            Task {
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                self.resumeOnce()
+            }
+        }
+    }
+
+    private func resumeOnce() {
+        lock.lock()
+        if resumed {
+            lock.unlock()
+            return
+        }
+        resumed = true
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume()
+    }
+
+    func webView(
+        _ webView: WKWebView, didFinish navigation: WKNavigation!
+    ) {
+        resumeOnce()
+    }
+
+    func webView(
+        _ webView: WKWebView, didFail navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        resumeOnce()
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        resumeOnce()
     }
 }
 
@@ -867,6 +948,10 @@ struct QishuiAuthV6LoginView: View {
         // 合并串在本轮继续垫底（poll 拼入新 session_
         // cookie 后，残留旧值仍可能经捞罐/parse 盖人）。
         Self.stripSessionCookiesFromConfig()
+        // v107：strip 后 cookie 为空（退出/首登态）时
+        // 换一对新设备身份再取码（见 rotateDeviceIden-
+        // tityIfCookieEmpty），扮首次登录逼正文下发整串。
+        Self.rotateDeviceIdentityIfCookieEmpty()
         do {
             let request = QishuiAuthV6.buildGetQrCodeRequest()
             let response = try await signer.request(request)
@@ -1004,7 +1089,9 @@ struct QishuiAuthV6LoginView: View {
     /// 中键名记进探针（无命中记空表，供判读区分「罐
     /// 里根本没有」与「没捞」）。v106：合并改新会话
     /// 优先（见函数内注），探针同段加记跳过数「跳N」。
-    private func harvestSignerCookies() async {
+    /// v107：加轮次参数（默认 1，探针输出不变）；
+    /// redirect 补捞后的第二轮以 round: 2 记「捞罐2」。
+    private func harvestSignerCookies(round: Int = 1) async {
         let cookies = await signer.harvestCookies()
         let matched = cookies.filter {
             $0.domain.contains("qishui.com")
@@ -1032,8 +1119,9 @@ struct QishuiAuthV6LoginView: View {
             }
             parts.append("\(cookie.name)=\(cookie.value)")
         }
+        let probeName = round > 1 ? "捞罐\(round)" : "捞罐"
         QishuiAuthV6.appendPollProbe(
-            "捞罐[\(hits.joined(separator: ","))]跳\(skipped)")
+            "\(probeName)[\(hits.joined(separator: ","))]跳\(skipped)")
         syncPollProbe()
         guard !hits.isEmpty, !parts.isEmpty else { return }
         let harvested = parts.joined(separator: "; ")
@@ -1082,12 +1170,47 @@ struct QishuiAuthV6LoginView: View {
         }
     }
 
+    /// v107：新设备身份——strip 后 config.cookie 为
+    /// 空（退出/首登态）时重新生成 device_id /
+    /// install_id 写回持久化，扮首次登录逼服务器在
+    /// confirmed 正文恢复下发整串 session_cookie（设
+    /// 备实证：已反复授权的持久 device_id 只回
+    /// redirect_url + 仓内残缺子集，见 V107-NOTES）。
+    /// 生成口径与 QishuiAuthV6.ensureIdentity 逐字
+    /// 同：randomDigits(16, firstMax: 8) / (15, 同)。
+    /// cookie 非空的复扫流程不换身份；命中记探针
+    /// 「新身份1」。
+    private static func rotateDeviceIdentityIfCookieEmpty() {
+        let runtime = QishuiAuthV6Runtime.shared
+        guard runtime.getConfig().cookie.isEmpty else { return }
+        runtime.updateConfig {
+            $0.deviceId = QishuiAuthV6.randomDigits(
+                16, firstMax: 8)
+            $0.installId = QishuiAuthV6.randomDigits(
+                15, firstMax: 8)
+        }
+        QishuiAuthV6.appendPollProbe("新身份1")
+    }
+
+    /// v107：从 confirmed 回包原文取 data.redirect_url
+    /// （非空且能成 URL 才回，其余回 nil 不补捞）。
+    private static func redirectURL(fromRaw raw: String) -> URL? {
+        guard let envelope = QishuiJSON.parse(Data(raw.utf8))
+        else { return nil }
+        let value = QishuiJSON.str(
+            QishuiJSON.obj(envelope, "data"), "redirect_url")
+        guard !value.isEmpty else { return nil }
+        return URL(string: value)
+    }
+
     /// v100：confirmed 的收尾——正文没带 cookie 时
     /// 两道补捞：先捞签名器 cookie 罐；仍无会话类
     /// cookie 则多轮询最多 4 发（2.5 秒一发，照单发
     /// 口径重发 check，出错即停、合并到即停）；仍无
     /// 照常走 finishLogin，但终局状态行附最后一发
     /// 回包原文截断（fallbackRaw，见 finishLogin）。
+    /// v107：在多轮询兜底之前加一道 redirect 补捞
+    /// （见函数内注）。
     private func confirmAndFinish(
         token: String, lastRaw: String
     ) async {
@@ -1095,6 +1218,20 @@ struct QishuiAuthV6LoginView: View {
         if configHasSessionCookie() {
             await finishLogin()
             return
+        }
+        // v107：redirect 补捞——confirmed 正文仍无整串
+        // 且 data 带 redirect_url 时（设备实证），跟随
+        // 该 URL 让 WebKit 把跳转链的 Set-Cookie 落进
+        // 共享罐，再捞一轮（探针记「捞罐2」）；命中即
+        // 收口，未命中才走下面的多轮询兜底。
+        if let redirectURL = Self.redirectURL(fromRaw: lastRaw) {
+            await signer.followRedirect(redirectURL)
+            if Task.isCancelled { return }
+            await harvestSignerCookies(round: 2)
+            if configHasSessionCookie() {
+                await finishLogin()
+                return
+            }
         }
         var raw = lastRaw
         for _ in 0..<4 {
