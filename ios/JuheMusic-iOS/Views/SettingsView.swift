@@ -20,7 +20,7 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v112")
+                        Text("iOS 版 v113")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
@@ -61,17 +61,30 @@ struct SettingsView: View {
                     // v35（ITEM F）：本区只留三平台登录/退出行——
                     // 过期重扫行与说明小字全部删除（汽水过期状态
                     // 仍在首页诊断与搜索列明示，不在本区重复）。
-                    // v86（汽水合并一行，用户拍板）：汽水只剩
-                    // 这一个行——原生登录即汽水登录。标题「汽
-                    // 水音乐」，状态只看原生（passport）：显
-                    // 示 /me 昵称（无昵称退「已登录」）；开放
-                    // 面记录过期/缺失绝不影响本行显示。唯一入
-                    // 口 = 网页登录（原生收割）；退出同时清原
-                    // 生 Cookie 与开放面记录显示状态。
+                    // v113：汽水数据面切回开放面——登录主入口
+                    // 改回抖音 OAuth 扫码（复用上方 showLoginSheet
+                    // + loginSource=.qishui → QRLoginView →
+                    // LoginService.qishuiLoginFlow，唯一能签发
+                    // 开放面 record 的链，见 V113-NOTES 审计）。
+                    // 行状态先看 record 会话（数据面身份），其次
+                    // passport；退出分工：record 在场只清 record
+                    // 会话，只有 passport 在场时走既有双清。
+                    // 网页登录（passport 收割）与原生扫码
+                    // （auth-v6）保留为次入口、不再供数据面。
                     HStack {
                         Text("汽水音乐")
                         Spacer()
-                        if qishuiClient.passportLoggedIn {
+                        if let qishuiSession = sessionStore.session(
+                               for: .qishui),
+                           QishuiRecord(session: qishuiSession).isUsable {
+                            Text(qishuiSession.displayName
+                                ?? qishuiSession.accountID)
+                                .foregroundStyle(.secondary)
+                            Button("退出") {
+                                sessionStore.clear(.qishui)
+                            }
+                            .buttonStyle(.borderless)
+                        } else if qishuiClient.passportLoggedIn {
                             Text(qishuiClient.passportNickname
                                 ?? "已登录")
                                 .foregroundStyle(.secondary)
@@ -81,15 +94,16 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.borderless)
                         } else {
-                            // v98：仍是一行两个入口——网页
-                            // 登录（既有收割）+ 扫码登录
-                            // （auth-v6 passport 签名扫码，
-                            // 见 QishuiAuthV6.swift）。
+                            Button("登录") {
+                                loginSource = .qishui
+                                showLoginSheet = true
+                            }
+                            .buttonStyle(.borderless)
                             Button("网页登录") {
                                 showPassportLogin = true
                             }
                             .buttonStyle(.borderless)
-                            Button("扫码登录") {
+                            Button("原生扫码") {
                                 showAuthV6Login = true
                             }
                             .buttonStyle(.borderless)
