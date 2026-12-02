@@ -16,6 +16,12 @@ import WebKit
 /// WKWebsiteDataStore.default()（持久化），与系统 Safari
 /// 不共享，但本 App 内多次打开可复用网页登录态。
 struct QishuiWebLoginView: View {
+    /// v110：整罐收割模式（扫码页「网页登录（备用）」
+    /// 入口专用，见 V110-NOTES）——check() 的收割与
+    /// accept 验证照常跑，但绝不置 handedOff、绝不
+    /// dismiss；收割一轮后只留提示让用户手动关页。
+    /// 默认 false = 设置页既有入口行为逐字不变。
+    var harvestMode = false
     @Environment(\.dismiss) private var dismiss
     @StateObject private var store = QishuiWebViewStore()
     @State private var hint: String?
@@ -209,7 +215,13 @@ struct QishuiWebLoginView: View {
         QishuiClient.saveWebFullJar(cookies)
         validating = false
         refreshDiag()
-        if ok {
+        if harvestMode {
+            // v110：收割模式——整罐已落盘即达标，accept
+            // 结论不否决、页面不自关（旧会话正是被 /me
+            // 口径认过的那枚，自关会把新鲜登录堵死，
+            // 见 V110-NOTES）；提示用户手动关页同步。
+            hint = "已收割整罐，可以点『取消』关闭页面、回首页同步"
+        } else if ok {
             handedOff = true
             dismiss()
         } else {
