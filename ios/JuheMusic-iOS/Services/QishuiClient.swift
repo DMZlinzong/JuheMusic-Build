@@ -1715,6 +1715,29 @@ final class QishuiClient: ObservableObject {
         }
     }
 
+    /// v106：用扁平字典重拼 passport 罐串——每名
+    /// 一值（dict 本身即去重结果）；顺序：会话四名
+    /// （sessionid、sessionid_ss、sid_tt、sid_guard）
+    /// 优先在前，其余按名排序。原始 jar 串同名可重
+    /// 复、parse 后写覆盖会让旧值盖住新会话，故存
+    /// 罐只存这份重拼串。dict 为空回空串（调用方
+    /// 回退原始 jar）。
+    private static func rebuiltPassportJarString(
+        from dict: [String: String]
+    ) -> String {
+        let priority = [
+            "sessionid", "sessionid_ss", "sid_tt",
+            "sid_guard",
+        ]
+        var names = priority.filter { dict[$0] != nil }
+        names += dict.keys
+            .filter { !priority.contains($0) }
+            .sorted()
+        return names
+            .map { "\($0)=\(dict[$0] ?? "")" }
+            .joined(separator: "; ")
+    }
+
     /// v99：auth-v6 扫码登录收口——passport 会话无条件
     /// 落盘（设计见 V99-NOTES）。v98 设备实证：扫码全
     /// 程走通、session_cookie 已到手，却被 acceptWeb-
@@ -1741,6 +1764,14 @@ final class QishuiClient: ObservableObject {
         candidates: [QishuiSessionCandidate]
     ) async -> String? {
         guard !jar.isEmpty else { return nil }
+        // v106：存罐去毒——用入参 dict 重拼去重罐串
+        // 后存（每名一值、新会话即 dict 里的值），不
+        // 存原始 jar 串；重拼串同时供下方自动重试与
+        // /me 诊断摘头，免得那两处仍从原始串读到旧
+        // 值。dict 空（异常）才回退原始 jar。
+        let rebuiltJar = Self.rebuiltPassportJarString(
+            from: dict)
+        let storedJar = rebuiltJar.isEmpty ? jar : rebuiltJar
         if !candidates.isEmpty {
             var stored = candidates
             for idx in stored.indices {
@@ -1748,7 +1779,7 @@ final class QishuiClient: ObservableObject {
             }
             Self.saveSessionCandidates(stored)
         }
-        savePassportCookie(jar)
+        savePassportCookie(storedJar)
         Self.syncNativeSessionMarker(nickname: nil)
         noteWebLoginSuccess(nickname: nil)
         Self.authV6JarPreferred = true
@@ -1759,11 +1790,11 @@ final class QishuiClient: ObservableObject {
         // （首页同步走正常路重拉）；不阻塞本函数的
         // /me 诊断与昵称返回，与之并发互不依赖。
         Task {
-            _ = await self.nativeLikedSongs(cookie: jar)
+            _ = await self.nativeLikedSongs(cookie: storedJar)
         }
         // 诊断 /me：摘不到 sessionid 就跳过（落盘已成）。
         guard let header = Self.nativeSessionCookieHeader(
-            from: jar) else { return nil }
+            from: storedJar) else { return nil }
         let recordDomain = candidates.first?.domain ?? "罐"
         let recordName = candidates.first?.name ?? "sessionid"
         let recordLength = candidates.first?.value.count
