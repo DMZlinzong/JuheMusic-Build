@@ -805,6 +805,12 @@ final class QishuiClient: ObservableObject {
         "qishui.web.fullJar"
     private static let webFullJarProbeDefaultsKey =
         "qishui.web.fullJarProbe"
+    /// v112：网页登录候选表（带域名）独立存键——与
+    /// passport 候选表（qishui.passport.sessionCand-
+    /// idates）分开存、互不覆盖；网页通道「裸发」的
+    /// 候选来源（见 V112-NOTES）。
+    private static let webSessionCandidatesDefaultsKey =
+        "qishui.web.sessionCandidates"
 
     static var mineradioWebPreferred: Bool {
         get {
@@ -1107,6 +1113,11 @@ final class QishuiClient: ObservableObject {
     /// 存入，轮转结束组装持久短探针（指纹对账）。
     /// nativeLikedSongs 每轮开始时重置。
     private var webSourceVerdicts: [String: String] = [:]
+    /// v112：裸发逐候选探针段（「裸指[fp]:判读」，
+    /// 发射序）——writeWebRotationProbe 组装时拼在
+    /// 「网页轨」之后、网罐段之前（轮转次序同）；
+    /// nativeLikedSongs 每轮重置（见 V112-NOTES）。
+    private var webBareProbeSegments: [String] = []
 
     /// v81：原生拉探针段幂等拼尾——段为空、或
     /// lastCollectionProbe 已含该段时不重复拼。
@@ -1237,6 +1248,12 @@ final class QishuiClient: ObservableObject {
     ) {
         guard !webSourceVerdicts.isEmpty else { return }
         var text = "网页轨"
+        // v112：裸发段紧随其后（轮转次序同：裸发先于
+        // 网罐两发）——逐候选一段「裸指[fp]:判读」，
+        // 见 webBareProbeSegments。
+        for segment in webBareProbeSegments {
+            text += " " + segment
+        }
         // v109：网罐段居首（轮转次序同：网罐两发先于
         // 既有源）——指纹在场才拼段，打过的两发各缀
         // 判读（见 V109-NOTES）。
@@ -1417,6 +1434,63 @@ final class QishuiClient: ObservableObject {
         }
     }
 
+    /// v112：网页登录候选表落盘——登录页 check()
+    /// 收割同拍调用，入参即 readSessionCandidates
+    /// 的结果（domain+name+value，仅 sessionid /
+    /// sessionid_ss）；存前再过滤一遍（同名两名、
+    /// 非空值）防调用方口径漂移。存键
+    /// `qishui.web.sessionCandidates`，与 passport
+    /// 候选表分开存、互不覆盖（见 V112-NOTES）。
+    static func saveWebSessionCandidates(
+        _ candidates: [QishuiSessionCandidate]
+    ) {
+        let clean = candidates.filter {
+            ($0.name == "sessionid"
+                || $0.name == "sessionid_ss")
+                && !$0.value.isEmpty
+        }
+        if let data = try? JSONEncoder().encode(clean) {
+            UserDefaults.standard.set(
+                data, forKey: webSessionCandidatesDefaultsKey)
+        }
+    }
+
+    /// v112：网页候选表读回（存取口径与 passport
+    /// 候选表 loadSessionCandidates 同构）。
+    static func loadWebSessionCandidates()
+        -> [QishuiSessionCandidate] {
+        guard let data = UserDefaults.standard.data(
+                forKey: webSessionCandidatesDefaultsKey),
+              let decoded = try? JSONDecoder().decode(
+                [QishuiSessionCandidate].self, from: data)
+        else { return [] }
+        return decoded
+    }
+
+    /// v112：裸发候选值——网页候选表中 name ==
+    /// sessionid 的值，douyin 域优先（网页会话本
+    /// 出身，其值即 Mineradio 收割口径的那枚）、
+    /// 按值去重保序、最多 2 枚依次试。无候选回空
+    /// 数组（裸发不入轮转）。
+    private func webBareCandidateValues() -> [String] {
+        let sessionIDs = Self.loadWebSessionCandidates()
+            .filter { $0.name == "sessionid"
+                && !$0.value.isEmpty }
+        let ordered = sessionIDs.filter {
+            $0.domain.contains("douyin.com")
+        } + sessionIDs.filter {
+            !$0.domain.contains("douyin.com")
+        }
+        var seen: Set<String> = []
+        var values: [String] = []
+        for candidate in ordered
+        where seen.insert(candidate.value).inserted {
+            values.append(candidate.value)
+            if values.count == 2 { break }
+        }
+        return values
+    }
+
     /// v105：搜索网页通道的源选择——持久赢家优先
     /// （仓 = 不碰仓、罐 = 整集），赢家缺位 / 罐源不
     /// 可用时回落网源（nativeHeader 胜者头摘
@@ -1428,6 +1502,17 @@ final class QishuiClient: ObservableObject {
             cookies: [(name: String, value: String)]?)? {
         let winner = UserDefaults.standard.string(
             forKey: Self.webWinnerSourceDefaultsKey)
+        // v112：赢家「裸」——首枚网页候选裸发（通道
+        // 侧由 webChannelSearchRoot 对 shape「裸」转
+        // 调 fetchCollectionBare：快照-清仓-单枚-
+        // 发-恢复，见 V112-NOTES）；候选缺位回落下
+        // 方既有源口径。
+        if winner == "裸",
+           let value = webBareCandidateValues().first {
+            return (shape: "裸",
+                    cookies: [(name: "sessionid",
+                               value: value)])
+        }
         if winner == "仓" {
             return (shape: "仓", cookies: nil)
         }
@@ -1486,8 +1571,25 @@ final class QishuiClient: ObservableObject {
                     ("search_method", "input")]) else {
             return nil
         }
-        let outcome = await QishuiWebChannel.fetchCollection(
-            cookies: source.cookies, target: url)
+        // v112：赢家「裸」的搜索发同收藏裸发口径——
+        // cookies 只带候选 sessionid 一枚，转调通道
+        // 裸发入口（快照-清仓-单枚-发-恢复，见
+        // V112-NOTES）；摘不出值按通道失败收口。
+        let outcome: QishuiWebFetchOutcome
+        if source.shape == "裸" {
+            if let sessionID = source.cookies?.first(
+                where: { $0.name == "sessionid" })?.value,
+               !sessionID.isEmpty {
+                outcome = await QishuiWebChannel
+                    .fetchCollectionBare(
+                        sessionID: sessionID, target: url)
+            } else {
+                outcome = .failure("err:裸发候选缺位")
+            }
+        } else {
+            outcome = await QishuiWebChannel.fetchCollection(
+                cookies: source.cookies, target: url)
+        }
         switch outcome {
         case .failure:
             return nil
@@ -3686,10 +3788,16 @@ final class QishuiClient: ObservableObject {
     /// 源「仓」：宿主完全不删不写、仓保持原样发射
     /// （见 V105-NOTES）；判读改走 recordWebAttempt
     /// （记段 + 存 webSourceVerdicts 供短探针）。
+    /// v112：bareSessionID 非 nil 为源「裸」——转调
+    /// 通道裸发入口 fetchCollectionBare（快照-清仓-
+    /// 只写这一枚 sessionid-发-恢复），cookies 入参
+    /// 不用（调用方传 nil）；URL / 主机 / 判读 / 成
+    /// 集口径与其余源逐字同（见 V112-NOTES）。
     private func webChannelLikedSongs(
         cookies: [(name: String, value: String)]?,
         trailShape: String,
-        hostOverride: String? = nil
+        hostOverride: String? = nil,
+        bareSessionID: String? = nil
     ) async -> [Song]? {
         // v108：罐网发传 nativeFetchHosts[0]（网形主
         // 机序 api 先行）；其余发逐字旧口径
@@ -3702,8 +3810,15 @@ final class QishuiClient: ObservableObject {
             extra: [("cursor", ""), ("count", "50")]) else {
             return nil
         }
-        let outcome = await QishuiWebChannel.fetchCollection(
-            cookies: cookies, target: url)
+        let outcome: QishuiWebFetchOutcome
+        if let bareSessionID {
+            outcome = await QishuiWebChannel
+                .fetchCollectionBare(
+                    sessionID: bareSessionID, target: url)
+        } else {
+            outcome = await QishuiWebChannel.fetchCollection(
+                cookies: cookies, target: url)
+        }
         switch outcome {
         case .failure(let message):
             recordWebAttempt(
@@ -3822,6 +3937,7 @@ final class QishuiClient: ObservableObject {
         // 发累积发布，见轨迹注）。
         fetchAttemptTrail = []
         webSourceVerdicts = [:]
+        webBareProbeSegments = []
         // v86：候选制优先——有候选表先走候选路（逐枚试
         // 到真数据）；无候选表走下方旧罐路（回退，逐字
         // 旧行为）。
@@ -3867,6 +3983,51 @@ final class QishuiClient: ObservableObject {
         // 可复得）：名字清单 + 全部 sessionid 值。
         let storeSnapshot = await QishuiWebChannel
             .qishuiStoreSnapshot()
+        // v112：整罐与四源指纹提前算（裸发居轮转最
+        // 前，其成功收口写探针要用到这组指纹；原计
+        // 算点在 webSources 组装之后，现整段上移，
+        // 口径逐字不变）。
+        let fullJarCookies = webFullJarCookies()
+        let jarFP = Self.sessionFingerprint(jarSessionID)
+        let netFP = Self.sessionFingerprint(winnerID)
+        let storeFP = Self.storeSessionFingerprint(
+            storeSnapshot.sessionIDs)
+        // v109：网罐指纹（sessionid 优先、缺失退
+        // sessionid_ss，与罐指同摘值口径）。
+        let fullJarSessionID = fullJarCookies?.first(
+            where: { $0.name == "sessionid" })?.value
+            ?? fullJarCookies?.first(
+                where: { $0.name == "sessionid_ss" })?.value
+        let fullJarFP = Self.sessionFingerprint(
+            fullJarSessionID)
+        // v112：源「裸」居轮转最前（见 V112-NOTES）
+        // ——Mineradio 收藏口径逐字：请求里只有
+        // sessionid 一枚 cookie（其代码注释明言整
+        // 罐触发风控）。网页候选逐枚（douyin 域优
+        // 先、去重、最多 2 枚）经通道裸发（快照-
+        // 清仓-单枚-发-恢复）各打一发：回数即赢家
+        // 「裸」收口；全败落下方既有轮转。每候选
+        // 判读拼进 webBareProbeSegments 随短探针
+        // 落盘。
+        for bareValue in webBareCandidateValues() {
+            let bareSongs = await webChannelLikedSongs(
+                cookies: nil, trailShape: "裸",
+                bareSessionID: bareValue)
+            let bareVerdict =
+                webSourceVerdicts["裸"] ?? "码-1"
+            webBareProbeSegments.append(
+                "裸指[\(Self.sessionFingerprint(bareValue))]"
+                + ":\(bareVerdict)")
+            if let bareSongs {
+                UserDefaults.standard.set(
+                    "裸",
+                    forKey: Self.webWinnerSourceDefaultsKey)
+                writeWebRotationProbe(
+                    jarFP: jarFP, netFP: netFP,
+                    storeFP: storeFP, fullJarFP: fullJarFP)
+                return bareSongs
+            }
+        }
         var webSources: [(
             shape: String,
             cookies: [(name: String, value: String)]?,
@@ -3879,8 +4040,8 @@ final class QishuiClient: ObservableObject {
         //（host nil → 通道默认 nativeReadHosts[0]
         // api5-lq + 四项 web 参数，与 URLSession
         // 安卓形第一发逐字同一条 URL）。整罐不在
-        // 场整对不入列。
-        let fullJarCookies = webFullJarCookies()
+        // 场整对不入列（fullJarCookies 已在裸发之前
+        // 提前算好，此处直接用）。
         if let fullJarCookies {
             webSources.append(
                 (shape: "网罐网", cookies: fullJarCookies,
@@ -3925,18 +4086,8 @@ final class QishuiClient: ObservableObject {
             let first = webSources.remove(at: idx)
             webSources.insert(first, at: 0)
         }
-        let jarFP = Self.sessionFingerprint(jarSessionID)
-        let netFP = Self.sessionFingerprint(winnerID)
-        let storeFP = Self.storeSessionFingerprint(
-            storeSnapshot.sessionIDs)
-        // v109：网罐指纹（sessionid 优先、缺失退
-        // sessionid_ss，与罐指同摘值口径）。
-        let fullJarSessionID = fullJarCookies?.first(
-            where: { $0.name == "sessionid" })?.value
-            ?? fullJarCookies?.first(
-                where: { $0.name == "sessionid_ss" })?.value
-        let fullJarFP = Self.sessionFingerprint(
-            fullJarSessionID)
+        // v112：四源指纹已在裸发之前提前算好（见上
+        // 方 v112 注），此处直接进轮转。
         for source in webSources {
             if let songs = await webChannelLikedSongs(
                 cookies: source.cookies,
@@ -9298,6 +9449,34 @@ private final class QishuiWebChannel {
         }
     }
 
+    /// setCookie 的续体封装（v112 裸发的单枚写入 /
+    /// 快照恢复用；既有发射路的内联写法不动）。
+    private static func setCookie(
+        _ cookie: HTTPCookie, in store: WKHTTPCookieStore
+    ) async {
+        await withCheckedContinuation { (
+            continuation: CheckedContinuation<Void, Never>
+        ) in
+            store.setCookie(cookie) {
+                continuation.resume()
+            }
+        }
+    }
+
+    /// delete 的续体封装（v112 裸发的清仓 / 恢复
+    /// 用）。
+    private static func deleteCookie(
+        _ cookie: HTTPCookie, from store: WKHTTPCookieStore
+    ) async {
+        await withCheckedContinuation { (
+            continuation: CheckedContinuation<Void, Never>
+        ) in
+            store.delete(cookie) {
+                continuation.resume()
+            }
+        }
+    }
+
     /// v104：仓内 qishui.com 域 cookie 的名字清单
     /// （去重排序，只记名不记值）——供轮转驱动在
     /// 开打前记入轨迹，先于任何一发的卫生删除与
@@ -9334,25 +9513,6 @@ private final class QishuiWebChannel {
         cookies: [(name: String, value: String)]?,
         target: URL
     ) async -> QishuiWebFetchOutcome {
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
-        let webView = WKWebView(
-            frame: .zero, configuration: configuration)
-        let waiter = QishuiWebLoadWaiter()
-        webView.navigationDelegate = waiter
-        // 挂当前 key window（隐藏）避免离屏 WebView
-        // 被系统挂起；拿不到 window 时裸跑兜底。
-        webView.isHidden = true
-        let window = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap { $0.windows }
-            .first { $0.isKeyWindow }
-        window?.addSubview(webView)
-        defer {
-            webView.stopLoading()
-            webView.navigationDelegate = nil
-            webView.removeFromSuperview()
-        }
         // v104：发射前先清仓（删 qishui.com 域下受管
         // 五名旧值防遮蔽，见 purgeManagedCookies），
         // 再逐枚写入本源的 cookie 集（.qishui.com /
@@ -9362,9 +9522,13 @@ private final class QishuiWebChannel {
         // v105：cookies 为 nil = 源·仓——完全不删不
         // 写，仓保持进轮转时的原样，凭仓内既有
         // cookie 发射（下方清仓 / 写入整段跳过）。
-        let cookieStore = webView.configuration
-            .websiteDataStore.httpCookieStore
+        // v112：清仓 / 写入仍在本函数（store 取
+        // default 单例，与宿主 WebView 同一仓）；建
+        // WebView + 加载 + 页内 fetch 抽到
+        // fetchViaLoadedPage 与裸发共用，行为等价。
         if let cookies {
+            let cookieStore = WKWebsiteDataStore.default()
+                .httpCookieStore
             await Self.purgeManagedCookies(from: cookieStore)
             let httpCookies = cookies.compactMap {
                 pair -> HTTPCookie? in
@@ -9390,6 +9554,103 @@ private final class QishuiWebChannel {
                     }
                 }
             }
+        }
+        return await fetchViaLoadedPage(target: target)
+    }
+
+    /// v112：裸发——Mineradio 收藏口径是请求头只有
+    /// `sessionid=<value>;` 一枚（取证报告 §4 #1：
+    /// 整罐触发风控 / 接口错误）。WebKit fetch 按仓
+    /// 自动附 cookie，做不到「只带一枚」除非仓里就
+    /// 只剩一枚：故五步——① 快照 default store 里
+    /// qishui.com / douyin.com 两系全部 cookie；
+    /// ② 逐枚删净；③ 只写一枚 sessionid（.qishui.
+    /// com / path / / secure / +7 天，与既有写入同
+    /// 构造口径）；④ 经 fetchViaLoadedPage 发射；
+    /// ⑤ 恢复快照。④ 全程回 outcome 不抛错、与 ⑤
+    /// 之间无其他抛错点，故成功 / 失败 / 回包异常
+    /// 所有出口必达 ⑤：先清两系现存（临时那枚与发
+    /// 射期间页面新种的一并清），再逐枚写回——以
+    /// HTTPCookie(properties:) 按原 properties 重
+    /// 建（domain / path / expires / secure 逐项带
+    /// 回），重建失败回落写回原 cookie 对象。
+    static func fetchCollectionBare(
+        sessionID: String, target: URL
+    ) async -> QishuiWebFetchOutcome {
+        let store = WKWebsiteDataStore.default()
+            .httpCookieStore
+        func twoDomainCookies(
+            _ cookies: [HTTPCookie]
+        ) -> [HTTPCookie] {
+            cookies.filter {
+                $0.domain.hasSuffix("qishui.com")
+                    || $0.domain.hasSuffix("douyin.com")
+            }
+        }
+        // ① 快照。
+        let snapshot = twoDomainCookies(
+            await allCookies(of: store))
+        // ② 清仓。
+        for cookie in snapshot {
+            await deleteCookie(cookie, from: store)
+        }
+        // ③ 只写一枚。
+        if let single = HTTPCookie(properties: [
+            .domain: ".qishui.com",
+            .path: "/",
+            .name: "sessionid",
+            .value: sessionID,
+            .secure: "TRUE",
+            .expires: Date(
+                timeIntervalSinceNow: 7 * 24 * 3600),
+        ]) {
+            await setCookie(single, in: store)
+        }
+        // ④ 发射。
+        let outcome = await fetchViaLoadedPage(
+            target: target)
+        // ⑤ 恢复快照（所有出口必达，见函数头注）。
+        for cookie in twoDomainCookies(
+            await allCookies(of: store)) {
+            await deleteCookie(cookie, from: store)
+        }
+        for cookie in snapshot {
+            let rebuilt = cookie.properties.flatMap {
+                HTTPCookie(properties: $0)
+            }
+            await setCookie(rebuilt ?? cookie, in: store)
+        }
+        return outcome
+    }
+
+    /// v112：宿主发射体（fetchCollection 与裸发共
+    /// 用，v112 前为 fetchCollection 函数体后半段，
+    /// 逐字抽出行为等价）——新建宿主 WebView（用完
+    /// defer 释放）、挂 key window、加载官方网页
+    /// 源、页内 fetch 一发，回 (HTTP 状态, 回包原
+    /// 文) 或 failure。本函数不碰 cookie 仓：写什么
+    /// 由两个入口各自在调用前备好。
+    private static func fetchViaLoadedPage(
+        target: URL
+    ) async -> QishuiWebFetchOutcome {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default()
+        let webView = WKWebView(
+            frame: .zero, configuration: configuration)
+        let waiter = QishuiWebLoadWaiter()
+        webView.navigationDelegate = waiter
+        // 挂当前 key window（隐藏）避免离屏 WebView
+        // 被系统挂起；拿不到 window 时裸跑兜底。
+        webView.isHidden = true
+        let window = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow }
+        window?.addSubview(webView)
+        defer {
+            webView.stopLoading()
+            webView.navigationDelegate = nil
+            webView.removeFromSuperview()
         }
         // 加载官方网页源，等主帧完成（上限 15 秒，
         // 超时 / 失败都继续发射，只等不等死）。
