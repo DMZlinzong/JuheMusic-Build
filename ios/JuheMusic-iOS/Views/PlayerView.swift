@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// 迷你播放条（贴在 TabView 底部）：封面 + 歌名 + 播放/暂停，点按打开全屏播放器。
+/// 迷你播放条（贴在 TabView 底部）：封面 + 歌名 + 模式 / 上一曲 /
+/// 播放暂停 / 下一曲控制组，点按空白处打开全屏播放器。
 struct MiniPlayerBar: View {
     @EnvironmentObject private var playback: PlaybackService
     @Binding var showPlayer: Bool
@@ -9,7 +10,7 @@ struct MiniPlayerBar: View {
         if let song = playback.currentSong {
             // v16：外层 Button 包内层播放/暂停 Button 是 SwiftUI 未定义结构
             //（内层不一定响应），改成整行 onTapGesture 开播放器 + 内层独立 Button。
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 AsyncImage(url: song.coverURL) { phase in
                     switch phase {
                     case .success(let image):
@@ -35,21 +36,50 @@ struct MiniPlayerBar: View {
                 // 页控制行同源同状态（PlaybackService.
                 // playMode），图标随当前模式：顺序 arrow.
                 // right、随机 shuffle。
-                Button {
-                    playback.togglePlayMode()
-                } label: {
-                    Image(systemName: playback.playMode == .shuffle
-                          ? "shuffle" : "arrow.right")
-                        .font(.body)
+                // v115：控制组补齐上一曲 / 下一曲（用户要求
+                // 卡片也要三键）——四钮同排，各 32pt 热区；
+                // 上一曲/下一曲与播放页 transportRow 同口
+                // 径（Task { await previous()/next() }，
+                // next 经 v114 共用 playMode 选歌）。
+                HStack(spacing: 2) {
+                    Button {
+                        playback.togglePlayMode()
+                    } label: {
+                        Image(systemName: playback.playMode == .shuffle
+                              ? "shuffle" : "arrow.right")
+                            .font(.body)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Button {
+                        Task { await playback.previous() }
+                    } label: {
+                        Image(systemName: "backward.end.fill")
+                            .font(.body)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Button {
+                        playback.togglePlayPause()
+                    } label: {
+                        Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.title3)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Button {
+                        Task { await playback.next() }
+                    } label: {
+                        Image(systemName: "forward.end.fill")
+                            .font(.body)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-                Button {
-                    playback.togglePlayPause()
-                } label: {
-                    Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.title3)
-                }
-                .buttonStyle(.plain)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
