@@ -867,6 +867,13 @@ struct QishuiAuthV6LoginView: View {
     @State private var qrImage: UIImage?
     @State private var mfaActive = false
     @State private var flowTask: Task<Void, Never>?
+    /// v108：confirmed 已接管标志——置位即停轮，防收尾
+    /// 与轮询竞态（见 beginFinish）。
+    @State private var confirmedHandled = false
+    /// v108：收尾专用非结构化 Task——onDisappear /
+    /// 「关闭」只取消 flowTask，绝不取消它：页面拆了
+    /// confirmAndFinish 照常跑完落盘（见 V108-NOTES）。
+    @State private var finishTask: Task<Void, Never>?
 
     var body: some View {
         NavigationStack {
@@ -919,17 +926,105 @@ struct QishuiAuthV6LoginView: View {
             }
         }
         .onAppear {
-            if flowTask == nil { start() }
+            if flowTask == nil {
+                flowTask = Task {
+                    // v108：进页先自愈——config 里若停着
+                    // 未落盘的整串（上轮收尾被竞态打断），
+                    // 直接 adopt，不必再扫（见
+                    // healAdoptIfNeeded）；未命中才取码。
+                    if await healAdoptIfNeeded() { return }
+                    await runFlow()
+                }
+            }
         }
         .onDisappear { flowTask?.cancel() }
     }
 
     private func start() {
         flowTask?.cancel()
+        confirmedHandled = false
         qrImage = nil
         statusText = "正在启动汽水签名器…"
         syncPollProbe()
         flowTask = Task { await runFlow() }
+    }
+
+    /// v108：取消类错误一律良性——CancellationError
+    /// 或 NSURLErrorDomain -999（NSURLErrorCancelled，
+    /// 在途请求被页面拆除 / 后台任务取消带走）：绝不
+    /// 置失败状态、绝不弹未完成类提示（设备实证：确
+    /// 认后一发在途 check 被 -999 取消曾误报「扫码未
+    /// 完成」并打断收尾）。
+    private static func isBenignCancellation(
+        _ error: Error
+    ) -> Bool {
+        if error is CancellationError { return true }
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain
+            && nsError.code == NSURLErrorCancelled
+    }
+
+    /// v108：confirmed 接管——先置标志停轮，再把收尾
+    /// 启进独立非结构化 Task（finishTask）：轮询所在
+    /// flowTask 此后被取消 / 页面被拆都不牵连落盘。
+    private func beginFinish(token: String, lastRaw: String) {
+        guard !confirmedHandled else { return }
+        confirmedHandled = true
+        finishTask = Task {
+            await confirmAndFinish(
+                token: token, lastRaw: lastRaw)
+        }
+    }
+
+    /// v108：会话值指纹——与 QishuiClient 的
+    /// sessionFingerprint 口径逐字同（SHA-256 前 4
+    /// 位 + 「·」+ 长度），只供自愈对账，绝不记原值。
+    private static func sessionFingerprintText(
+        _ value: String?
+    ) -> String {
+        guard let value, !value.isEmpty else { return "-" }
+        let hex = SHA256.hex(of: value)
+        return "s=\(hex.prefix(4))·\(value.count)"
+    }
+
+    /// v108：进页自愈——config.cookie 含会话类名且
+    /// 其 sessionid 指纹与已存 passport 罐不同（上轮
+    /// 整串已到手却没落盘的定版现场），直接走既有
+    /// finishLogin 同口径 adopt（拼候选 + 无条件落
+    /// 盘 + adopt 内自动重试一气呵成，不复制逻辑），
+    /// 探针记「自愈adopt」。命中回 true（调用方不再
+    /// 取码）；config 空 / 无会话名 / 指纹相同（已落
+    /// 盘的正常态）回 false。
+    private func healAdoptIfNeeded() async -> Bool {
+        let cookie =
+            QishuiAuthV6Runtime.shared.getConfig().cookie
+        guard !cookie.isEmpty else { return false }
+        let dict = QishuiAuthV6.parseCookieString(cookie)
+        guard Self.sessionCookieNames.contains(where: {
+            !(dict[$0] ?? "").isEmpty
+        }) else { return false }
+        let configSessionID = [dict["sessionid"],
+                               dict["sessionid_ss"]]
+            .compactMap { $0 }
+            .first { !$0.isEmpty }
+        guard let configSessionID else { return false }
+        let storedSessionID = QishuiClient.shared
+            .passportCookie.map {
+                let stored = QishuiAuthV6
+                    .parseCookieString($0)
+                return [stored["sessionid"],
+                        stored["sessionid_ss"]]
+                    .compactMap { $0 }
+                    .first { !$0.isEmpty } ?? ""
+            } ?? ""
+        guard Self.sessionFingerprintText(configSessionID)
+                != Self.sessionFingerprintText(
+                    storedSessionID)
+        else { return false }
+        QishuiAuthV6.appendPollProbe("自愈adopt")
+        syncPollProbe()
+        await finishLogin()
+        return true
     }
 
     /// v100：探针显示同步——完整内容在 UserDefaults
@@ -966,6 +1061,9 @@ struct QishuiAuthV6LoginView: View {
             statusText = "等待扫码…"
             await pollLoop(token: qr.token)
         } catch {
+            // v108：取消类错误（含 -999）良性收尾，
+            // 不置失败状态。
+            if Self.isBenignCancellation(error) { return }
             if !Task.isCancelled {
                 statusText = error.localizedDescription
             }
@@ -977,14 +1075,17 @@ struct QishuiAuthV6LoginView: View {
     /// 停轮条件照 Min 的成功口径与错误抛出（见
     /// processCheckQrConnectResponse）。
     private func pollLoop(token: String) async {
-        while !Task.isCancelled {
+        while !Task.isCancelled && !confirmedHandled {
             try? await Task.sleep(nanoseconds: 2_500_000_000)
-            if Task.isCancelled { return }
+            if Task.isCancelled || confirmedHandled {
+                return
+            }
             do {
                 let payload =
                     QishuiAuthV6.buildCheckQrConnectPayload(
                         token: token)
                 let response = try await signer.request(payload)
+                if confirmedHandled { return }
                 let outcome =
                     try QishuiAuthV6.processCheckQrConnectResponse(
                         httpStatus: response.status,
@@ -992,7 +1093,10 @@ struct QishuiAuthV6LoginView: View {
                 syncPollProbe()
                 switch outcome {
                 case .confirmed:
-                    await confirmAndFinish(
+                    // v108：先置标志停轮，收尾移交独立
+                    // Task（见 beginFinish）——本轮询的
+                    // Task 被取消不再连带打断落盘。
+                    beginFinish(
                         token: token, lastRaw: response.body)
                     return
                 case .mfa(let decision, let bizParams, let raw):
@@ -1010,6 +1114,12 @@ struct QishuiAuthV6LoginView: View {
                     statusText = pendingText(envelope)
                 }
             } catch {
+                // v108：取消类错误（含在途请求被 -999
+                // 取消）良性收尾——不置失败状态、不
+                // 上报未完成；其余错误逐字旧口径。
+                if Self.isBenignCancellation(error) {
+                    return
+                }
                 if !Task.isCancelled {
                     statusText = error.localizedDescription
                 }
@@ -1059,7 +1169,9 @@ struct QishuiAuthV6LoginView: View {
             syncPollProbe()
             switch outcome {
             case .confirmed:
-                await confirmAndFinish(
+                // v108：同 pollLoop——置标志停轮 + 收尾
+                // 移交独立 Task，不在本 Task 内联跑。
+                beginFinish(
                     token: token, lastRaw: response.body)
             case .mfa(_, _, let raw):
                 statusText = raw
@@ -1070,6 +1182,8 @@ struct QishuiAuthV6LoginView: View {
             }
         } catch {
             mfaActive = false
+            // v108：取消类错误（含 -999）良性收尾。
+            if Self.isBenignCancellation(error) { return }
             if !Task.isCancelled {
                 statusText = "二次验证失败："
                     + error.localizedDescription
