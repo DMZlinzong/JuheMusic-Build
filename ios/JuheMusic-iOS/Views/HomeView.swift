@@ -1,6 +1,55 @@
 import SwiftUI
 import UIKit
 
+/// v116（iOS 16 兼容）：navigationDestination(item:/isPresented:) 是 iOS 17 API。
+/// 17+ 走原 API、行为不变；16 回落隐藏 NavigationLink(isActive:) 等价实现。
+private extension View {
+    @ViewBuilder
+    func navDestination<Item: Hashable, Destination: View>(
+        item: Binding<Item?>,
+        @ViewBuilder destination: @escaping (Item) -> Destination
+    ) -> some View {
+        if #available(iOS 17, *) {
+            navigationDestination(item: item, destination: destination)
+        } else {
+            background {
+                NavigationLink(isActive: Binding(
+                    get: { item.wrappedValue != nil },
+                    set: { active in if !active { item.wrappedValue = nil } }
+                )) {
+                    if let value = item.wrappedValue {
+                        destination(value)
+                    } else {
+                        EmptyView()
+                    }
+                } label: {
+                    EmptyView()
+                }
+                .hidden()
+            }
+        }
+    }
+
+    @ViewBuilder
+    func navDestination<Destination: View>(
+        isPresented: Binding<Bool>,
+        @ViewBuilder destination: @escaping () -> Destination
+    ) -> some View {
+        if #available(iOS 17, *) {
+            navigationDestination(isPresented: isPresented, destination: destination)
+        } else {
+            background {
+                NavigationLink(isActive: isPresented) {
+                    destination()
+                } label: {
+                    EmptyView()
+                }
+                .hidden()
+            }
+        }
+    }
+}
+
 /// 首页：搜索 + 推荐。自适应布局（iPhone 窄屏 / iPad 宽屏通用）：
 /// - 窄屏（compact）：单列；推荐按钮用 AdaptiveRecommendationRow，
 ///   放不下时自动退成横向滚动，按钮永远可点——安卓折叠屏小屏上
@@ -91,11 +140,11 @@ struct HomeView: View {
                 .task {
                     await viewModel.loadRecommendations()
                 }
-                .navigationDestination(item: $playlistRoute) { route in
+                .navDestination(item: $playlistRoute) { route in
                     PlaylistDetailView(title: route.title, songs: route.songs)
                 }
                 // v35（ITEM J）：网易云盘页（首页入口在收藏英雄区下方）。
-                .navigationDestination(isPresented: $showCloudDrive) {
+                .navDestination(isPresented: $showCloudDrive) {
                     NeteaseCloudView()
                 }
                 // v28：推荐浮窗（每日推荐 + 推荐歌单），自带导航栈，
@@ -884,7 +933,7 @@ struct RecommendationsSheetView: View {
                     Button("完成") { dismiss() }
                 }
             }
-            .navigationDestination(item: $sheetRoute) { route in
+            .navDestination(item: $sheetRoute) { route in
                 switch route {
                 case .songs(let playlistRoute):
                     PlaylistDetailView(
@@ -1034,7 +1083,7 @@ private struct PlaylistCardsPageView: View {
         }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(item: $route) { route in
+        .navDestination(item: $route) { route in
             PlaylistDetailView(title: route.title, songs: route.songs)
         }
     }
