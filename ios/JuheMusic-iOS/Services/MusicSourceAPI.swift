@@ -115,6 +115,10 @@ struct LikedSlotStatus {
 /// 实现（DefaultMusicSourceAPI）只依赖 URLSession，不依赖任何私有 SDK。
 protocol MusicSourceAPI {
     func search(keyword: String, source: MusicSource) async throws -> [Song]
+    /// v113（V99-SPEC 1）：搜索全量——按各平台翻页机制拉到
+    /// 尽头（搜索格展开用）。协议扩展给默认实现（退回
+    /// search 单页），DefaultMusicSourceAPI 逐平台真翻页。
+    func searchAll(keyword: String, source: MusicSource) async throws -> [Song]
     func resolveURL(
         song: Song,
         quality: AudioQuality,
@@ -187,6 +191,14 @@ protocol MusicSourceAPI {
 }
 
 extension MusicSourceAPI {
+    /// v113：searchAll 默认实现——未逐平台翻页的实现退回
+    /// 单页 search（行为与 v112 及之前一致）。
+    func searchAll(
+        keyword: String, source: MusicSource
+    ) async throws -> [Song] {
+        try await search(keyword: keyword, source: source)
+    }
+
     /// v57：旧签名兼容壳（无先行回调的全量首页）。
     /// v89：四会话签名（+ 酷狗）。
     func homeFeed(
@@ -734,11 +746,19 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             return try await KugouClient.shared.search(
                 keyword: keyword, session: session)
         }
-        // v87：汽水搜索走 QishuiClient 原生面（/luna/pc/search/track
-        // + passport 会话，游标翻页在 client 内），不再经开放面
-        // client_token。
+        // v113：汽水搜索切回开放面（/search/ + record，
+        // 游标翻页在 client 内）——v87 起的原生面收藏/搜索
+        // 已被设备判死（1000016/106），用户拍板退回
+        // 2026-11-30 实证的老路（见 V113-NOTES 审计）。
+        // record 不可用（未用抖音 OAuth 扫码登录）如实
+        // 抛错，不回落原生。
         if source == .qishui {
-            return try await QishuiClient.shared.search(keyword: keyword)
+            guard let record = Self.qishuiOpenRecord() else {
+                throw QishuiError.server(
+                    "汽水音乐请先在设置页用抖音扫码登录")
+            }
+            return try await QishuiClient.shared.search(
+                keyword: keyword, record: record)
         }
         // v25（审计 C）：网易搜索改直连官方 EAPI /api/cloudsearch/pc
         // （安卓网关同款端点，游客可读），不再经中继 ncm/cloudsearch
@@ -791,6 +811,135 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         return try SearchResponseDecoder.songs(from: data, source: source)
     }
 
+    /// v113（V99-SPEC 1）：搜索全量——搜索格展开时调用，
+    /// 按各平台翻页机制拉到尽头：QQ client_search_cp 的
+    /// p 页码、网易 cloudsearch 的 offset、酷狗 page、
+    /// 汽水开放面 cursor（client 内放宽页上限）。统一
+    /// 按 id 去重保序；页上限 50 防失控；首面失败按各面
+    /// 既有口径抛错，后续页失败/空页即收口回已拉部分。
+    func searchAll(
+        keyword: String, source: MusicSource
+    ) async throws -> [Song] {
+        switch source {
+        case .kugou:
+            let session = SessionStore.shared.session(for: .kugou)
+            return try await KugouClient.shared.searchAll(
+                keyword: keyword, session: session)
+        case .qishui:
+            guard let record = Self.qishuiOpenRecord() else {
+                throw QishuiError.server(
+                    "汽水音乐请先在设置页用抖音扫码登录")
+            }
+            return try await QishuiClient.shared.searchAll(
+                keyword: keyword, record: record)
+        case .netease:
+            return try await neteaseSearchAll(keyword: keyword)
+        case .qq:
+            return try await qqSearchAll(keyword: keyword)
+        }
+    }
+
+    /// v113：网易搜索全量——cloudsearch/pc 以 limit 20、
+    /// offset 步进翻页，直到累计达 result.songCount 或
+    /// 短页。首面失败与 search() 同口径抛错（带真实原因）。
+    private func neteaseSearchAll(keyword: String) async throws -> [Song] {
+        let pageSize = 20
+        var collected: [Song] = []
+        var seen = Set<String>()
+        var rawCount = 0
+        var offset = 0
+        for _ in 0..<50 {
+            guard let json = await neteaseEAPIJSON(
+                apiPath: "/api/cloudsearch/pc",
+                payload: [
+                    "s": keyword, "type": 1,
+                    "limit": pageSize, "offset": offset,
+                    "total": true,
+                ],
+                session: SessionStore.shared.session(for: .netease)
+            ) else {
+                if collected.isEmpty {
+                    throw SourceError.network(NSError(
+                        domain: "JuheMusic.neteaseSearch", code: -1,
+                        userInfo: [NSLocalizedDescriptionKey:
+                            "网易搜索失败：\(lastNeteaseEAPIProblem ?? "无响应")"]
+                    ))
+                }
+                break
+            }
+            guard (json["code"] as? Int) == 200 else {
+                if collected.isEmpty {
+                    let code = (json["code"] as? Int) ?? -1
+                    let message = (json["message"] as? String)
+                        ?? (json["msg"] as? String) ?? ""
+                    throw SourceError.network(NSError(
+                        domain: "JuheMusic.neteaseSearch", code: code,
+                        userInfo: [NSLocalizedDescriptionKey:
+                            "网易搜索被拒（code \(code)\(message.isEmpty ? "" : "：\(message)")）"]
+                    ))
+                }
+                break
+            }
+            guard let data = try? JSONSerialization.data(
+                withJSONObject: json) else { break }
+            let page = (try? SearchResponseDecoder.songs(
+                from: data, source: .netease)) ?? []
+            rawCount += page.count
+            for song in page where seen.insert(song.id).inserted {
+                collected.append(song)
+            }
+            let total = ((json["result"] as? [String: Any])?
+                ["songCount"] as? Int) ?? rawCount
+            if page.count < pageSize || rawCount >= total { break }
+            offset += pageSize
+        }
+        return collected
+    }
+
+    /// v113：QQ 搜索全量——client_search_cp 以 n=20、
+    /// p 页码翻页，直到累计达 data.song.totalnum 或短页。
+    /// 首面失败照 search() 抛错，后续页失败即收口。
+    private func qqSearchAll(keyword: String) async throws -> [Song] {
+        var collected: [Song] = []
+        var seen = Set<String>()
+        var rawCount = 0
+        var page = 1
+        for _ in 0..<50 {
+            let data: Data
+            do {
+                let request = try SourceEndpoints.qqSearchRequest(
+                    keyword: keyword, page: page, config: config)
+                data = try await perform(request)
+            } catch {
+                if collected.isEmpty { throw error }
+                break
+            }
+            let songs: [Song]
+            do {
+                songs = try SearchResponseDecoder.songs(
+                    from: data, source: .qq)
+            } catch {
+                if collected.isEmpty { throw error }
+                break
+            }
+            rawCount += songs.count
+            for song in songs where seen.insert(song.id).inserted {
+                collected.append(song)
+            }
+            var total: Int?
+            if let json = try? JSONSerialization.jsonObject(
+                    with: data) as? [String: Any],
+               let dataDict = json["data"] as? [String: Any],
+               let songDict = dataDict["song"] as? [String: Any] {
+                total = songDict["totalnum"] as? Int
+            }
+            if songs.count < 20 { break }
+            if let total, rawCount >= total { break }
+            page += 1
+        }
+        return collected
+    }
+
     // MARK: - 取播放地址（核心：按安卓侧构造方式复现）
 
     func resolveURL(
@@ -827,14 +976,15 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 session: session
             )
         }
-        // v87：汽水取址走 QishuiClient 原生面（track_v2 →
-        // play_info_list / video_model / url_player_info 二跳 +
-        // 域名白名单）。汽水只有一条直链、无档位概念，quality
-        // 固定 standard；成败写播放诊断。
+        // v113：汽水取址切回开放面（mget 签名/公开双路，
+        // 见 QishuiClient.resolvePlayURL(song:record:)）；
+        // record 由 client 内部门控（不可用即抛「需要登录
+        // 后播放」）。汽水只有一条直链、无档位概念，
+        // quality 固定 standard；成败写播放诊断。
         if song.source == .qishui {
             do {
                 let urlString = try await QishuiClient.shared.resolvePlayURL(
-                    song: song
+                    song: song, record: Self.qishuiOpenRecord()
                 )
                 guard let url = URL(string: urlString) else {
                     throw SourceError.noURLReturned
@@ -1497,11 +1647,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
             return text
         }
-        // v87：汽水歌词走 QishuiClient 原生面（track_v2 回包
-        // 全树找词，seo_track 公开口兜底；lrc 直回、krc 转行级
-        // LRC），不再经开放面 mget。
+        // v113：汽水歌词切回开放面（未签名 mget 实体
+        // display_info.lyric_info，与 v87 前同路）。
         if song.source == .qishui {
-            return try await QishuiClient.shared.lyrics(song: song)
+            return try await QishuiClient.shared.lyrics(
+                song: song, record: Self.qishuiOpenRecord())
         }
         // v25（审计 F.2）：网易歌词改直连官方 EAPI /api/song/lyric
         // （安卓网关同款，游客可读），不再经中继 ncm/lyric（中继
@@ -2804,7 +2954,9 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                             await Self.$bustServerCache
                                 .withValue(true) {
                                     await QishuiClient.shared
-                                        .likedFingerprint()
+                                        .likedFingerprint(
+                                            record: QishuiRecord(
+                                                session: qishuiSession))
                                 }
                         }
                     return ("qs", fp)
@@ -2886,6 +3038,22 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
 
     // MARK: - 汽水用户数据（v28）
 
+    /// v113：汽水开放面 record 取用——SessionStore 汽水
+    /// 会话（或调用方传的会话）解出 QishuiRecord 且
+    /// isUsable（ticket/key/cert 齐）才算数。原生标记会话
+    /// （qishui-native，无 qishui 字段）解出恒不可用回
+    /// nil——数据面自 v113 起只认 OAuth 扫码登录签发的
+    /// record，原生 passport 会话不再供数（见 V113-NOTES）。
+    static func qishuiOpenRecord(
+        from session: MusicSession? = nil
+    ) -> QishuiRecord? {
+        let stored = session
+            ?? SessionStore.shared.session(for: .qishui)
+        guard let stored else { return nil }
+        let record = QishuiRecord(session: stored)
+        return record.isUsable ? record : nil
+    }
+
     /// 汽水侧失败的统一诊断文案：登录失效类错误一律明示
     /// 「登录已过期，请重新扫码」（ticket 无续期，安卓同缺陷；
     /// QishuiClient 已同步置 ticketExpired，设置页汽水行也会亮）。
@@ -2924,9 +3092,17 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         let uncollectSuffix = uncollectProbe.isEmpty
             ? "" : "；\(uncollectProbe)"
         do {
-            // v87：喜欢拉取改纯原生（passport 会话），session
-            // 形参只作装配闸口令、不再解开放面 record。
-            let songs = try await QishuiClient.shared.likedSongs()
+            // v113：喜欢拉取切回开放面 record 路（歌单 +
+            // 收藏集双集合并，v48 定版读法）——session 解
+            // 出的 record 不可用（未 OAuth 扫码登录）如实
+            // 失败，不回落原生。
+            guard let record = Self.qishuiOpenRecord(from: session)
+            else {
+                return ([], "我喜欢失败：汽水音乐请先在设置页"
+                    + "用抖音扫码登录" + uncollectSuffix)
+            }
+            let songs = try await QishuiClient.shared.likedSongs(
+                record: record)
             // v59：汽水收敛对账——authority 恒 nil（列表计数
             // 滞后于官方 App、不可靠，12:31 设备实证），收敛
             // 只看 idHash 连续两次相同（见 Recommendations
@@ -3479,17 +3655,19 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 }
             }
         case .qishui:
-            // v87：收藏写改纯原生——唯一凭证是合并登录的
-            // passport 会话，不再要求开放面 SessionStore 记录。
-            guard QishuiClient.shared.passportLoggedIn else {
+            // v113：收藏写切回开放面——add 走 /media/collect/
+            // （record 签名）；delete 开放面无删除口，client
+            // 内接力如实失败、走既有回滚 + 提示口径（2026-
+            // 11-30 设备实证口径）。record 不可用先拦。
+            guard let record = Self.qishuiOpenRecord() else {
                 throw SourceError.network(NSError(
                     domain: "JuheMusic.favorite", code: -3,
                     userInfo: [NSLocalizedDescriptionKey:
-                        "未登录\(song.source.displayName)，请先在设置页登录"]
+                        "未登录\(song.source.displayName)，请先在设置页用抖音扫码登录"]
                 ))
             }
             try await QishuiClient.shared.setCollected(
-                song: song, collected: collected
+                song: song, collected: collected, record: record
             )
         case .kugou:
             // v89（二期）：酷狗收藏真写——KugouClient.setCollected
@@ -3828,15 +4006,16 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 id: ref.id, session: neteaseSession
             ) ?? []
         case .qishui:
-            // v87：汽水歌单详情改原生面（/luna/pc/playlist/detail
-            // 分页）。不再 try? 吞掉错误——失败原文已由
-            // QishuiClient 记进 lastPlaylistError，HomeViewModel
-            // 拉空时据此显示。qishuiSession 只是装配闸口令
-            //（原生登录标记会话即可），端点不再用开放面 record。
+            // v113：汽水歌单详情切回开放面（/playlist/detail/
+            // 签名）。失败原文已由 QishuiClient 记进
+            // lastPlaylistError，HomeViewModel 拉空时据此
+            // 显示。record 自 qishuiSession 解出（不可用时
+            // platform 如实抛错、落 lastPlaylistError）。
             guard let qishuiSession else { return [] }
             do {
                 return try await QishuiClient.shared.playlistSongs(
-                    playlistID: ref.id, ownerID: ref.ownerID ?? ""
+                    playlistID: ref.id, ownerID: ref.ownerID ?? "",
+                    record: QishuiRecord(session: qishuiSession)
                 )
             } catch {
                 return []
@@ -6079,6 +6258,19 @@ enum SourceEndpoints {
             // 酷狗搜索走 KugouClient 直连，本路不达（仅为穷举完整）。
             throw SourceError.notConfigured("酷狗搜索走 KugouClient 直连")
         }
+    }
+
+    /// v113：QQ 搜索单页请求（searchAll 翻页用）——与
+    /// searchRequest 的 QQ 分支同形状，只 p 页码可变。
+    static func qqSearchRequest(
+        keyword: String, page: Int, config: SourceConfiguration
+    ) throws -> URLRequest {
+        try get(
+            base: config.qqBaseURL, path: "soso/fcgi-bin/client_search_cp",
+            query: ["w": keyword, "format": "json",
+                    "n": "20", "p": String(page)],
+            session: nil
+        )
     }
 
     /// 取播放地址请求。
