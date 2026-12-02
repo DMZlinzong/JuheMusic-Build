@@ -3,6 +3,7 @@ import CryptoKit
 import Foundation
 import Security
 import UIKit
+import WebKit
 
 /// 汽水音乐（v28，第三音源）：按 V28-AUDIT + 安卓 smali
 /// （smali_classes4/io/github/currencortex/music/data/qishui/）逐项复现。
@@ -2640,6 +2641,21 @@ final class QishuiClient: ObservableObject {
         return nil
     }
 
+    /// v103：从 nativeSessionCookieHeader 的成品头
+    /// （`sessionid=<值>;`）反摘值本体——摘值正则
+    /// 为 [^;]+，值内绝无分号，去掉固定前缀与尾分
+    /// 号即是原值。供 WebView 通道把胜者 sessionid
+    /// 写成 cookie 用（既有拼头函数零改动）。
+    private static func sessionIDValue(
+        fromHeader header: String
+    ) -> String? {
+        guard header.hasPrefix("sessionid="),
+              header.hasSuffix(";") else { return nil }
+        let value = String(
+            header.dropFirst("sessionid=".count).dropLast())
+        return value.isEmpty ? nil : value
+    }
+
     /// Web 形态 URL：query 恰四项（aid / app_name /
     /// device_platform=web / channel=pc_web，照
     /// Mineradio qishuiWebCommonParams）+ 端点附加
@@ -3214,6 +3230,120 @@ final class QishuiClient: ObservableObject {
         case retryable(probe: String, real: Bool, empty: Bool)
     }
 
+    /// v103：WebView 通道对照一发（见 V103-NOTES）
+    /// ——与 URLSession 安卓形第一发逐字同一条 URL
+    /// （api5-lq + 四项 web 参数 + cursor/count=50），
+    /// 改走 WKWebView 页内 fetch（官方网页客户端通
+    /// 道），验证传输层指纹假说：URLSession 回的
+    /// 106 字节静默丢弃信封若在 WebKit 通道变实，
+    /// 即指纹定案。判读与成集逐口径复刻
+    /// nativeFetchAttempt 的回包段（业务码门 →
+    /// collectionEntriesAll 双层 → 全树扫 → track-
+    /// like 兜底；0 首「空/码0」同空信封口径），轨
+    /// 迹段记「网页·发·lq」。成集回歌集（调用方直
+    /// 接收口）；其余一切结果回 nil 落既有轮转。
+    private func webChannelLikedSongs(
+        sessionID: String
+    ) async -> [Song]? {
+        let host = Self.nativeReadHosts[0]
+        guard let url = nativeWebURL(
+            host: host,
+            path: "/luna/pc/me/collection/mixed",
+            extra: [("cursor", ""), ("count", "50")]) else {
+            return nil
+        }
+        let outcome = await QishuiWebChannel.fetchCollection(
+            sessionID: sessionID, target: url)
+        switch outcome {
+        case .failure(let message):
+            recordFetchAttempt(
+                domain: "网页", shape: "发", host: host,
+                verdict: "码-1", bytes: 0,
+                raw: String(message.prefix(200)))
+            return nil
+        case .reply(let status, let body):
+            let data = Data(body.utf8)
+            guard (200..<300).contains(status) else {
+                recordFetchAttempt(
+                    domain: "网页", shape: "发", host: host,
+                    verdict: "码\(status)", bytes: data.count,
+                    raw: Self.rawExcerptText(
+                        data: data, root: QishuiJSON.parse(data)))
+                return nil
+            }
+            guard let root = QishuiJSON.parse(data) else {
+                recordFetchAttempt(
+                    domain: "网页", shape: "发", host: host,
+                    verdict: "码-2", bytes: data.count,
+                    raw: Self.rawExcerptText(
+                        data: data, root: nil))
+                return nil
+            }
+            let dataDict = QishuiJSON.obj(root, "data")
+            for key in ["error_code", "err_no", "status_code"] {
+                let code = QishuiJSON.num(root, key) != 0
+                    ? QishuiJSON.num(root, key)
+                    : QishuiJSON.num(dataDict, key)
+                if code != 0 {
+                    recordFetchAttempt(
+                        domain: "网页", shape: "发", host: host,
+                        verdict: "码\(code)", bytes: data.count,
+                        raw: Self.rawExcerptText(
+                            data: data, root: root))
+                    return nil
+                }
+            }
+            var songs: [Song] = []
+            var seen: Set<String> = []
+            func absorb(_ entries: [[String: Any]]) {
+                var bucket: [Song] = []
+                for entry in entries {
+                    _ = appendTracks(
+                        fromCollectionEntry: entry, into: &bucket)
+                }
+                for song in bucket
+                where seen.insert(song.id).inserted {
+                    songs.append(song)
+                }
+            }
+            absorb(collectionEntriesAll(from: root))
+            if !dataDict.isEmpty {
+                absorb(collectionEntriesAll(from: dataDict))
+            }
+            var scanned: [[String: Any]] = []
+            if songs.isEmpty {
+                Self.allDictArrays(
+                    in: root, depth: 0, into: &scanned)
+                absorb(scanned)
+            }
+            if songs.isEmpty,
+               let trackLike = Self.firstTrackLikeArray(
+                in: root, depth: 0) {
+                absorb(trackLike)
+            }
+            guard !songs.isEmpty else {
+                // 空信封判读同 nativeFetchAttempt（v92）：
+                // 无 data 载荷且（顶层键 ⊆ {status_info,
+                // status_code} 或包体 ≤200 字节）记「空」。
+                let emptyEnvelope = dataDict.isEmpty
+                    && (Set(root.keys).isSubset(
+                            of: ["status_info", "status_code"])
+                        || data.count <= 200)
+                recordFetchAttempt(
+                    domain: "网页", shape: "发", host: host,
+                    verdict: emptyEnvelope ? "空" : "码0",
+                    bytes: data.count,
+                    raw: Self.rawExcerptText(
+                        data: data, root: root))
+                return nil
+            }
+            recordFetchAttempt(
+                domain: "网页", shape: "发", host: host,
+                verdict: "回\(songs.count)", bytes: data.count)
+            return songs
+        }
+    }
+
     /// v79：原生面拉喜欢集（GET /luna/pc/me/
     /// collection/mixed）：改 Mineradio 的 Web 形态
     /// （四项 web 参数 + cursor/count=50 + 只发
@@ -3246,6 +3376,35 @@ final class QishuiClient: ObservableObject {
         // 旧行为）。
         let candidates = Self.orderedSessionCandidates(
             Self.loadSessionCandidates())
+        // v103：全部 URLSession 轮转之前先打一发
+        // WebView 通道对照（见 V103-NOTES 与
+        // webChannelLikedSongs）——sessionid 与本轮
+        // 轮转第一发同口径：jarPreferred 用罐摘值、
+        // 否则候选胜者、再否则入参 cookie 摘值。成
+        // 集直接收口（胜者记不落，写路口径不变）；
+        // 0 首 / 失败只记轨迹段，原样落下方轮转。
+        var webSessionID: String?
+        if Self.authV6JarPreferred,
+           let jar = Self.loadPassportCookie(), !jar.isEmpty,
+           let jarHeader = Self.nativeSessionCookieHeader(
+            from: jar) {
+            webSessionID = Self.sessionIDValue(
+                fromHeader: jarHeader)
+        }
+        if webSessionID == nil, let winner = candidates.first {
+            webSessionID = winner.value
+        }
+        if webSessionID == nil,
+           let header = Self.nativeSessionCookieHeader(
+            from: cookie) {
+            webSessionID = Self.sessionIDValue(
+                fromHeader: header)
+        }
+        if let webSessionID,
+           let songs = await webChannelLikedSongs(
+            sessionID: webSessionID) {
+            return songs
+        }
         // v99：auth-v6 罐优先两发（见 V99-NOTES）——扫
         // 码落盘的 passport 罐此前在轮转里只以整罐
         // 「PC全」形被拉过，罐摘裸 sessionid 的安卓形
@@ -8394,5 +8553,196 @@ extension QishuiClient {
             ))
         }
         return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+}
+
+// MARK: - v103 WebView 通道探针（WKWebView 页内 fetch 对照）
+
+/// WebView 通道一发的结果：reply = 拿到 HTTP 状态
+/// 与回包原文；failure = 通道侧失败（错误描述原文，
+/// 供轨迹段附记）。
+private enum QishuiWebFetchOutcome {
+    case reply(status: Int, body: String)
+    case failure(String)
+}
+
+/// 一次性续体门：NSLock 保只 resume 一次（fetch 的
+/// JS 完成与看门狗竞速，先到者赢、后到者静默丢弃）。
+private final class QishuiWebResumeGate<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Never>?
+
+    init(_ continuation: CheckedContinuation<T, Never>) {
+        self.continuation = continuation
+    }
+
+    func resume(_ value: T) {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: value)
+    }
+}
+
+/// 主帧加载等待：didFinish / didFail 两路与外部超时
+/// 任一先到即 fire（只响一次）。非隔离 NSObject 口
+/// 径照 QishuiWebLoginView.Coordinator 先例——回调
+/// 恒在主队列、arm/fire 恒自主线程上下文调用。
+private final class QishuiWebLoadWaiter: NSObject,
+    WKNavigationDelegate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var fired = false
+
+    func arm(_ continuation: CheckedContinuation<Void, Never>) {
+        self.continuation = continuation
+    }
+
+    func fire() {
+        guard !fired else { return }
+        fired = true
+        continuation?.resume()
+        continuation = nil
+    }
+
+    func webView(
+        _ webView: WKWebView, didFinish navigation: WKNavigation!
+    ) {
+        fire()
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFail navigation: WKNavigation!, withError error: Error
+    ) {
+        fire()
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        fire()
+    }
+}
+
+/// v103：一次性 WKWebView 宿主——把胜者 sessionid
+/// 写进 default store 的 cookie 罐，在 music.douyin.
+/// com 官方网页源里以页内 fetch 打一发收藏请求，
+/// 回 (HTTP 状态, 回包原文)。宿主随调用新建、用完
+/// 释放（defer 里停载、摘代理、移出视图层级）。
+/// 数据存储显式用 WKWebsiteDataStore.default()：
+/// 与网页登录收割、与 v100 捞罐所读的签名器罐是同
+/// 一个 default store 单例（签名器用默认 configura-
+/// tion，其 store 即 .default()）。刻意不设
+/// customUserAgent：默认 WebKit UA 与 WebKit TLS
+/// 指纹同属被测的「通道」变量。
+@MainActor
+private final class QishuiWebChannel {
+    static func fetchCollection(
+        sessionID: String, target: URL
+    ) async -> QishuiWebFetchOutcome {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default()
+        let webView = WKWebView(
+            frame: .zero, configuration: configuration)
+        let waiter = QishuiWebLoadWaiter()
+        webView.navigationDelegate = waiter
+        // 挂当前 key window（隐藏）避免离屏 WebView
+        // 被系统挂起；拿不到 window 时裸跑兜底。
+        webView.isHidden = true
+        let window = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow }
+        window?.addSubview(webView)
+        defer {
+            webView.stopLoading()
+            webView.navigationDelegate = nil
+            webView.removeFromSuperview()
+        }
+        // 发射前写 cookie：只写胜者 sessionid 一枚
+        // （.qishui.com / path / / secure），罐里既有
+        // cookie 一概不动。
+        guard let cookie = HTTPCookie(properties: [
+            .domain: ".qishui.com",
+            .path: "/",
+            .name: "sessionid",
+            .value: sessionID,
+            .secure: "TRUE",
+            .expires: Date(timeIntervalSinceNow: 7 * 24 * 3600),
+        ]) else {
+            return .failure("err:cookie 构造失败")
+        }
+        await withCheckedContinuation { (
+            continuation: CheckedContinuation<Void, Never>
+        ) in
+            webView.configuration.websiteDataStore
+                .httpCookieStore.setCookie(cookie) {
+                    continuation.resume()
+                }
+        }
+        // 加载官方网页源，等主帧完成（上限 15 秒，
+        // 超时 / 失败都继续发射，只等不等死）。
+        await withCheckedContinuation { (
+            continuation: CheckedContinuation<Void, Never>
+        ) in
+            waiter.arm(continuation)
+            if let pageURL = URL(
+                string: "https://music.douyin.com/") {
+                webView.load(URLRequest(url: pageURL))
+            } else {
+                waiter.fire()
+            }
+            Task {
+                try? await Task.sleep(
+                    nanoseconds: 15_000_000_000)
+                waiter.fire()
+            }
+        }
+        // 页内 fetch：URL 经 arguments 传入（零拼接、
+        // 零转义面）；20 秒看门狗与 JS 完成竞速。
+        return await withCheckedContinuation { (
+            continuation: CheckedContinuation<
+                QishuiWebFetchOutcome, Never>
+        ) in
+            let gate = QishuiWebResumeGate(continuation)
+            Task {
+                try? await Task.sleep(
+                    nanoseconds: 20_000_000_000)
+                gate.resume(.failure("err:web 通道 fetch 超时"))
+            }
+            webView.callAsyncJavaScript(
+                "const response = await fetch(target, "
+                    + "{credentials: 'include', headers: "
+                    + "{'Accept': 'application/json,"
+                    + "text/plain,*/*'}});\n"
+                    + "const body = await response.text();\n"
+                    + "return {status: response.status, "
+                    + "body: body};",
+                arguments: ["target": target.absoluteString],
+                in: nil,
+                in: .page
+            ) { result in
+                switch result {
+                case .success(let value):
+                    guard let dict = value as? [String: Any],
+                          let body = dict["body"] as? String
+                    else {
+                        gate.resume(
+                            .failure("err:web 通道回包形状异常"))
+                        return
+                    }
+                    let status = (dict["status"] as? NSNumber)?
+                        .intValue ?? 0
+                    gate.resume(
+                        .reply(status: status, body: body))
+                case .failure(let error):
+                    gate.resume(
+                        .failure("err:" + error.localizedDescription))
+                }
+            }
+        }
     }
 }
