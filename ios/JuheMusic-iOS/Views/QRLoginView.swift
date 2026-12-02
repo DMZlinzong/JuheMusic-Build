@@ -51,7 +51,7 @@ struct QRLoginView: View {
                     }
                 }
             }
-            .onChange(of: loginService.state) { _, newState in
+            .onChange(of: loginService.state) { newState in
                 if newState == .success {
                     Task {
                         try? await Task.sleep(nanoseconds: 800_000_000)
