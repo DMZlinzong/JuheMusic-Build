@@ -1233,6 +1233,11 @@ final class QishuiClient: ObservableObject {
         if let verdict = webSourceVerdicts["罐"] {
             text += ":\(verdict)"
         }
+        // v108：罐网发打过才拼段（指纹同罐 sessionid，
+        // 差异在 cookie 集与主机，不另算指纹）。
+        if let verdict = webSourceVerdicts["罐网"] {
+            text += " 罐网指[\(jarFP)]:\(verdict)"
+        }
         text += " 网指[\(netFP)]"
         if let verdict = webSourceVerdicts["网"] {
             text += ":\(verdict)"
@@ -1269,6 +1274,29 @@ final class QishuiClient: ObservableObject {
         return cookies
     }
 
+    /// v108：罐全集——罐整串 parse 后**全名**成集
+    /// （与 webJarCookies 的五名子集相对：passport
+    /// 整串里的伴随名一枚不落），按名排序定序。门槛
+    /// 同罐源（jarPreferred ∧ 罐在 ∧ 含 sessionid /
+    /// sessionid_ss）。供网页轮转「罐网」发与搜索赢
+    /// 家组合（罐网）直打。
+    private func webJarFullCookies()
+        -> [(name: String, value: String)]? {
+        guard Self.authV6JarPreferred,
+              let jar = Self.loadPassportCookie(),
+              !jar.isEmpty else { return nil }
+        let dict = QishuiAuthV6.parseCookieString(jar)
+        guard !(dict["sessionid"] ?? "").isEmpty
+                || !(dict["sessionid_ss"] ?? "").isEmpty
+        else { return nil }
+        return dict.keys.sorted().compactMap {
+            name -> (name: String, value: String)? in
+            guard let value = dict[name], !value.isEmpty
+            else { return nil }
+            return (name: name, value: value)
+        }
+    }
+
     /// v105：搜索网页通道的源选择——持久赢家优先
     /// （仓 = 不碰仓、罐 = 整集），赢家缺位 / 罐源不
     /// 可用时回落网源（nativeHeader 胜者头摘
@@ -1285,6 +1313,13 @@ final class QishuiClient: ObservableObject {
         }
         if winner == "罐", let jarCookies = webJarCookies() {
             return (shape: "罐", cookies: jarCookies)
+        }
+        // v108：赢家组合「罐网」——罐全集直打（主机由
+        // webChannelSearchRoot 按 shape 选
+        // nativeFetchHosts[0]，与收藏罐网发同口径）。
+        if winner == "罐网",
+           let fullCookies = webJarFullCookies() {
+            return (shape: "罐网", cookies: fullCookies)
         }
         guard let header = nativeHeader,
               let sessionID = Self.sessionIDValue(
@@ -1305,7 +1340,12 @@ final class QishuiClient: ObservableObject {
         source: (shape: String,
                  cookies: [(name: String, value: String)]?)
     ) async -> [String: Any]? {
-        let host = Self.nativeReadHosts[0]
+        // v108：赢家组合「罐网」的搜索发与收藏罐网发
+        // 同口径走 nativeFetchHosts[0]（api 先行）；
+        // 其余源逐字旧口径 nativeReadHosts[0]。
+        let host = source.shape == "罐网"
+            ? Self.nativeFetchHosts[0]
+            : Self.nativeReadHosts[0]
         guard let url = nativeWebURL(
             host: host,
             path: "/luna/pc/search/track",
@@ -1780,6 +1820,15 @@ final class QishuiClient: ObservableObject {
             Self.saveSessionCandidates(stored)
         }
         savePassportCookie(storedJar)
+        // v108：整串名单探针——最终罐内 cookie 名（入
+        // 参 dict 键排序）记进 pollProbe（累积不覆盖，
+        // 扫码页小字与重启后都可读）：sid_guard 在不
+        // 在一眼见，供判读「整串是否真到手」。
+        QishuiAuthV6.appendPollProbe(
+            "罐名["
+                + dict.keys.sorted()
+                    .joined(separator: ",")
+                + "]")
         Self.syncNativeSessionMarker(nickname: nil)
         noteWebLoginSuccess(nickname: nil)
         Self.authV6JarPreferred = true
@@ -3507,9 +3556,14 @@ final class QishuiClient: ObservableObject {
     /// （记段 + 存 webSourceVerdicts 供短探针）。
     private func webChannelLikedSongs(
         cookies: [(name: String, value: String)]?,
-        trailShape: String
+        trailShape: String,
+        hostOverride: String? = nil
     ) async -> [Song]? {
-        let host = Self.nativeReadHosts[0]
+        // v108：罐网发传 nativeFetchHosts[0]（网形主
+        // 机序 api 先行）；其余发逐字旧口径
+        // nativeReadHosts[0]。URL 参数同走
+        // nativeWebURL（网形口径），差异只在主机。
+        let host = hostOverride ?? Self.nativeReadHosts[0]
         guard let url = nativeWebURL(
             host: host,
             path: "/luna/pc/me/collection/mixed",
@@ -3683,20 +3737,34 @@ final class QishuiClient: ObservableObject {
             .qishuiStoreSnapshot()
         var webSources: [(
             shape: String,
-            cookies: [(name: String, value: String)]?
+            cookies: [(name: String, value: String)]?,
+            host: String?
         )] = []
         if !storeSnapshot.sessionIDs.isEmpty {
-            webSources.append((shape: "仓", cookies: nil))
+            webSources.append((shape: "仓", cookies: nil,
+                               host: nil))
         }
         if let jarCookies {
             webSources.append(
-                (shape: "罐", cookies: jarCookies))
+                (shape: "罐", cookies: jarCookies,
+                 host: nil))
+        }
+        // v108：罐网补射——罐源之后、网源之前：罐全集
+        // （整串全名）+ 网形主机（nativeFetchHosts
+        // [0]），URL 参数与既有发同走 nativeWebURL
+        // 网形口径，只换通道内的 cookie 集与主机
+        // （见 V108-NOTES）。
+        if let jarFullCookies = webJarFullCookies() {
+            webSources.append(
+                (shape: "罐网", cookies: jarFullCookies,
+                 host: Self.nativeFetchHosts[0]))
         }
         if let winnerID {
             webSources.append((
                 shape: "网",
                 cookies: [(name: "sessionid",
-                           value: winnerID)]))
+                           value: winnerID)],
+                host: nil))
         }
         // 常驻赢家先打（仍在者才提序），其余按
         // 仓 → 罐 → 网原序兜底。
@@ -3715,7 +3783,8 @@ final class QishuiClient: ObservableObject {
         for source in webSources {
             if let songs = await webChannelLikedSongs(
                 cookies: source.cookies,
-                trailShape: source.shape) {
+                trailShape: source.shape,
+                hostOverride: source.host) {
                 UserDefaults.standard.set(
                     source.shape,
                     forKey: Self.webWinnerSourceDefaultsKey)
