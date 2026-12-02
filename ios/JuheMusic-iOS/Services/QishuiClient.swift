@@ -1188,8 +1188,7 @@ final class QishuiClient: ObservableObject {
         _ value: String?
     ) -> String {
         guard let value, !value.isEmpty else { return "-" }
-        let hex = SHA256.hash(data: Data(value.utf8))
-            .map { String(format: "%02x", $0) }.joined()
+        let hex = SHA256.hex(of: value)
         return "s=\(hex.prefix(4))·\(value.count)"
     }
 
