@@ -45,7 +45,7 @@ struct JuheMusicApp: App {
                     // 与 SDK，任何 URL 都直接忽略，不影响其他流程。
                     _ = url
                 }
-                .onChange(of: scenePhase) { _, phase in
+                .onChange(of: scenePhase) { phase in
                     if phase == .background {
                         playbackService.persistProgress(force: true)
                     }
@@ -192,8 +192,8 @@ struct ContentView: View {
     }
 }
 
-/// v15：液态玻璃（iOS 26+ 的 Liquid Glass）。部署目标是 iOS 17，所以必须
-/// #available 守卫：iOS 26+ 用 .glassEffect，低版本回退 .ultraThinMaterial。
+/// v15：液态玻璃（iOS 26+ 的 Liquid Glass）。部署目标是 iOS 16，所以必须
+/// #available 守卫：iOS 26+ 用 .glassEffect，低版本（含 iOS 16）回退 .ultraThinMaterial。
 /// 用在迷你播放条（圆角卡片）与自定义 tab 行（胶囊）上。
 extension View {
     @ViewBuilder
