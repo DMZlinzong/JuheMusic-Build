@@ -61,6 +61,12 @@ final class PlaybackService: NSObject, ObservableObject {
     /// v32（BUG 1）：播放代次。每次 play() 自增，resolve/歌词落地前校验 —
     /// 连点切歌时慢的那次不许覆盖新的（标题/音频/歌词串位的一半成因）。
     private var playGeneration = 0
+    /// v113（V99-SPEC 2）：播放失败 2 秒自动跳歌的待发任务与
+    /// 连续失败计数——play() 开头取消待发（手动操作优先）；
+    /// 计数达队列长度（整圈都播不了）停调，防无限循环；
+    /// item 成功 readyToPlay 时清零。
+    private var autoSkipTask: Task<Void, Never>?
+    private var autoSkipStreak = 0
     private var cancellables = Set<AnyCancellable>()
 
     init(
@@ -123,6 +129,9 @@ final class PlaybackService: NSObject, ObservableObject {
     func play(song: Song, startAt: TimeInterval = 0) async {
         playGeneration += 1
         let generation = playGeneration
+        // v113：新一发播放作废待发的自动跳歌（手动切歌/
+        // 点播优先，自动跳本身也经此路、代次校验兜底）。
+        autoSkipTask?.cancel()
         isLoading = true
         playbackError = nil
         lyrics = .empty
@@ -165,6 +174,31 @@ final class PlaybackService: NSObject, ObservableObject {
         playbackError = Self.failureMessage(for: error)
         updateNowPlaying()
         persistProgress(force: true)
+        // v113（V99-SPEC 2）：取址失败——先弹全局浮窗
+        // （AppNotice，与登录成功同层），2 秒后自动切
+        // 下一首（scheduleAutoSkip 内部门控整圈停调）。
+        autoSkipStreak += 1
+        if let message = playbackError {
+            AppNotice.shared.show(message)
+        }
+        scheduleAutoSkip()
+    }
+
+    /// v113（V99-SPEC 2）：失败后 2 秒自动跳下一首。队列
+    /// 不足 2 首、或连续失败已绕满整圈（每首都播不了）
+    /// 时不调度；调度绑定当前 playGeneration，其间任何
+    /// 新 play()（手动或自动）都会让本调度作废。
+    private func scheduleAutoSkip() {
+        autoSkipTask?.cancel()
+        guard queue.count > 1, autoSkipStreak < queue.count
+        else { return }
+        let generation = playGeneration
+        autoSkipTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self, !Task.isCancelled,
+                  generation == self.playGeneration else { return }
+            await self.next()
+        }
     }
 
     /// 失败文案：优先用取址层刚写下的诊断行（带服务端 code 与具体
@@ -325,12 +359,23 @@ final class PlaybackService: NSObject, ObservableObject {
                         "播放器错误（\(song.source.displayName)）：\(message)"
                     )
                     self.updateNowPlaying()
+                    // v113（V99-SPEC 2）：item 加载失败同走
+                    // 全局浮窗 + 2 秒自动跳歌（与取址失败
+                    // enterFailedState 同口径）。
+                    self.autoSkipStreak += 1
+                    if let notice = self.playbackError {
+                        AppNotice.shared.show(notice)
+                    }
+                    self.scheduleAutoSkip()
                 }
                 return
             }
             guard observed.status == .readyToPlay else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                // v113：真播起来了——连续失败计数清零，
+                // 自动跳歌的整圈停调重新计。
+                self.autoSkipStreak = 0
                 if let seek = self.pendingSeek {
                     self.pendingSeek = nil
                     self.player.seek(to: CMTime(seconds: seek, preferredTimescale: 600))
