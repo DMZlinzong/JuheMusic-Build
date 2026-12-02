@@ -201,6 +201,12 @@ struct QishuiWebLoginView: View {
         QishuiClient.saveWebLoginCensus(census)
         let ok = await QishuiClient.shared
             .acceptWebLoginCookies(cookies, candidates: candidates)
+        // v109：网页整罐现登现收——cookies 扁平字典本
+        // 就是两域全量收割产物，会话键检出且验证跑完
+        // 即整罐落盘（qishui.web.fullJar），**不论验证
+        // 结论**：本实验验的正是旧验证口径可能拒掉的
+        // 那份会话，收割不被它否决（见 V109-NOTES）。
+        QishuiClient.saveWebFullJar(cookies)
         validating = false
         refreshDiag()
         if ok {
@@ -220,6 +226,11 @@ struct QishuiWebLoginView: View {
         var lines = QishuiClient.webLoginAttemptLines()
         if let census = QishuiClient.webLoginCensusSummary() {
             lines.append(census)
+        }
+        // v109：整罐收割探针行（网罐名 + 网罐指）殿后
+        // 一行——收割落盘后本页即可见，不必等收藏轮转。
+        if let fullJar = QishuiClient.webFullJarProbeLine() {
+            lines.append(fullJar)
         }
         diagLines = lines
     }
