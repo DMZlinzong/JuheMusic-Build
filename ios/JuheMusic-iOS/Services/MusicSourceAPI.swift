@@ -2050,6 +2050,9 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         // 下标，合并分区建好后把第三段计数「分区 S 首」原地追加
         // 到这一条（likedDiagnostics 里同步追加）。
         var qqLikedDiagIndex: Int?
+        // v102：本轮 QQ 是否新鲜成功（打戳清理口径，非失
+        // 败回退才为真）。
+        var qqLikedFresh = false
         if qqSession != nil, let r = results[.qqLiked],
            case .songs(let songs) = r.value {
             if r.failed, let good = homeLastGood.qqLiked {
@@ -2058,12 +2061,15 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             } else {
                 qqLikedList = songs
                 if !r.failed { homeLastGood.qqLiked = songs }
+                qqLikedFresh = !r.failed
                 diagnostics.append(r.diagnostic)
             }
             qqLikedDiagIndex = diagnostics.count - 1
         }
         var neLikedList: [Song] = []
         var neLikedDiagIndex: Int?
+        // v102：本轮网易是否新鲜成功（打戳清理口径）。
+        var neLikedFresh = false
         if neteaseSession != nil, let r = results[.neLibrary],
            case .library(let liked, _) = r.value {
             var likedList = liked
@@ -2072,6 +2078,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 diagnostics.append(r.diagnostic + "（已保留上次数据）")
             } else {
                 if !r.failed { homeLastGood.neLiked = liked }
+                neLikedFresh = !r.failed
                 diagnostics.append(r.diagnostic)
             }
             neLikedDiagIndex = diagnostics.count - 1
@@ -2080,6 +2087,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         }
         var qsLikedList: [Song] = []
         var qsLikedDiagIndex: Int?
+        // v102：本轮汽水是否新鲜成功（打戳清理口径）。
+        var qsLikedFresh = false
         if qishuiSession != nil, let r = results[.qsLiked],
            case .songs(let songs) = r.value {
             if r.failed, let good = homeLastGood.qsLiked {
@@ -2088,12 +2097,15 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             } else {
                 qsLikedList = songs
                 if !r.failed { homeLastGood.qsLiked = songs }
+                qsLikedFresh = !r.failed
                 diagnostics.append(r.diagnostic)
             }
             qsLikedDiagIndex = diagnostics.count - 1
         }
         var kgLikedList: [Song] = []
         var kgLikedDiagIndex: Int?
+        // v102：本轮酷狗是否新鲜成功（打戳清理口径）。
+        var kgLikedFresh = false
         if kugouSession != nil, let r = results[.kgLiked],
            case .songs(let songs) = r.value {
             if r.failed, let good = homeLastGood.kgLiked {
@@ -2102,6 +2114,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             } else {
                 kgLikedList = songs
                 if !r.failed { homeLastGood.kgLiked = songs }
+                kgLikedFresh = !r.failed
                 diagnostics.append(r.diagnostic)
             }
             kgLikedDiagIndex = diagnostics.count - 1
@@ -2125,8 +2138,18 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         if kugouSession == nil {
             likedItems.append(Self.loginPlaceholder(source: .kugou, area: "收藏歌曲"))
         }
+        // v102：首次见面打戳——定稿后、合并前给无真实时
+        // 间的条目读戳/打戳（戳只活在喂合并的副本里，见
+        // applyFirstSeenStamps）；本轮 QQ 是否用了预存戳
+        // 供诊断行拼「 打戳排序」。
+        let firstSeen = Self.applyFirstSeenStamps(
+            lists: [qqLikedList, neLikedList, qsLikedList,
+                    kgLikedList],
+            fresh: [qqLikedFresh, neLikedFresh, qsLikedFresh,
+                    kgLikedFresh])
+        let qqStampUsed = firstSeen.stampUsed.first ?? false
         let mergedLikedSongs = Self.mergeFavoritesByTime(
-            [qqLikedList, neLikedList, qsLikedList, kgLikedList]
+            firstSeen.lists
         )
         // v65（任务一追加①）：待定过滤发布——本组装与
         // likedOnlyFeed 组装是所有发布路（全量 / 先行 /
@@ -2178,8 +2201,13 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         // v89：酷狗条目带真实 addtime，正常全覆盖、不拼估时标记。
         let mergeLists = [qqLikedList, neLikedList, qsLikedList, kgLikedList]
         if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
-            diagnostics[idx] += Self.estimateSortMarker(
-                lists: mergeLists, index: 0)
+            // v102：本轮 QQ 有条目按预存戳排序时拼「 打戳
+            // 排序」并取代估时标记（两标记互斥，一眼定本
+            // 轮 QQ 排序体制）；无预存戳维持估时口径。
+            diagnostics[idx] += qqStampUsed
+                ? " 打戳排序"
+                : Self.estimateSortMarker(
+                    lists: mergeLists, index: 0)
         }
         if let idx = neLikedDiagIndex, diagnostics.indices.contains(idx) {
             diagnostics[idx] += Self.estimateSortMarker(
@@ -2328,6 +2356,9 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         // 内容原样），不产诊断、不算洞；被拉槽缺结果（无会话）
         // 在单槽模式下算洞，全量模式维持旧口径（占位行处理）。
         var qqLikedList: [Song] = []
+        // v102：本轮 QQ 是否新鲜成功（打戳清理口径；单槽
+        // 模式 carried 列恒 false）。
+        var qqLikedFresh = false
         if onlySlot != nil, onlySlot != "qq" {
             qqLikedList = carried["qq"] ?? []
         } else if qqSession != nil, let r = results[.qqLiked],
@@ -2339,6 +2370,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 qqLikedList = songs
                 if !r.failed { homeLastGood.qqLiked = songs }
                 else { anyHole = true }
+                qqLikedFresh = !r.failed
                 diagnostics.append(r.diagnostic)
             }
             qqLikedDiagIndex = diagnostics.count - 1
@@ -2347,6 +2379,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         }
         var neLikedList: [Song] = []
         var neLikedDiagIndex: Int?
+        // v102：本轮网易是否新鲜成功（打戳清理口径）。
+        var neLikedFresh = false
         if onlySlot != nil, onlySlot != "ne" {
             neLikedList = (carried["ne"] ?? []) + cloudSongs
         } else if neteaseSession != nil, let r = results[.neLibrary],
@@ -2358,6 +2392,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             } else {
                 if !r.failed { homeLastGood.neLiked = liked }
                 else { anyHole = true }
+                neLikedFresh = !r.failed
                 diagnostics.append(r.diagnostic)
             }
             neLikedDiagIndex = diagnostics.count - 1
@@ -2367,6 +2402,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         }
         var qsLikedList: [Song] = []
         var qsLikedDiagIndex: Int?
+        // v102：本轮汽水是否新鲜成功（打戳清理口径）。
+        var qsLikedFresh = false
         if onlySlot != nil, onlySlot != "qs" {
             qsLikedList = carried["qs"] ?? []
         } else if qishuiSession != nil, let r = results[.qsLiked],
@@ -2378,6 +2415,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 qsLikedList = songs
                 if !r.failed { homeLastGood.qsLiked = songs }
                 else { anyHole = true }
+                qsLikedFresh = !r.failed
                 diagnostics.append(r.diagnostic)
             }
             qsLikedDiagIndex = diagnostics.count - 1
@@ -2386,6 +2424,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         }
         var kgLikedList: [Song] = []
         var kgLikedDiagIndex: Int?
+        // v102：本轮酷狗是否新鲜成功（打戳清理口径）。
+        var kgLikedFresh = false
         if onlySlot != nil, onlySlot != "kg" {
             kgLikedList = carried["kg"] ?? []
         } else if kugouSession != nil, let r = results[.kgLiked],
@@ -2397,6 +2437,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 kgLikedList = songs
                 if !r.failed { homeLastGood.kgLiked = songs }
                 else { anyHole = true }
+                kgLikedFresh = !r.failed
                 diagnostics.append(r.diagnostic)
             }
             kgLikedDiagIndex = diagnostics.count - 1
@@ -2417,8 +2458,16 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         if kugouSession == nil {
             likedItems.append(Self.loginPlaceholder(source: .kugou, area: "收藏歌曲"))
         }
+        // v102：首次见面打戳（口径同 homeFeed 组装路）——
+        // 定稿后、合并前读戳/打戳，合并吃打戳副本。
+        let firstSeen = Self.applyFirstSeenStamps(
+            lists: [qqLikedList, neLikedList, qsLikedList,
+                    kgLikedList],
+            fresh: [qqLikedFresh, neLikedFresh, qsLikedFresh,
+                    kgLikedFresh])
+        let qqStampUsed = firstSeen.stampUsed.first ?? false
         let mergedLikedSongs = Self.mergeFavoritesByTime(
-            [qqLikedList, neLikedList, qsLikedList, kgLikedList]
+            firstSeen.lists
         )
         // v65（任务一追加①）：待定过滤发布（口径同
         // homeFeed 组装路）：待定删除滤掉、待定收藏并回。
@@ -2459,10 +2508,14 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             diagnostics[idx] += Self.favoriteTimeCoverage(kgLikedList)
         }
         // v60（任务四）：估时排序标记，口径同 homeFeed 组装路。
+        // v102：QQ 行改打戳口径——本轮有条目按预存戳排序
+        // 时拼「 打戳排序」并取代估时标记。
         let mergeLists = [qqLikedList, neLikedList, qsLikedList, kgLikedList]
         if let idx = qqLikedDiagIndex, diagnostics.indices.contains(idx) {
-            diagnostics[idx] += Self.estimateSortMarker(
-                lists: mergeLists, index: 0)
+            diagnostics[idx] += qqStampUsed
+                ? " 打戳排序"
+                : Self.estimateSortMarker(
+                    lists: mergeLists, index: 0)
         }
         if let idx = neLikedDiagIndex, diagnostics.indices.contains(idx) {
             diagnostics[idx] += Self.estimateSortMarker(
@@ -2599,6 +2652,113 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             ($0.favoriteTime ?? 0) <= 0
         }
         return hasUntimed ? " 估时排序" : ""
+    }
+
+    /// v102：首次见面打戳存储——UserDefaults 整表
+    /// [键: 毫秒]，键口径见 firstSeenStampKey。跨同步持
+    /// 久（UserDefaults 在重签重装后仍可读，口径同 v84
+    /// 双写兜底的存活层）。整表读-改-写在锁内串行（两处
+    /// 组装漏斗可能同会话内先后/并发调用）。
+    private static let firstSeenStampsDefaultsKey =
+        "favorites.firstSeen.v1"
+    private static let firstSeenStampsLock = NSLock()
+
+    /// v102：打戳键 = 平台前缀 + 歌曲稳定标识。QQ 用数
+    /// 字 songId + songType 复合键（与收藏删除认歌口径
+    /// 一致；解析层 v35 已回填 qqNumericId/qqSongType），
+    /// 两字段缺失才兜底 songmid；其余平台用各自 id。
+    private static func firstSeenStampKey(for song: Song) -> String {
+        switch song.source {
+        case .qq:
+            if let numericId = song.qqNumericId,
+               let songType = song.qqSongType {
+                return "qq|\(numericId)|\(songType)"
+            }
+            return "qq|mid|\(song.id)"
+        case .netease:
+            return "ne|\(song.id)"
+        case .qishui:
+            return "qs|\(song.id)"
+        case .kugou:
+            return "kg|\(song.id)"
+        }
+    }
+
+    /// v102：首次见面打戳（两处喜欢组装漏斗在四平台列
+    /// 表定稿后、mergeFavoritesByTime 之前调用）：
+    /// - 读戳：无真实 favoriteTime 且已有戳的条目，戳写
+    ///   进返回副本的 favoriteTime，本轮即按（准）真实
+    ///   时间参与合并（治 QQ 估时封顶把最新收藏钉在
+    ///   第 2 首：戳 ≈ 收藏被发现时刻，不再受 maxReal
+    ///   封顶与 v94 并列落败的双重压制）。
+    /// - 打戳：无戳的无时间条目以当前时刻落戳存入，值
+    ///   = now − 列表位次（毫秒偏移，同批保序）；新戳
+    ///   本轮不参与排序（首跑第一轮仍走既有估时口径，
+    ///   自下一次组装起按戳排序、自愈）。
+    /// - 清理：fresh[i] 为真（本轮该平台新鲜成功、非失
+    ///   败回退/carried）且定稿非空时，删该平台不在定
+    ///   稿列表中的戳（取消收藏清戳、再收藏得新戳）；
+    ///   失败/回退轮不清戳。
+    /// - 有真实时间的条目不读戳、不打戳、不受影响。
+    /// 返回（喂合并的副本列， 本轮各平台是否有条目按预
+    /// 存戳排序）。原列表不改（诊断 时戳x/y 仍只数真实
+    /// 时间）。fresh 与 lists 同序同长。
+    private static func applyFirstSeenStamps(
+        lists: [[Song]], fresh: [Bool]
+    ) -> (lists: [[Song]], stampUsed: [Bool]) {
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        firstSeenStampsLock.lock()
+        defer { firstSeenStampsLock.unlock() }
+        var stamps = UserDefaults.standard.dictionary(
+            forKey: firstSeenStampsDefaultsKey)
+            as? [String: Double] ?? [:]
+        var changed = false
+        var outLists: [[Song]] = []
+        var stampUsed: [Bool] = []
+        for (index, list) in lists.enumerated() {
+            var stamped = list
+            var used = false
+            for i in stamped.indices
+            where (stamped[i].favoriteTime ?? 0) <= 0 {
+                if let stamp = stamps[
+                    firstSeenStampKey(for: stamped[i])], stamp > 0 {
+                    stamped[i].favoriteTime = Int64(stamp)
+                    used = true
+                }
+            }
+            for (position, song) in list.enumerated()
+            where (song.favoriteTime ?? 0) <= 0 {
+                let key = firstSeenStampKey(for: song)
+                if stamps[key] == nil {
+                    stamps[key] = nowMs - Double(position)
+                    changed = true
+                }
+            }
+            if index < fresh.count, fresh[index], !list.isEmpty,
+               let head = list.first {
+                let prefix = String(
+                    firstSeenStampKey(for: head)
+                        .split(separator: "|").first ?? "")
+                    + "|"
+                if prefix != "|" {
+                    let live = Set(
+                        list.map { firstSeenStampKey(for: $0) })
+                    for key in Array(stamps.keys)
+                    where key.hasPrefix(prefix)
+                        && !live.contains(key) {
+                        stamps.removeValue(forKey: key)
+                        changed = true
+                    }
+                }
+            }
+            outLists.append(stamped)
+            stampUsed.append(used)
+        }
+        if changed {
+            UserDefaults.standard.set(
+                stamps, forKey: firstSeenStampsDefaultsKey)
+        }
+        return (outLists, stampUsed)
     }
 
     /// v56：四槽收藏指纹——四槽并发各发一次便宜调用，与
