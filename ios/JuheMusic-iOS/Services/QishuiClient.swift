@@ -3513,10 +3513,10 @@ final class QishuiClient: ObservableObject {
             for entry in entries {
                 _ = appendTracks(fromCollectionEntry: entry, into: &songs)
             }
-            let next = [source, root].lazy.compactMap { holder in
-                ["next_cursor", "nextCursor"].map { QishuiJSON.str(holder, $0) }
-                    .first { !$0.isEmpty }
-            }.first ?? ""
+            var next = QishuiJSON.str(source, "next_cursor")
+            if next.isEmpty { next = QishuiJSON.str(source, "nextCursor") }
+            if next.isEmpty { next = QishuiJSON.str(root, "next_cursor") }
+            if next.isEmpty { next = QishuiJSON.str(root, "nextCursor") }
             let hasMore = [source, root].contains {
                 QishuiJSON.bool($0, "has_more") || QishuiJSON.bool($0, "hasMore")
             }
@@ -3590,7 +3590,7 @@ final class QishuiClient: ObservableObject {
             throw QishuiError.server("请先完成汽水扫码登录和官网登录")
         }
         let pcProfile = try? await nativePCRequest(path: "/luna/pc/me", cookieHeader: header)
-        let pcNickname = pcProfile.flatMap(Self.nativeProfileNickname)
+        let pcNickname = pcProfile.flatMap { Self.nativeProfileNickname(root: $0) }
         let nickname: String
         if let pcNickname, !pcNickname.isEmpty {
             nickname = pcNickname
