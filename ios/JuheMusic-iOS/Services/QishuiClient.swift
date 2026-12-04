@@ -3495,16 +3495,18 @@ final class QishuiClient: ObservableObject {
             let data = QishuiJSON.obj(root, "data")
             let info = QishuiJSON.obj(root, "status_info")
             let nestedInfo = QishuiJSON.obj(data, "status_info")
-            let messages = [info, nestedInfo, root, data].flatMap { object in
-                ["status_msg", "message"].map { QishuiJSON.str(object, $0) }
+            var messages: [String] = []
+            for object in [info, nestedInfo, root, data] {
+                messages.append(QishuiJSON.str(object, "status_msg"))
+                messages.append(QishuiJSON.str(object, "message"))
             }
             let description = messages.joined(separator: " ").lowercased()
             let category: String
-            if ["登录", "授权", "session", "login", "token"].contains(where: { description.contains($0) }) {
+            if ["登录", "授权", "session", "login", "token"].contains(where: { description.range(of: $0) != nil }) {
                 category = "（登录或授权）"
-            } else if ["参数", "param", "argument"].contains(where: { description.contains($0) }) {
+            } else if ["参数", "param", "argument"].contains(where: { description.range(of: $0) != nil }) {
                 category = "（请求参数）"
-            } else if ["权限", "permission", "forbidden"].contains(where: { description.contains($0) }) {
+            } else if ["权限", "permission", "forbidden"].contains(where: { description.range(of: $0) != nil }) {
                 category = "（权限）"
             } else {
                 category = ""
