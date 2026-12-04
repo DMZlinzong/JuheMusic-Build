@@ -299,9 +299,16 @@ final class PlaybackService: NSObject, ObservableObject {
             updateNowPlaying()
             persistProgress(force: true)
         } else {
-            // v32（BUG 1）：失败态/无 item 时不许把 isPlaying 拨成 true —
-            // 没东西可播还显示暂停图标，正是录像里的假象之一。恢复播放
-            // 只能靠重新 play()（点行/上一曲/下一曲都会重新取址）。
+            if let song = currentSong, song.source == .qishui, playbackError != nil {
+                guard !isLoading else { return }
+                let requestedGeneration = playGeneration
+                Task { [weak self] in
+                    guard let self, self.playGeneration == requestedGeneration,
+                          self.currentSong == song, !self.isLoading else { return }
+                    await self.play(song: song)
+                }
+                return
+            }
             guard player.currentItem != nil, playbackError == nil else { return }
             player.play()
             isPlaying = true

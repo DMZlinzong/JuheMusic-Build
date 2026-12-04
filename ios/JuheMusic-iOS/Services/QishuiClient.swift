@@ -9502,7 +9502,11 @@ extension QishuiClient {
     private func resolvePlayURLOnce(
         song: Song, record: QishuiRecord, signed: Bool
     ) async throws -> String {
-        let entity = try await trackEntity(id: song.id, record: record, signed: signed)
+        let trackID = song.qishuiTrackID.flatMap {
+            Self.isValidQishuiTrackID($0) ? $0 : nil
+        } ?? song.id
+        let response = try await trackEntity(id: trackID, record: record, signed: signed)
+        let entity = Self.trackEntity(from: response)
         let playerInfo = QishuiJSON.obj(entity, "player_info")
         let full = QishuiJSON.obj(playerInfo, "full")
         let modelInfo = QishuiJSON.obj(full, "video_model_info")
