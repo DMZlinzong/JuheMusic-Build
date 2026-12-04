@@ -509,7 +509,7 @@ final class QishuiClient: ObservableObject {
 
     var favoriteDiagnosticReport: String {
         """
-        汽水诊断 · v124
+        汽水诊断 · v125
         导出时间 \(Date().ISO8601Format())
 
         \(favoriteReadReport)
@@ -3313,7 +3313,7 @@ final class QishuiClient: ObservableObject {
         for (name, value) in extra {
             items.append(URLQueryItem(name: name, value: value))
         }
-        components.queryItems = items
+        components.queryItems = items.filter { !($0.value ?? "").isEmpty }
         return components.url
     }
 
@@ -3473,7 +3473,7 @@ final class QishuiClient: ObservableObject {
         }
         let payload = try body.map { try JSONSerialization.data(withJSONObject: $0) }
         var headers = Self.nativePcAppHeaders(cookieHeader: "sessionid=\(sessionID);")
-        if payload != nil {
+        if payload != nil, path.hasPrefix("/luna/pc/me/collection/") {
             headers["Referer"] = "https://www.qishui.com/"
         }
         let (data, response) = try await passportRawRequest(
@@ -3492,7 +3492,24 @@ final class QishuiClient: ObservableObject {
         }
         let code = Self.nativeEnvelopeError(root)
         guard code == 0 else {
-            throw QishuiError.server("汽水 PC 接口业务码 \(code)")
+            let data = QishuiJSON.obj(root, "data")
+            let info = QishuiJSON.obj(root, "status_info")
+            let nestedInfo = QishuiJSON.obj(data, "status_info")
+            let messages = [info, nestedInfo, root, data].flatMap { object in
+                ["status_msg", "message"].map { QishuiJSON.str(object, $0) }
+            }
+            let description = messages.joined(separator: " ").lowercased()
+            let category: String
+            if ["登录", "授权", "session", "login", "token"].contains(where: { description.contains($0) }) {
+                category = "（登录或授权）"
+            } else if ["参数", "param", "argument"].contains(where: { description.contains($0) }) {
+                category = "（请求参数）"
+            } else if ["权限", "permission", "forbidden"].contains(where: { description.contains($0) }) {
+                category = "（权限）"
+            } else {
+                category = ""
+            }
+            throw QishuiError.server("汽水 PC 接口业务码 \(code)\(category)")
         }
         return root
     }
