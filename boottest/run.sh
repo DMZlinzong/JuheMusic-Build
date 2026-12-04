@@ -8,7 +8,7 @@ mkdir -p out
 START=$SECONDS
 el() { echo "$((SECONDS-START))s elapsed"; }
 PKG=com.bileizhen.currentmusic.aggregate.v6
-EXPECTED_SHA=d744f9096bff50d8a76ab83c17f90bf306d5353c9760a60f3b8ba5443dfecb5b
+EXPECTED_SHA=0f0b4ef90d69baedf2cb6aeb0ba1f647dfe3e96d51b33d5e46359a4ffd43f138
 
 echo "===== runner info ====="
 uname -a
