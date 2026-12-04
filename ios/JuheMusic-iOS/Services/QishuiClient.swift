@@ -509,7 +509,7 @@ final class QishuiClient: ObservableObject {
 
     var favoriteDiagnosticReport: String {
         """
-        汽水诊断 · v125
+        汽水诊断 · v126
         导出时间 \(Date().ISO8601Format())
 
         \(favoriteReadReport)
@@ -8649,7 +8649,9 @@ extension QishuiClient {
                 }
                 for _ in 0..<2 {
                     try await Task.sleep(nanoseconds: 1_200_000_000)
-                    if await collectionMembership(ids: knownIDs, record: record) == true {
+                    if await collectionMembership(
+                        ids: knownIDs, record: record, includeWeb: false
+                    ) == true {
                         outcomes.append("已确认收藏")
                         shotNotes.append("复查 已收藏")
                         lastUncollectProbe = probeText()
@@ -8875,7 +8877,7 @@ extension QishuiClient {
 
     /// 使用与首页相同的账号和收藏来源核对。只有完整读取后才能确认歌曲不存在。
     private func collectionMembership(
-        ids: Set<String>, record: QishuiRecord
+        ids: Set<String>, record: QishuiRecord, includeWeb: Bool = true
     ) async -> Bool? {
         func containsTarget(_ songs: [Song]) -> Bool {
             songs.contains { !ids.isDisjoint(with: Self.collectionTrackIDs($0)) }
@@ -8915,11 +8917,13 @@ extension QishuiClient {
                         complete = false
                     }
                 }
-                do {
-                    if let native = try await matchingNativeCollection(record: record),
-                       containsTarget(native) { return true }
-                } catch {
-                    complete = false
+                if includeWeb {
+                    do {
+                        if let native = try await matchingNativeCollection(record: record),
+                           containsTarget(native) { return true }
+                    } catch {
+                        complete = false
+                    }
                 }
                 return complete ? false : nil
             }

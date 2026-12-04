@@ -274,8 +274,10 @@ struct PlayerView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(song.source == .qishui
-                              && pendingQishuiFavorites.contains(song.id))
-                    .accessibilityLabel(isFavorite ? "取消收藏" : "收藏")
+                              && (isFavorite || pendingQishuiFavorites.contains(song.id)))
+                    .accessibilityLabel(isFavorite
+                        ? (song.source == .qishui ? "已收藏" : "取消收藏")
+                        : "收藏")
                 }
             }
         }
@@ -286,13 +288,11 @@ struct PlayerView: View {
     /// 翻回去并显示服务端原因，绝不只改本地装成功。
     private func toggleFavorite(_ song: Song) {
         let isQishui = song.source == .qishui
+        let target = !favorites.contains(song)
         if isQishui {
-            guard pendingQishuiFavorites.insert(song.id).inserted else { return }
+            guard target, pendingQishuiFavorites.insert(song.id).inserted else { return }
         }
-        let existing = favorites.matchingFavorite(for: song)
-        let target = existing == nil
-        let writeSong = isQishui ? (existing ?? song) : song
-        favorites.set(writeSong, collected: target)
+        favorites.set(song, collected: target)
         favoriteNotice = nil
         favorites.clearFailureNotice()
         Task {
@@ -300,12 +300,9 @@ struct PlayerView: View {
                 if isQishui { pendingQishuiFavorites.remove(song.id) }
             }
             do {
-                try await favoriteAPI.setFavorite(song: writeSong, collected: target)
-                if isQishui, !target {
-                    favorites.set(writeSong, collected: false)
-                }
+                try await favoriteAPI.setFavorite(song: song, collected: target)
             } catch {
-                favorites.set(writeSong, collected: !target)
+                favorites.set(song, collected: !target)
                 favoriteNotice = (error as? SourceError)?.displayMessage
                     ?? error.localizedDescription
             }

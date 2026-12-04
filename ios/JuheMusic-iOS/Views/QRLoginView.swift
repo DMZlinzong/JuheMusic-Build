@@ -172,7 +172,9 @@ struct QRLoginView: View {
                     .frame(width: 220, height: 220)
                     .background(Color.white)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
-                Text("打开\(loginService.source.displayName)扫一扫")
+                Text(loginService.source == .qishui
+                     ? "打开抖音扫一扫"
+                     : "打开\(loginService.source.displayName)扫一扫")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 if loginService.source == .qq {
