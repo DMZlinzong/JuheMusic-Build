@@ -1,0 +1,49 @@
+name: JuheMusic v3 Boot Test (emulator)
+
+on:
+  push:
+    branches: [juhe-boot-test]
+    paths:
+      - 'boottest/ready.flag'
+      - '.github/workflows/juhe-boot.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  boottest:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Run boot test
+        shell: bash
+        run: bash boottest/run.sh
+      - name: Upload artifacts (web UI backup)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: juhe-boot-output
+          path: out/
+          if-no-files-found: ignore
+      - name: Commit results back to repo
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          git config user.name "juhe-boot-test"
+          git config user.email "juhe-boot-test@localhost"
+          rm -rf boottest-results/latest
+          mkdir -p boottest-results
+          cp -r out boottest-results/latest
+          git add boottest-results
+          git commit -m "boottest results: run ${{ github.run_number }} ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
+          git push origin HEAD:juhe-boot-test
+          echo "results pushed"
