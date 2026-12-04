@@ -509,7 +509,7 @@ final class QishuiClient: ObservableObject {
 
     var favoriteDiagnosticReport: String {
         """
-        汽水诊断 · v121
+        汽水诊断 · v122
         导出时间 \(Date().ISO8601Format())
 
         \(favoriteReadReport)
@@ -3462,7 +3462,7 @@ final class QishuiClient: ObservableObject {
 
     private func nativePCRequest(
         path: String, cookieHeader: String, extra: [(String, String)] = [],
-        body: [String: Any]? = nil
+        body: [String: Any]? = nil, acceptsEmptyWriteReply: Bool = false
     ) async throws -> [String: Any] {
         guard let sessionID = Self.cookieValue(in: cookieHeader, name: "sessionid")
                 ?? Self.cookieValue(in: cookieHeader, name: "sessionid_ss"),
@@ -3481,6 +3481,9 @@ final class QishuiClient: ObservableObject {
             headers: headers, body: payload)
         guard (200..<300).contains(response.statusCode) else {
             throw QishuiError.server("汽水 PC 接口 HTTP \(response.statusCode)")
+        }
+        if data.isEmpty, payload != nil, acceptsEmptyWriteReply {
+            return [:]
         }
         guard let root = QishuiJSON.parse(data), !root.isEmpty else {
             let contentType = response.mimeType ?? ""
@@ -3502,7 +3505,10 @@ final class QishuiClient: ObservableObject {
             return "授权失效"
         case .accessTokenInvalid(let code):
             return "访问令牌错误 \(code)"
-        case .server(let message) where message.hasPrefix("汽水 PC 接口"):
+        case .server(let message)
+            where message.hasPrefix("汽水 PC 接口")
+                || message == "汽水网页登录与当前扫码账号无法核对"
+                || message == "汽水官网会话缺少有效登录信息":
             return message
         default:
             return "请求失败"
@@ -3731,7 +3737,8 @@ final class QishuiClient: ObservableObject {
             }
             return try await nativePCRequest(
                 path: "/luna/pc/me/collection/media/delete", cookieHeader: cookieHeader,
-                body: ["media": [["type": "track", "id": id]], "scene": ""])
+                body: ["media": [["type": "track", "id": id]], "scene": ""],
+                acceptsEmptyWriteReply: true)
         }
         guard let url = nativeWebURL(
             host: Self.nativeWriteHost,
@@ -8560,11 +8567,10 @@ extension QishuiClient {
                 shotThrows += 1
                 lastShotError = error
                 peek = Self.lastRawPeek
-            }
-            guard let reply = data else {
-                outcomes.append("官网删除：请求失败或账号无法核对")
+                outcomes.append("官网删除：\(Self.favoriteFailureSummary(error))")
                 return false
             }
+            guard let reply = data else { return false }
             let code = Self.nativeWriteErrText(reply)
             guard (code == "无" || code == "0"), Self.nativeEnvelopeError(reply) == 0 else {
                 outcomes.append("官网删除：服务端拒绝")
@@ -8574,7 +8580,8 @@ extension QishuiClient {
             let verdict = await verifyUncollectGone(
                 ids: knownIDs, record: record
             )
-            outcomes.append("官网删除：\(verdict)")
+            let receipt = reply.isEmpty ? "成功状态但无正文" : "有响应正文"
+            outcomes.append("官网删除（\(receipt)）：\(verdict)")
             let gone = verdict == "复查 已变"
             let verdictText = gone ? "复查变"
                 : (verdict == "复查 未变" ? "复查未变" : "复查未知")

@@ -155,6 +155,11 @@ struct PlayerView: View {
                     .foregroundStyle(.orange)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.top, 10)
+                    if playback.currentSong?.source == .qishui,
+                       let url = URL(string: "https://music.douyin.com/") {
+                        Link("打开汽水音乐官网", destination: url)
+                            .font(.footnote)
+                    }
                 }
                 // v35（ITEM I）：收藏写失败提示（乐观翻转已回滚）。
                 if let favoriteNotice {
