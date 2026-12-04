@@ -2870,7 +2870,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             var stamped = list
             var used = false
             for i in stamped.indices
-            where (stamped[i].favoriteTime ?? 0) <= 0 {
+            where stamped[i].source != .qishui && (stamped[i].favoriteTime ?? 0) <= 0 {
                 if let stamp = stamps[
                     firstSeenStampKey(for: stamped[i])], stamp > 0 {
                     stamped[i].favoriteTime = Int64(stamp)
@@ -2878,7 +2878,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 }
             }
             for (position, song) in list.enumerated()
-            where (song.favoriteTime ?? 0) <= 0 {
+            where song.source != .qishui && (song.favoriteTime ?? 0) <= 0 {
                 let key = firstSeenStampKey(for: song)
                 if stamps[key] == nil {
                     stamps[key] = nowMs - Double(position)

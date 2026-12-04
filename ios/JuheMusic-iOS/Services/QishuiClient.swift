@@ -509,7 +509,7 @@ final class QishuiClient: ObservableObject {
 
     var favoriteDiagnosticReport: String {
         """
-        汽水诊断 · v122
+        汽水诊断 · v123
         导出时间 \(Date().ISO8601Format())
 
         \(favoriteReadReport)
@@ -6007,7 +6007,6 @@ extension QishuiClient {
                     + (titles.isEmpty ? "]" : " \(titles)]")
             }
             var unionNotes = [playlistNote(usedLiked, playlistSongs)]
-            var unionSeen = Set(playlistSongs.map { $0.id })
             let unionCandidates = playlists.filter {
                 ($0.type == 1 || $0.type == 4)
                     && $0.id != usedLiked.id
@@ -6027,10 +6026,7 @@ extension QishuiClient {
                 }
                 if let attempt {
                     accumulateCtStats()
-                    for song in attempt
-                    where unionSeen.insert(song.id).inserted {
-                        playlistSongs.append(song)
-                    }
+                    playlistSongs = Self.mergeCollectionTracks(playlistSongs + attempt)
                     unionNotes.append(
                         playlistNote(candidate, attempt))
                 } else {
@@ -6076,12 +6072,8 @@ extension QishuiClient {
             record: record, itemTypes: nil, scanAll: true)
         let variantC = try? await collectedSongsVariant(
             record: record, itemTypes: ["track"], scanAll: true)
-        var seenCollected: Set<String> = []
-        for variant in [variantA, variantB, variantC].compactMap({ $0 }) {
-            for song in variant.songs where seenCollected.insert(song.id).inserted {
-                collected.append(song)
-            }
-        }
+        collected = Self.mergeCollectionTracks(
+            [variantA, variantB, variantC].compactMap { $0 }.flatMap { $0.songs })
         if variantA == nil, variantB == nil, variantC == nil {
             collectedNote = "（收藏集拉取失败）"
         }
@@ -6105,15 +6097,7 @@ extension QishuiClient {
         // 合并：歌单序在前、收藏集独有曲目按其自身序追加；去重
         // 按 track id，并把条目级 media_id（qishuiMediaID）当同
         // 一首歌的别名键防两集合命名空间不同造成重复行。
-        var merged: [Song] = []
-        var seenKeys: Set<String> = []
-        for song in playlistSongs + collected + nativeSongs {
-            var keys = [song.id]
-            if let mediaID = song.qishuiMediaID { keys.append(mediaID) }
-            if keys.contains(where: { seenKeys.contains($0) }) { continue }
-            seenKeys.formUnion(keys)
-            merged.append(song)
-        }
+        let merged = Self.mergeCollectionTracks(playlistSongs + collected + nativeSongs)
         // v56：《我怀念的》单曲核查——设备实证它就是官方
         // App 我喜欢第 1 位、聚合独缺的一首。已在合并里则
         // 记一句；不在则按歌名搜索定位、拉实体详情，把实体
@@ -6264,6 +6248,7 @@ extension QishuiClient {
         appendNativeFetchProbeSegmentOnce()
         favoriteReadReport = "歌单自报 \(liked.trackCount)；歌单合并 \(playlistSongs.count)"
             + "；收藏集 \(collected.count)；官网收藏 \(nativeReport)；最终 \(merged.count)"
+            + "\n有效收藏时间 \(merged.filter { ($0.favoriteTime ?? 0) > 0 }.count)/\(merged.count)"
             + "\n收藏集原始条数 \(counts.joined(separator: "/"))"
             + "\n" + favoriteDetailReport
         return merged
@@ -7575,6 +7560,27 @@ extension QishuiClient {
             playlistTrackIDs = best.ids
             playlistTrackIDSource = best.source
         }
+    }
+
+    /// Maintain the first occurrence's position while keeping the newest reported collection time.
+    private static func mergeCollectionTracks(_ songs: [Song]) -> [Song] {
+        var merged: [Song] = []
+        var indexByID: [String: Int] = [:]
+        for song in songs {
+            let ids = collectionTrackIDs(song)
+            let index: Int
+            if let existingIndex = ids.compactMap({ indexByID[$0] }).first {
+                index = existingIndex
+                if let time = song.favoriteTime, time > (merged[index].favoriteTime ?? 0) {
+                    merged[index].favoriteTime = time
+                }
+            } else {
+                index = merged.count
+                merged.append(song)
+            }
+            for id in ids { indexByID[id] = index }
+        }
+        return merged
     }
 
     private static func collectionTrackIDs(_ song: Song) -> [String] {
