@@ -509,7 +509,7 @@ final class QishuiClient: ObservableObject {
 
     var favoriteDiagnosticReport: String {
         """
-        汽水诊断 · v123
+        汽水诊断 · v124
         导出时间 \(Date().ISO8601Format())
 
         \(favoriteReadReport)
@@ -3599,17 +3599,36 @@ final class QishuiClient: ObservableObject {
         return CryptoKit.SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
     }
 
+    private func canonicalWebBinding(header: String, scanUID: String) -> String? {
+        guard !scanUID.isEmpty,
+              let session = Self.cookieValue(in: header, name: "sessionid")
+                ?? Self.cookieValue(in: header, name: "sessionid_ss") else { return nil }
+        return webBinding(header: "sessionid=\(session);", scanUID: scanUID)
+    }
+
+    private func hasConfirmedWebAccount(header: String, scanUID: String) -> Bool {
+        guard let stored = UserDefaults.standard.string(forKey: Self.confirmedWebBindingKey),
+              let canonical = canonicalWebBinding(header: header, scanUID: scanUID)
+        else { return false }
+        if stored == canonical { return true }
+        if stored == webBinding(header: header, scanUID: scanUID) {
+            UserDefaults.standard.set(canonical, forKey: Self.confirmedWebBindingKey)
+            return true
+        }
+        return false
+    }
+
     private func acceptsWebAccount(header: String, scanUID: String) async -> Bool {
         guard !scanUID.isEmpty else { return false }
-        if UserDefaults.standard.string(forKey: Self.confirmedWebBindingKey)
-            == webBinding(header: header, scanUID: scanUID) {
+        if hasConfirmedWebAccount(header: header, scanUID: scanUID) {
             return true
         }
         return await nativeUserID(cookieHeader: header) == scanUID
     }
 
     func webAccountConfirmation(record: QishuiRecord) async throws -> (name: String, binding: String) {
-        guard !record.uid.isEmpty, let header = nativeHeader else {
+        guard let header = nativeHeader,
+              let binding = canonicalWebBinding(header: header, scanUID: record.uid) else {
             throw QishuiError.server("请先完成汽水扫码登录和官网登录")
         }
         let pcProfile = try? await nativePCRequest(path: "/luna/pc/me", cookieHeader: header)
@@ -3624,12 +3643,12 @@ final class QishuiClient: ObservableObject {
             }
             nickname = name
         }
-        return (nickname, webBinding(header: header, scanUID: record.uid))
+        return (nickname, binding)
     }
 
     func confirmWebAccount(binding: String, scanUID: String) -> Bool {
         guard let header = nativeHeader,
-              binding == webBinding(header: header, scanUID: scanUID) else { return false }
+              binding == canonicalWebBinding(header: header, scanUID: scanUID) else { return false }
         UserDefaults.standard.set(binding, forKey: Self.confirmedWebBindingKey)
         return true
     }
@@ -8337,9 +8356,8 @@ extension QishuiClient {
         var outcomes: [String] = []
         let operation = collected ? "收藏" : "取消收藏"
         defer {
-            let savedBinding = UserDefaults.standard.string(forKey: Self.confirmedWebBindingKey)
             let isConfirmed = nativeHeader.map {
-                savedBinding == webBinding(header: $0, scanUID: record.uid)
+                hasConfirmedWebAccount(header: $0, scanUID: record.uid)
             } ?? false
             favoriteWriteReport = "\(operation) · 曲目 \(Self.shortHash(trackID))"
                 + " · 网页会话 \(passportCookie == nil ? "无" : "有")"
@@ -8726,6 +8744,9 @@ extension QishuiClient {
                 if shotsFired > 0, shotThrows >= shotsFired,
                    let shotError = lastShotError {
                     throw shotError
+                }
+                if outcomes.contains(where: { $0.contains("当前扫码账号无法核对") }) {
+                    throw QishuiError.server("汽水官网账号尚未确认，请在设置点「核对并启用官网账号」后重试")
                 }
                 throw QishuiError.server(
                     passportCookie == nil
