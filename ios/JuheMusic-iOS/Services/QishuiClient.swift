@@ -391,7 +391,7 @@ enum QishuiError: LocalizedError {
     /// 一次；重试仍中才转 loginExpired。此前该码不被识别、直接落
     /// 泛化 .server：不刷新、不重试、不置过期标记，播放取址当场死、
     /// 首页收藏被吞成 0（真机实证）。
-    case accessTokenInvalid
+    case accessTokenInvalid(Int64)
     case server(String)
 
     var errorDescription: String? {
@@ -402,7 +402,7 @@ enum QishuiError: LocalizedError {
                 : "汽水音乐登录失效，请重新登录（\(detail)）"
         case .tokenExchangeFailed(let detail):
             return "汽水登录已过期，请重新扫码（换证失败：\(detail)）"
-        case .accessTokenInvalid: return "汽水音乐 access_token 无效"
+        case .accessTokenInvalid(let code): return "汽水音乐访问令牌无效或过期（\(code)）"
         case .server(let message): return message
         }
     }
@@ -509,7 +509,7 @@ final class QishuiClient: ObservableObject {
 
     var favoriteDiagnosticReport: String {
         """
-        汽水诊断 · v120
+        汽水诊断 · v121
         导出时间 \(Date().ISO8601Format())
 
         \(favoriteReadReport)
@@ -3483,13 +3483,30 @@ final class QishuiClient: ObservableObject {
             throw QishuiError.server("汽水 PC 接口 HTTP \(response.statusCode)")
         }
         guard let root = QishuiJSON.parse(data), !root.isEmpty else {
-            throw QishuiError.server("汽水 PC 接口返回格式异常")
+            let contentType = response.mimeType ?? ""
+            let format = data.isEmpty ? "空响应" : (contentType == "text/html" ? "HTML" : "无有效 JSON")
+            throw QishuiError.server("汽水 PC 接口格式异常（HTTP \(response.statusCode)，\(format)，\(data.count) 字节）")
         }
         let code = Self.nativeEnvelopeError(root)
         guard code == 0 else {
             throw QishuiError.server("汽水 PC 接口业务码 \(code)")
         }
         return root
+    }
+
+    private static func favoriteFailureSummary(_ error: Error) -> String {
+        if error is CancellationError { return "已取消" }
+        guard let error = error as? QishuiError else { return "请求失败" }
+        switch error {
+        case .loginExpired, .tokenExchangeFailed:
+            return "授权失效"
+        case .accessTokenInvalid(let code):
+            return "访问令牌错误 \(code)"
+        case .server(let message) where message.hasPrefix("汽水 PC 接口"):
+            return message
+        default:
+            return "请求失败"
+        }
     }
 
     private func matchingNativeCollection(record: QishuiRecord) async throws -> [Song]? {
@@ -4992,8 +5009,8 @@ final class QishuiClient: ObservableObject {
             }
             // v34（ITEM 4）：28001003 = access_token 无效，先不判死——
             // 抛给 platform() 作废旧 client_token、重换并重试一次。
-            if err == 28001003 {
-                throw QishuiError.accessTokenInvalid
+            if err == 28001003 || err == 28001008 {
+                throw QishuiError.accessTokenInvalid(err)
             }
             let summary = Self.serverMessageSummary(data: data)
             throw QishuiError.server(
@@ -5153,18 +5170,18 @@ final class QishuiClient: ObservableObject {
             return try await platformOnce(
                 path: path, body: body, signed: signed, record: record
             )
-        } catch QishuiError.accessTokenInvalid {
+        } catch QishuiError.accessTokenInvalid(let code) {
             if signed {
                 markTicketExpired()
-                throw QishuiError.loginExpired("err 28001003：登录请求被拒绝，请重新扫码")
+                throw QishuiError.loginExpired("err \(code)：扫码授权已失效，请重新扫码")
             }
             invalidateClientToken()
             do {
                 return try await platformOnce(
                     path: path, body: body, signed: signed, record: record
                 )
-            } catch QishuiError.accessTokenInvalid {
-                throw QishuiError.server("err 28001003：公开接口换证后仍被拒绝")
+            } catch QishuiError.accessTokenInvalid(let retryCode) {
+                throw QishuiError.server("err \(retryCode)：公开接口换证后仍被拒绝")
             }
         }
     }
@@ -5256,6 +5273,7 @@ extension QishuiClient {
         if code.isEmpty { code = QishuiJSON.str(data, "auth_code") }
         guard !code.isEmpty else { throw QishuiError.server("汽水音乐授权失败") }
         let session = try await finishLogin(authCode: code)
+        invalidateClientToken()
         clearTicketExpired()
         return .confirmed(session)
     }
@@ -5719,8 +5737,30 @@ extension QishuiClient {
         firstEntryCreateTimePaths = ""
         createTimePathHitNote = ""
         // 收藏读取与写后复查共用当前扫码账号，不使用另一套网页登录的列表。
-        favoriteReadReport = "读取收藏未完成"
-        let playlists = try await accountPlaylists(record: record)
+        favoriteReadReport = "正在读取收藏"
+        let playlists: [QishuiPlaylist]
+        do {
+            playlists = try await accountPlaylists(record: record)
+        } catch is CancellationError {
+            favoriteReadReport = "收藏读取已取消"
+            throw CancellationError()
+        } catch {
+            let signedError = error
+            let reason = Self.favoriteFailureSummary(signedError)
+            favoriteReadReport = "扫码歌单读取失败：\(reason)"
+            do {
+                if let songs = try await matchingNativeCollection(record: record) {
+                    favoriteReadReport += "；官网收藏 \(songs.count)"
+                    return songs
+                }
+                favoriteReadReport += "；官网账号未确认"
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                favoriteReadReport += "；官网收藏读取失败：\(Self.favoriteFailureSummary(error))"
+            }
+            throw signedError
+        }
         // v56：歌单普查——全部歌单的 type / 列表计数 / id 短
         // 哈希入探针。设备实证官方 App 我喜欢 5 首、聚合只读
         // 到 4 首且正是 App 第 2~5 位：疑有第二张「喜欢类」
@@ -8551,7 +8591,12 @@ extension QishuiClient {
         }
         do {
             if collected {
-                _ = try await sendOne(id: entityIDValue ?? trackID, kind: "收藏")
+                do {
+                    _ = try await sendOne(id: entityIDValue ?? trackID, kind: "收藏")
+                } catch {
+                    outcomes.append("收藏：\(Self.favoriteFailureSummary(error))")
+                    throw error
+                }
                 for _ in 0..<2 {
                     try await Task.sleep(nanoseconds: 1_200_000_000)
                     if await collectionMembership(ids: knownIDs, record: record) == true {
@@ -9383,7 +9428,7 @@ extension QishuiClient {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                routes.append("PC 接口失败")
+                routes.append("PC 接口失败：\(Self.favoriteFailureSummary(error))")
                 failures.append("PC：\(error.localizedDescription)")
             }
             do {
@@ -9410,7 +9455,7 @@ extension QishuiClient {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                routes.append("\(label)失败")
+                routes.append("\(label)失败：\(Self.favoriteFailureSummary(error))")
                 failures.append("\(label)：\(error.localizedDescription)")
             }
         }
