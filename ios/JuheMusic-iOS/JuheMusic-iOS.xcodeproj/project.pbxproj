@@ -22,7 +22,6 @@
 		ACE1C9EFA0E2CD5805DC7257 /* QueueStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB5C8E68F4962A00889F8A1F /* QueueStore.swift */; };
 		8D3A287FCD407AA1FD07997A /* DownloadService.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0E8F98BAAC8039A457D7DEF /* DownloadService.swift */; };
 		ADDE5F196453F05D3FD58D21 /* RecommendationsService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3ED36C2E299CEE02D6CA9041 /* RecommendationsService.swift */; };
-		77C286ABA4457D14217F8023 /* QishuiClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E7FD0B64B9C99211E23A0F1 /* QishuiClient.swift */; };
 		77145ACF024FBC630FFEB07D /* HomeViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6B6143BF4108260C15A03BD /* HomeViewModel.swift */; };
 		344935CF87489CF95F231E96 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD704D25F9832596F8EE4D54 /* HomeView.swift */; };
 		81B3C2DE9BF62BCCC6EEE42C /* PlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B33690CF5F340D1682EDBF2 /* PlayerView.swift */; };
@@ -32,7 +31,6 @@
 		1E9BFEE765D8630105CAD8ED /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF9548D0DF13DE85021BCC75 /* SettingsView.swift */; };
 		310BF0EC691D677692957C1B /* QRLoginView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 896E94B70B76F7FDBDD11936 /* QRLoginView.swift */; };
 		3EEDD9C65CD4CD41A48F89EE /* NeteaseWebLoginView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3D9B8BE9E01A159F5E6472C /* NeteaseWebLoginView.swift */; };
-		241197A7B2F44419AD6ED0A3 /* QishuiWebLoginView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B2D98412E71A27148579D69 /* QishuiWebLoginView.swift */; };
 		1421C3DBD32E6DA8908BA751 /* DownloadOptionsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD56E7E88498F7C825B7E49C /* DownloadOptionsSheet.swift */; };
 		A6070B9CF28E71610AA267AE /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 76024AAC0CB0192D7168201F /* Assets.xcassets */; };
 		F81C5B5FA7A23AB0FF72BA2F /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 07A3A6FC6EAC69D5E03107E9 /* AVFoundation.framework */; };
@@ -56,7 +54,6 @@
 		DB5C8E68F4962A00889F8A1F /* QueueStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueueStore.swift; sourceTree = "<group>"; };
 		D0E8F98BAAC8039A457D7DEF /* DownloadService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadService.swift; sourceTree = "<group>"; };
 		3ED36C2E299CEE02D6CA9041 /* RecommendationsService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecommendationsService.swift; sourceTree = "<group>"; };
-		5E7FD0B64B9C99211E23A0F1 /* QishuiClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QishuiClient.swift; sourceTree = "<group>"; };
 		A6B6143BF4108260C15A03BD /* HomeViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeViewModel.swift; sourceTree = "<group>"; };
 		BD704D25F9832596F8EE4D54 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
 		1B33690CF5F340D1682EDBF2 /* PlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerView.swift; sourceTree = "<group>"; };
@@ -66,7 +63,6 @@
 		AF9548D0DF13DE85021BCC75 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		896E94B70B76F7FDBDD11936 /* QRLoginView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRLoginView.swift; sourceTree = "<group>"; };
 		B3D9B8BE9E01A159F5E6472C /* NeteaseWebLoginView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NeteaseWebLoginView.swift; sourceTree = "<group>"; };
-		9B2D98412E71A27148579D69 /* QishuiWebLoginView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QishuiWebLoginView.swift; sourceTree = "<group>"; };
 		AD56E7E88498F7C825B7E49C /* DownloadOptionsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadOptionsSheet.swift; sourceTree = "<group>"; };
 		76024AAC0CB0192D7168201F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		79AA41CA0FBC35CE41940202 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -115,7 +111,6 @@
 				DB5C8E68F4962A00889F8A1F /* QueueStore.swift */,
 				D0E8F98BAAC8039A457D7DEF /* DownloadService.swift */,
 				3ED36C2E299CEE02D6CA9041 /* RecommendationsService.swift */,
-				5E7FD0B64B9C99211E23A0F1 /* QishuiClient.swift */,
 			);
 			name = Services;
 			path = Services;
@@ -141,7 +136,6 @@
 				AF9548D0DF13DE85021BCC75 /* SettingsView.swift */,
 				896E94B70B76F7FDBDD11936 /* QRLoginView.swift */,
 				B3D9B8BE9E01A159F5E6472C /* NeteaseWebLoginView.swift */,
-				9B2D98412E71A27148579D69 /* QishuiWebLoginView.swift */,
 				AD56E7E88498F7C825B7E49C /* DownloadOptionsSheet.swift */,
 			);
 			name = Views;
@@ -271,7 +265,6 @@
 				ACE1C9EFA0E2CD5805DC7257 /* QueueStore.swift in Sources */,
 				8D3A287FCD407AA1FD07997A /* DownloadService.swift in Sources */,
 				ADDE5F196453F05D3FD58D21 /* RecommendationsService.swift in Sources */,
-				77C286ABA4457D14217F8023 /* QishuiClient.swift in Sources */,
 				77145ACF024FBC630FFEB07D /* HomeViewModel.swift in Sources */,
 				344935CF87489CF95F231E96 /* HomeView.swift in Sources */,
 				81B3C2DE9BF62BCCC6EEE42C /* PlayerView.swift in Sources */,
@@ -281,7 +274,6 @@
 				1E9BFEE765D8630105CAD8ED /* SettingsView.swift in Sources */,
 				310BF0EC691D677692957C1B /* QRLoginView.swift in Sources */,
 				3EEDD9C65CD4CD41A48F89EE /* NeteaseWebLoginView.swift in Sources */,
-				241197A7B2F44419AD6ED0A3 /* QishuiWebLoginView.swift in Sources */,
 				1421C3DBD32E6DA8908BA751 /* DownloadOptionsSheet.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

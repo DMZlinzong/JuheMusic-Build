@@ -20,9 +20,9 @@ struct SearchGroupState {
 /// 首页 ViewModel：搜索（400ms 防抖、三源并发分组）+ 推荐加载。
 @MainActor
 final class HomeViewModel: ObservableObject {
-    /// v31：搜索分组与展示顺序恒定（网易云 → QQ音乐 → 汽水，对安卓截图）。
-    /// v83：酷狗加入搜索，排汽水后（四源并发分组）。
-    static let searchSourceOrder: [MusicSource] = [.netease, .qq, .qishui, .kugou]
+
+
+    static let searchSourceOrder: [MusicSource] = [.netease, .qq, .kugou]
 
     @Published var keyword = ""
     @Published var searchGroups: [MusicSource: SearchGroupState] = [:]
@@ -99,9 +99,9 @@ final class HomeViewModel: ObservableObject {
     /// v36（ITEM P3）：落地保证改由「逐源任务 + 看门狗」承担——
     /// v34 的 withThrowingTaskGroup 赛跑有个结构性漏洞：group 作用
     /// 域退出前必须等**全部**子任务结束，cancelAll 只是协作式取消，
-    /// 真实搜索那发若悬在不响应取消的等待里（汽水多页串行 + 换证
+
     /// + 整段重试、或连接半开），定时器赢了也落不了地，列永远停
-    /// 在「搜索中…」（v35 真机实证网易/汽水两列转圈远超 20 秒）。
+
     /// 现在取数任务只负责「回来且该列还在等、代次没变」时落地；
     /// 看门狗到 20 秒直接把该列判超时落地并掐掉取数任务——UI
     /// 状态与底层调用是否配合取消彻底解耦，每列必在 20 秒内落到
@@ -243,20 +243,13 @@ final class HomeViewModel: ObservableObject {
     /// v36（ITEM P3）：失败文案带具体信息（SourceError 的
     /// displayMessage 含 HTTP 状态/服务端 code/原文摘要；其余走
     /// localizedDescription），下一张截图即可定因，不再只有泛化
-    /// 一句。汽水票据真死仍明示重扫（v35 口径保留）：搜索已走与
+
     /// 播放同一套 ensure-token + 28001003 重试，走到这里的
     /// loginExpired / tokenExchangeFailed 就是票据被服务端作废。
     private static func searchErrorText(
         _ error: Error, source: MusicSource
     ) -> String {
-        if source == .qishui, let qishuiError = error as? QishuiError {
-            switch qishuiError {
-            case .loginExpired(_), .tokenExchangeFailed(_):
-                return "登录已过期，请重新扫码"
-            default:
-                break
-            }
-        }
+
         if let sourceError = error as? SourceError {
             return sourceError.displayMessage
         }
@@ -264,7 +257,7 @@ final class HomeViewModel: ObservableObject {
     }
 
     /// v23（工作流 D）：首页是双平台聚合，与搜索的分组状态无关，
-    /// 两边会话都传给推荐服务合并加载。v28：三边会话（含汽水）。
+
     /// v28：缓存先行在 RecommendationsService.load 内（先渲染落盘
     /// 缓存、未过期不重拉）；force=true 供下拉刷新绕过 TTL。
     /// v58：force=true（唯一调用点 = 首页下拉刷新）改走服务层
@@ -277,7 +270,7 @@ final class HomeViewModel: ObservableObject {
                 api: api,
                 qqSession: sessionStore.session(for: .qq),
                 neteaseSession: sessionStore.session(for: .netease),
-                qishuiSession: sessionStore.session(for: .qishui),
+
                 kugouSession: sessionStore.session(for: .kugou)
             )
             return
@@ -286,7 +279,7 @@ final class HomeViewModel: ObservableObject {
             api: api,
             qqSession: sessionStore.session(for: .qq),
             neteaseSession: sessionStore.session(for: .netease),
-            qishuiSession: sessionStore.session(for: .qishui),
+
             kugouSession: sessionStore.session(for: .kugou),
             force: false,
             syncSource: "自动"
@@ -301,7 +294,7 @@ final class HomeViewModel: ObservableObject {
             api: api,
             qqSession: sessionStore.session(for: .qq),
             neteaseSession: sessionStore.session(for: .netease),
-            qishuiSession: sessionStore.session(for: .qishui),
+
             kugouSession: sessionStore.session(for: .kugou)
         )
     }
@@ -319,20 +312,14 @@ final class HomeViewModel: ObservableObject {
         let songs = await api.playlistSongs(
             ref: ref,
             qqSession: sessionStore.session(for: .qq),
-            neteaseSession: sessionStore.session(for: .netease),
-            qishuiSession: sessionStore.session(for: .qishui)
+            neteaseSession: sessionStore.session(for: .netease)
         )
         if songs.isEmpty {
-            // v30（B 审计④）：汽水拉空时把客户端记下的失败原文
+
             // （HTTP 状态 + 服务端 message 摘要）拼进提示，不再
             // 只剩一句泛化的「拉不到」。
-            if ref.source == .qishui,
-               let detail = QishuiClient.shared.lastPlaylistError,
-               !detail.isEmpty {
-                playlistNotice = "汽水歌单「\(ref.title)」拉取失败：\(detail)"
-            } else {
-                playlistNotice = "歌单「\(ref.title)」暂时拉不到歌曲（网络异常，或该歌单需要登录后才能打开），请稍后重试"
-            }
+            playlistNotice = "歌单「\(ref.title)」暂时拉不到歌曲（网络异常，或该歌单需要登录后才能打开），请稍后重试"
+
         } else {
             playlistNotice = nil
         }

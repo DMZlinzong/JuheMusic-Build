@@ -396,9 +396,6 @@ final class LoginService: NSObject, ObservableObject {
     /// v19 诊断：QQ 音乐扫码的 MQTT 推送摘要（每条一行，最多留最后 6 行），
     /// 扫码页小字显示——定位“点确认后没反应”到底是没收到推送还是推送被误分。
     @Published private(set) var qqDebugLog: String = ""
-    /// v28 诊断：汽水登录诊断（guard 自检结论 + 轮询状态 + 过期提示），
-    /// 扫码页小字显示——guard 是手工 DER 移植，自检失败要在真机上看得见。
-    @Published private(set) var qishuiDiagnostic: String = ""
     // v34（ITEM 1）：网易路径名 / 路径记录 / 服务器账号前置门 /
     // 回落按钮四个 @Published 与路径记录原始条目随扫码·中继死代码
     // 一并删除（网易只剩官网登录页路线，无路可记、无路可回落）。
@@ -462,7 +459,7 @@ final class LoginService: NSObject, ObservableObject {
         self.source = source
         // v29（审计 §3.1）：只有 QQ 登录才倒空 QQ 罐；网易持久罐
         // 永不在此清空（安卓登录开始不清空罐，正是 G1 的修法）；
-        // 汽水不经任何罐子。
+
         if source == .qq { cookieJar = [:] }
         Task { @MainActor in
             self.state = .loadingKey
@@ -488,12 +485,6 @@ final class LoginService: NSObject, ObservableObject {
                     self.state = .idle
                     self.statusDetail = nil
                 }
-            }
-        case .qishui:
-            pollTask = Task {
-                await previous?.value
-                if Task.isCancelled { return }
-                await self.qishuiLoginFlow()
             }
         case .kugou:
             // v83（一期）：酷狗只有官网登录页收割一条路线
@@ -548,14 +539,6 @@ final class LoginService: NSObject, ObservableObject {
     /// 若 QQ 音乐也拦截，则只剩 QQ SDK 一键登录（见下方 qqSDKLogin）。
     func saveQRAndOpenQQMusicApp() {
         saveCurrentQRAndOpenApp(appName: "QQ音乐", schemes: ["qqmusic://"])
-    }
-
-    /// v28：汽水同机登录交接：存二维码到相册，打开抖音 App，在它的扫一扫里
-    /// 从相册选图确认授权。scheme snssdk1128:// 是抖音主端（aid 1128）的
-    /// 通用 scheme，douyin:// 兜底；两个都打不开时 saveCurrentQRAndOpenApp
-    /// 的文案会兜底为用另一台设备扫（未真机验证，见 V28-NOTES）。
-    func saveQRAndOpenDouyinApp() {
-        saveCurrentQRAndOpenApp(appName: "抖音", schemes: ["snssdk1128://", "douyin://"])
     }
 
     private func saveCurrentQRAndOpenApp(appName: String, schemes: [String]) {
@@ -1654,83 +1637,6 @@ final class LoginService: NSObject, ObservableObject {
             AppNotice.shared.show("酷狗登录成功：\(auth.nickname)")
         }
         return true
-    }
-
-    // MARK: - 汽水：抖音 OAuth 扫码（v28）
-
-    /// 汽水登录（安卓 QishuiRepository.qr/poll 原样，见 QishuiClient）：
-    /// get_qrcode 取码 → check_qrcode 轮询 → confirmed 后在 client 内
-    /// 完成换票全链（access/code/get → guard CSR → get_access_ticket →
-    /// /me/info/），成功才由这里把 session 存进 SessionStore（保险箱只在
-    /// 登录成功那一刻写，与 QQ/网易同规矩）。码过期自动换一张，最多 6 张。
-    /// guard 自检结论先写进 qishuiDiagnostic——自检不过大概率登录也会挂，
-    /// 要在扫码页直接看得见。
-    private func qishuiLoginFlow() async {
-        let client = QishuiClient.shared
-        let checkResult = client.runGuardSelfCheckIfNeeded()
-        await MainActor.run {
-            self.qishuiDiagnostic = checkResult
-            if client.ticketExpired {
-                self.qishuiDiagnostic += "\n上次登录已过期，本次为重新扫码"
-            }
-        }
-        for _ in 0..<6 {
-            if Task.isCancelled { return }
-            let payload: QishuiClient.QRPayload
-            do {
-                payload = try await client.fetchQRCode()
-            } catch {
-                if Task.isCancelled { return }
-                fail(error.localizedDescription)
-                return
-            }
-            guard let image = UIImage(data: payload.imageData) else {
-                fail("汽水音乐二维码生成失败")
-                return
-            }
-            await MainActor.run {
-                self.state = .waitingForScan(image: image, key: payload.token)
-                self.statusDetail = "用抖音 App 扫码登录（等待扫码，过期自动换一张）…"
-            }
-            // 单张码轮询：每 2 秒一次，上限 150 次（约 5 分钟，与 QQ 同量级）。
-            var expired = false
-            for _ in 0..<150 {
-                if Task.isCancelled { return }
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                if Task.isCancelled { return }
-                do {
-                    switch try await client.pollQRCode(token: payload.token) {
-                    case .confirmed(let session):
-                        sessionStore.save(session)
-                        await MainActor.run { self.state = .success }
-                        return
-                    case .waiting(let status):
-                        switch status {
-                        case "scanned":
-                            await MainActor.run {
-                                self.state = .scanned
-                                self.statusDetail = "已扫码，等待在抖音里点确认授权…"
-                            }
-                        case "expired":
-                            expired = true
-                        case "refused":
-                            fail("已在抖音里拒绝授权，请重新扫码")
-                            return
-                        default:
-                            break
-                        }
-                    }
-                } catch {
-                    if Task.isCancelled { return }
-                    fail(error.localizedDescription)
-                    return
-                }
-                if expired { break }
-            }
-            // 码过期：换下一张（外层 for 继续）。
-        }
-        if Task.isCancelled { return }
-        await MainActor.run { self.state = .expired }
     }
 
     // MARK: - 工具

@@ -13,14 +13,6 @@ struct JuheMusicApp: App {
 
     @Environment(\.scenePhase) private var scenePhase
 
-    /// v95：模拟器截图模式。仅当启动参数带
-    /// -SimShotQishuiLogin 时为 true（CI 的 sim-screenshot
-    /// 工作流用 simctl launch 附带此参数，启动即全屏打开
-    /// 汽水网页登录页、等 fit 完成后截图回传，专验竖屏弹窗
-    /// 居中）。正常启动无此参数，恒为 false、行为不变。
-    @State private var simShotQishuiLogin =
-        ProcessInfo.processInfo.arguments.contains("-SimShotQishuiLogin")
-
     init() {
         let api = DefaultMusicSourceAPI()
         let resolver = AudioSourceResolver(api: api)
@@ -49,12 +41,6 @@ struct JuheMusicApp: App {
                     if phase == .background {
                         playbackService.persistProgress(force: true)
                     }
-                }
-                // v95：截图模式下全屏呈现汽水网页登录页
-                // （见 simShotQishuiLogin 注释）。无参数时
-                // 永不触发，不影响正常启动与交互。
-                .fullScreenCover(isPresented: $simShotQishuiLogin) {
-                    QishuiWebLoginView()
                 }
         }
     }

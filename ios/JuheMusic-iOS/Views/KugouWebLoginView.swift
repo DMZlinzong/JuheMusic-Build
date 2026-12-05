@@ -22,7 +22,7 @@ import WebKit
 /// 不读表单、不接触用户输入的账号密码验证码——凭证只以
 /// cookie 形式出现。数据存储用 WKWebsiteDataStore.default()
 /// （持久化），本 App 内多次打开可复用网页登录态（与网易 /
-/// QQ / 汽水网页登录同口径）。
+/// QQ网页登录同口径）。
 struct KugouWebLoginView: View {
     @ObservedObject var loginService: LoginService
     @Environment(\.dismiss) private var dismiss
@@ -207,7 +207,7 @@ struct KugouWebLoginView: View {
 final class KugouWebViewStore: ObservableObject {
     var webView: WKWebView?
 
-    /// viewport 改写 JS（与 QQ / 汽水网页登录同款常量）。
+    /// viewport 改写 JS（与 QQ网页登录同款常量）。
     static let viewportFixJS = QQWebViewStore.viewportFixJS
 
     /// 点开登录弹窗 JS（与 QQ 版同款：先判已开绝不点，

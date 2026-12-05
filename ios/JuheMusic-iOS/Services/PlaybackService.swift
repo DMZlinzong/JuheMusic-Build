@@ -299,16 +299,7 @@ final class PlaybackService: NSObject, ObservableObject {
             updateNowPlaying()
             persistProgress(force: true)
         } else {
-            if let song = currentSong, song.source == .qishui, playbackError != nil {
-                guard !isLoading else { return }
-                let requestedGeneration = playGeneration
-                Task { [weak self] in
-                    guard let self, self.playGeneration == requestedGeneration,
-                          self.currentSong == song, !self.isLoading else { return }
-                    await self.play(song: song)
-                }
-                return
-            }
+
             guard player.currentItem != nil, playbackError == nil else { return }
             player.play()
             isPlaying = true

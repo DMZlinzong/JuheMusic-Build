@@ -1,19 +1,18 @@
 import SwiftUI
 
-/// 登录弹窗：网易与 QQ / 汽水两套形态。
 /// v7：登录只走“唤起本机 App 确认”——QQ 是把二维码存相册，再在 QQ 音乐
 /// 的扫一扫里从相册选图确认；手机号+密码登录（v6）与 WKWebView 密码
 /// 登录（v4–v6）已按用户要求全部删掉；不走密码。登录成功后自动关闭。
 /// v11：QQ 主路是 QQ 音乐 App 扫码（安卓 createMusicAppQr），ptlogin 码
 /// 降级为兜底（“换用 QQ 扫码（旧）”按钮）。
-/// v28：汽水走抖音 OAuth 扫码（抖音 App 扫码确认授权）。
+
 /// v33：网易改走官网登录页——内嵌网易官网真实登录页
 /// （NeteaseWebLoginView），在官网页面里完成登录后收割 cookie 凭证；
 /// 真机实证成功（盗梦者林总）。
 /// v34（ITEM 1，用户定版「保留成功登陆的办法，去除其他测试流下的
 /// 痕迹」）：网易在本页只剩官网登录页这一条成功路线——扫码流程 UI、
 /// 中继/PC端/网页端回落按钮、服务器账号入口、路径记录与状态诊断
-/// 文本全部删除；QQ / 汽水的扫码登录原样保留（好用的、不是测试痕迹）。
+
 struct QRLoginView: View {
     @ObservedObject var loginService: LoginService
     @Environment(\.dismiss) private var dismiss
@@ -152,13 +151,10 @@ struct QRLoginView: View {
         .padding()
     }
 
-    /// QQ / 汽水扫码登录（v33 前形态原样保留）。
     private var qrBody: some View {
         VStack(spacing: 20) {
-            // v28：汽水的码是给抖音 App 扫的（抖音 OAuth），标题不能写汽水 App。
-            Text(loginService.source == .qishui
-                 ? "用抖音 App 扫码登录汽水音乐"
-                 : "用\(loginService.source.displayName) App 扫码登录")
+
+            Text("用\(loginService.source.displayName) App 扫码登录")
                 .font(.headline)
             switch loginService.state {
             case .loadingKey:
@@ -181,13 +177,6 @@ struct QRLoginView: View {
                     Text(loginService.qqShowingPtlogin
                          ? "这是 QQ 扫码（旧）：请用 QQ App 扫一扫确认；QQ 音乐扫它会跳转到下载页。QQ 音乐码获取失败时才会显示这张码。"
                          : "这是 QQ 音乐 App 的码：用 QQ 音乐扫一扫扫它；二维码过期会自动换一张，不用着急；同一手机点“保存二维码并打开 QQ 音乐 App”，在 QQ 音乐的扫一扫里选相册里的二维码确认；也可以用另一台设备的 QQ 音乐扫一扫扫这个二维码。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                } else if loginService.source == .qishui {
-                    // v28：汽水走抖音 OAuth——扫码后要在抖音里点「确认授权」，
-                    // 不是登录确认页；文案按抖音的实际交互写。
-                    Text("请使用抖音 App 扫描并确认授权。同一手机点“保存二维码并打开抖音 App”，在抖音的扫一扫里选相册里的二维码确认授权；也可以用另一台设备的抖音扫一扫扫这个二维码。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -220,11 +209,6 @@ struct QRLoginView: View {
                         loginService.saveQRAndOpenQQMusicApp()
                     }
                     .buttonStyle(.borderedProminent)
-                } else if loginService.source == .qishui {
-                    Button("保存二维码并打开抖音 App") {
-                        loginService.saveQRAndOpenDouyinApp()
-                    }
-                    .buttonStyle(.borderedProminent)
                 }
             }
             if let detail = loginService.statusDetail {
@@ -233,7 +217,7 @@ struct QRLoginView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }
-            // v114（正式版清理）：原 v28 汽水 guard 自检
+
             // 诊断行、v19 QQ MQTT 推送摘要行均已删渲染
             //（LoginService 内部照常记录，UI 不再显示；
             // 见 V114-NOTES）。statusDetail 流程状态与
@@ -280,221 +264,5 @@ struct QRLoginView: View {
             Spacer()
         }
         .padding()
-    }
-}
-
-/// v72：汽水 passport 原生登录页——独立小页，不走
-/// LoginService（那套是开放面 OAuth），取码/轮询全在
-/// QishuiClient 的 passport 通道。体验与 QRLoginView 的
-/// 扫码页一致：生成中 → 二维码 → 已扫码 → 成功自动关
-/// 闭；过期/失败可重试。上游口径：码用抖音 App 扫并确
-/// 认（汽水 App 扫码可能不确认）。会话 Cookie 只存本机
-/// Keychain 新键，与开放面登录互不影响。
-struct QishuiPassportLoginView: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var phase: Phase = .loading
-    @State private var flowTask: Task<Void, Never>?
-
-    private enum Phase {
-        case loading
-        case waiting(UIImage, String)
-        case scanned(String)
-        case backoff(String)
-        case success
-        case verifyNeeded(String)
-        case expired(String)
-        case failed(String)
-    }
-
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 20) {
-                Text("用抖音 App 扫码登录汽水音乐（原生）")
-                    .font(.headline)
-                content
-                Text("原生登录的会话只存本机 Keychain，与现有汽水登录互不影响；仅用于原生面取消收藏。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                Spacer()
-            }
-            .padding()
-            .navigationTitle("汽水原生登录")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") {
-                        flowTask?.cancel()
-                        dismiss()
-                    }
-                }
-            }
-        }
-        .task { startFlow() }
-        .onDisappear { flowTask?.cancel() }
-    }
-
-    @ViewBuilder
-    private var content: some View {
-        switch phase {
-        case .loading:
-            ProgressView("正在生成二维码…")
-                .padding(.vertical, 40)
-        case .waiting(let image, let message):
-            Image(uiImage: image)
-                .interpolation(.none)
-                .resizable()
-                .scaledToFit()
-                .frame(width: 220, height: 220)
-                .background(Color.white)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-            Text("请使用抖音 App 扫描并确认登录；汽水 App 扫码可能无法确认。也可以用另一台设备的抖音扫一扫扫这个二维码。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            Text(message)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-        case .scanned(let message):
-            ProgressView(message)
-                .padding(.vertical, 40)
-        case .backoff(let message):
-            ProgressView(message)
-                .padding(.vertical, 40)
-        case .success:
-            Label("登录成功", systemImage: "checkmark.circle.fill")
-                .font(.headline)
-                .foregroundStyle(.green)
-                .padding(.vertical, 40)
-        case .verifyNeeded(let message):
-            Label(message, systemImage: "exclamationmark.triangle")
-                .font(.subheadline)
-                .multilineTextAlignment(.center)
-                .padding(.vertical, 40)
-        case .expired(let message):
-            Label(message, systemImage: "qrcode")
-                .font(.subheadline)
-                .padding(.vertical, 40)
-            Button("重新生成二维码") { startFlow() }
-                .buttonStyle(.borderedProminent)
-        case .failed(let message):
-            Label(message, systemImage: "exclamationmark.triangle")
-                .font(.subheadline)
-                .multilineTextAlignment(.center)
-                .padding(.vertical, 40)
-            Button("重试") { startFlow() }
-                .buttonStyle(.borderedProminent)
-        }
-    }
-
-    /// 取码 → 渲染 → 轮询主循环：间隔 ≥3.5 秒；限流
-    /// （backoff）退避约 55 秒后自动继续、不判死；单轮
-    /// 网络抖动只在状态行留因、继续轮询。
-    private func startFlow() {
-        flowTask?.cancel()
-        phase = .loading
-        flowTask = Task {
-            let client = QishuiClient.shared
-            do {
-                let qr = try await client.passportStartLogin()
-                guard !Task.isCancelled else { return }
-                // v73：data.qrcode 实为 data-URI PNG 图片本体
-                // （非待编码文本，喂给 makeQRCode 必然超容）——
-                // 按形态分路取图：图片直显 / 普通文本生成 /
-                // qrcode 缺失时用回退链接文本生成。
-                let image: UIImage
-                let pngPrefix = "data:image/png;base64,"
-                if qr.content.hasPrefix(pngPrefix) {
-                    let base64 = String(
-                        qr.content.dropFirst(pngPrefix.count))
-                    guard let imageData = Data(
-                            base64Encoded: base64,
-                            options: [.ignoreUnknownCharacters]),
-                          let decoded = UIImage(data: imageData)
-                    else {
-                        phase = .failed("码图解析失败，请重试")
-                        return
-                    }
-                    image = decoded
-                } else if !qr.content.isEmpty {
-                    guard let generated = LoginService.makeQRCode(
-                        from: qr.content) else {
-                        phase = .failed("二维码生成失败，请重试")
-                        return
-                    }
-                    image = generated
-                } else if !qr.fallbackContent.isEmpty {
-                    guard let generated = LoginService.makeQRCode(
-                        from: qr.fallbackContent) else {
-                        phase = .failed("二维码生成失败，请重试")
-                        return
-                    }
-                    image = generated
-                } else {
-                    phase = .failed("二维码生成失败，请重试")
-                    return
-                }
-                phase = .waiting(image, "等待扫码…")
-                var backoffUntil: Date?
-                while !Task.isCancelled {
-                    if let until = backoffUntil {
-                        let wait = until.timeIntervalSinceNow
-                        if wait > 0 {
-                            try? await Task.sleep(
-                                nanoseconds: UInt64(
-                                    wait * 1_000_000_000))
-                        }
-                        backoffUntil = nil
-                        guard !Task.isCancelled else { return }
-                        phase = .waiting(image, "等待扫码…")
-                    } else {
-                        try? await Task.sleep(
-                            nanoseconds: 3_500_000_000)
-                    }
-                    guard !Task.isCancelled else { return }
-                    let outcome: QishuiClient.PassportPollOutcome
-                    do {
-                        outcome = try await client.passportPollLogin(
-                            token: qr.token)
-                    } catch {
-                        if case .waiting = phase {
-                            phase = .waiting(image, "网络抖动，重试中…")
-                        }
-                        continue
-                    }
-                    switch outcome {
-                    case .success:
-                        phase = .success
-                        try? await Task.sleep(
-                            nanoseconds: 800_000_000)
-                        dismiss()
-                        return
-                    case .waiting(let message):
-                        phase = .waiting(image, message)
-                    case .scanned(let message):
-                        phase = .scanned(message)
-                    case .backoff(let message):
-                        phase = .backoff(
-                            "接口限流，自动继续（\(message)）")
-                        backoffUntil = Date()
-                            .addingTimeInterval(55)
-                    case .verifyNeeded(let message):
-                        phase = .verifyNeeded(
-                            message + "（此路暂不支持短信验证）")
-                        return
-                    case .expired(let message):
-                        phase = .expired(message)
-                        return
-                    case .failed(let message):
-                        phase = .failed(message)
-                        return
-                    }
-                }
-            } catch {
-                if !Task.isCancelled {
-                    phase = .failed(error.localizedDescription)
-                }
-            }
-        }
     }
 }

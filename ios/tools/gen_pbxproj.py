@@ -30,7 +30,6 @@ SWIFT_SOURCES = [
     "JuheMusic-iOS/Services/QueueStore.swift",
     "JuheMusic-iOS/Services/DownloadService.swift",
     "JuheMusic-iOS/Services/RecommendationsService.swift",
-    "JuheMusic-iOS/Services/QishuiClient.swift",
     "JuheMusic-iOS/ViewModels/HomeViewModel.swift",
     "JuheMusic-iOS/Views/HomeView.swift",
     "JuheMusic-iOS/Views/PlayerView.swift",

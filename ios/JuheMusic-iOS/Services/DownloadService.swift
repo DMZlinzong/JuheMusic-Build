@@ -215,11 +215,13 @@ final class DownloadService: ObservableObject {
     }
 
     private static func loadRegistry() -> [String: Song] {
-        guard let data = try? Data(contentsOf: registryURL),
-              let registry = try? JSONDecoder().decode(
-                [String: Song].self, from: data
-              ) else { return [:] }
-        return registry
+        guard let data = try? Data(contentsOf: registryURL) else { return [:] }
+        let decoder = JSONDecoder()
+        if let registry = try? decoder.decode([String: Song].self, from: data) { return registry }
+        guard let saved = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [:] }
+        let kept = saved.filter { !LegacyMusicMigration.isRetiredSong($0.value) }
+        guard let migrated = try? JSONSerialization.data(withJSONObject: kept) else { return [:] }
+        return (try? decoder.decode([String: Song].self, from: migrated)) ?? [:]
     }
 
     /// 下载成功时登记（键 = 文件名基名，与同名封面/歌词共享一首歌）。

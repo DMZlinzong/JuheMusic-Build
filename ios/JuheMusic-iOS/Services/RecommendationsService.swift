@@ -7,7 +7,7 @@ struct PlaylistRef: Equatable, Codable {
     var source: MusicSource
     var id: String
     var title: String
-    /// v28：汽水歌单详情要 owner_id（/playlist/detail/ 的 owner_id 参数）；
+
     /// QQ/网易不用，保持 nil（默认值，不影响既有构造点）。
     var ownerID: String? = nil
 }
@@ -29,7 +29,6 @@ struct RecommendationItem: Identifiable {
     /// 占位行用这个字段标明是哪个平台）。
     var sourceTag: String?
 
-    /// 显示用来源标签：QQ音乐 / 网易云音乐 / 汽水音乐。
     /// v35（ITEM K）：歌曲带 sourceLabel（如「网易云盘」）时优先用它。
     var displaySourceTag: String? {
         song?.sourceLabel ?? song?.source.displayName
@@ -49,15 +48,7 @@ final class FavoritesState: ObservableObject {
     private init() {}
 
     private static func matches(_ favorite: Song, _ song: Song) -> Bool {
-        guard favorite.source == song.source else { return false }
-        if favorite.id == song.id { return true }
-        guard song.source == .qishui else { return false }
-
-        let favoriteIDs = Set(
-            [favorite.id, favorite.qishuiMediaID, favorite.qishuiTrackID]
-                .compactMap { $0 }.filter { !$0.isEmpty })
-        return [song.id, song.qishuiMediaID, song.qishuiTrackID]
-            .compactMap { $0 }.contains { favoriteIDs.contains($0) }
+        favorite.source == song.source && favorite.id == song.id
     }
 
     func matchingFavorite(for song: Song) -> Song? {
@@ -194,7 +185,7 @@ final class RecommendationsService: ObservableObject {
     private var loadGeneration = 0
 
     /// v28（用户 11-29 11:39 追加）：缓存的账号键与刷新时间（内存侧）。
-    /// 账号键 = 三平台 accountID 拼串（汽水 accountID 即 uid）；任一
+
     /// 平台登录/退出/换号都会让键变化 → 旧缓存立即作废、强制刷新，
     /// 绝不串号。刷新时间用于 10 分钟 TTL（切后台回来不无条件重拉）。
     private var lastAccountKey: String?
@@ -242,10 +233,9 @@ final class RecommendationsService: ObservableObject {
     /// 核对自停，新触发以新会话重启。
     private var favoritesPollContext: (
         api: MusicSourceAPI, qq: MusicSession?,
-        netease: MusicSession?, qishui: MusicSession?,
-        kugou: MusicSession?, key: String
+        netease: MusicSession?, kugou: MusicSession?, key: String
     )?
-    /// v56：各槽基线指纹（槽键 "qq"/"ne"/"qs"）——轮询启动
+    /// v56：各槽基线指纹（槽键 "qq"/"ne"）——轮询启动
     /// 后第一 tick 的指纹只记基线不触发；之后任一槽与基线
     /// 不同即触发全量重验，触发前先把本 tick 指纹采纳为新
     /// 基线。账号键变化时整份重置。
@@ -295,17 +285,16 @@ final class RecommendationsService: ObservableObject {
     private var manualRefreshTask: Task<Void, Never>?
 
     /// v59（任务一）：收敛任务与代际令牌（按槽）——发布后对账
-    /// 发现某平台计数对不上（QQ/网易）或汽水 ID 集刚变化时，
+
     /// 为该槽启一条有界收敛循环（convergenceLoop）：任务存
     /// 这里、令牌 +1 即作废旧循环（新触发/新发布接管时递增，
     /// 循环每轮自核令牌，过期即停）。
     private var convergenceTasks: [String: Task<Void, Never>] = [:]
     private var convergenceTokens: [String: Int] = [:]
-    /// v59：最近一次发布的汽水 ID 集哈希——汽水收敛的触发
+
     /// 判据是「ID 集发生变化」（服务端分钟级分步传播）：发布
     /// 的哈希与上次不同才启长收敛；首次发布只记基线不启
     /// （与快轮询基线同口径）。
-    private var lastPublishedQishuiHash: String?
 
     init() {
         // 启动即渲染缓存：用当前会话算账号键，键对得上就把落盘的
@@ -315,7 +304,6 @@ final class RecommendationsService: ObservableObject {
         let key = Self.accountKey(
             qq: store.session(for: .qq),
             netease: store.session(for: .netease),
-            qishui: store.session(for: .qishui),
             kugou: store.session(for: .kugou)
         )
         if let cached = HomeFeedCacheStore.load(matchingKey: key) {
@@ -336,9 +324,9 @@ final class RecommendationsService: ObservableObject {
 
     static func accountKey(
         qq: MusicSession?, netease: MusicSession?,
-        qishui: MusicSession?, kugou: MusicSession?
+        kugou: MusicSession?
     ) -> String {
-        "qq=\(qq?.accountID ?? "-")|wy=\(netease?.accountID ?? "-")|qs=\(qishui?.accountID ?? "-")|kg=\(kugou?.accountID ?? "-")"
+        "qq=\(qq?.accountID ?? "-")|wy=\(netease?.accountID ?? "-")|kg=\(kugou?.accountID ?? "-")"
     }
 
     /// 缓存失效入口：账号变化由 accountKey 不匹配自动处理。
@@ -438,8 +426,7 @@ final class RecommendationsService: ObservableObject {
     /// 所有自动刷新）。
     func forceManualRefresh(
         api: MusicSourceAPI, qqSession: MusicSession?,
-        neteaseSession: MusicSession?, qishuiSession: MusicSession?,
-        kugouSession: MusicSession?
+        neteaseSession: MusicSession?, kugouSession: MusicSession?
     ) async {
         let task = await MainActor.run { () -> Task<Void, Never> in
             if let existing = manualRefreshTask {
@@ -451,7 +438,7 @@ final class RecommendationsService: ObservableObject {
                 await self.load(
                     api: api, qqSession: qqSession,
                     neteaseSession: neteaseSession,
-                    qishuiSession: qishuiSession,
+
                     kugouSession: kugouSession,
                     force: true, syncSource: "手动"
                 )
@@ -480,10 +467,9 @@ final class RecommendationsService: ObservableObject {
     /// 时后台静默拉取、原地替换（不清空已有内容）；整页 isLoading 只在
     /// 完全没有任何内容（首装/从未成功）时才置位。force 用于下拉刷新
     /// 与登录态变化后的显式刷新。
-    func load(api: MusicSourceAPI, qqSession: MusicSession?, neteaseSession: MusicSession?, qishuiSession: MusicSession?, kugouSession: MusicSession?, force: Bool = false, syncSource: String = "自动", retrying: Bool = false) async {
+    func load(api: MusicSourceAPI, qqSession: MusicSession?, neteaseSession: MusicSession?, kugouSession: MusicSession?, force: Bool = false, syncSource: String = "自动", retrying: Bool = false) async {
         let key = Self.accountKey(
-            qq: qqSession, netease: neteaseSession, qishui: qishuiSession,
-            kugou: kugouSession
+            qq: qqSession, netease: neteaseSession, kugou: kugouSession
         )
         // v58：手动强制刷新在途 → 非手动调用一律让路返回
         // （手动自己的丢弃补跑以 syncSource == "手动" 再入，
@@ -527,7 +513,7 @@ final class RecommendationsService: ObservableObject {
             await beginFastPolling(
                 api: api, qqSession: qqSession,
                 neteaseSession: neteaseSession,
-                qishuiSession: qishuiSession,
+
                 kugouSession: kugouSession
             )
             // v57：缓存直达也补跑被让路的指纹触发槽刷新。
@@ -582,7 +568,7 @@ final class RecommendationsService: ObservableObject {
         let fetchHomeFeed = {
             await api.homeFeed(
                 qqSession: qqSession, neteaseSession: neteaseSession,
-                qishuiSession: qishuiSession,
+
                 kugouSession: kugouSession,
                 onLiked: { [weak self] section, likedDiagnostics in
                 guard let self else { return }
@@ -676,7 +662,7 @@ final class RecommendationsService: ObservableObject {
                 await load(
                     api: api, qqSession: qqSession,
                     neteaseSession: neteaseSession,
-                    qishuiSession: qishuiSession,
+
                     kugouSession: kugouSession,
                     force: true, syncSource: "手动", retrying: true
                 )
@@ -744,13 +730,13 @@ final class RecommendationsService: ObservableObject {
             }
         }
         // v59（任务一）：发布后收敛对账——本程实拉与权威对
-        // 不上的平台（或汽水 ID 集刚变）启收敛循环补对齐；
+
         // 手动强制刷新同样享受（主发布必达，收敛是发布后
         // 的补对齐，不挡主路）。
         await noteConvergence(
             status: result.slotStatus, api: api,
             qqSession: qqSession, neteaseSession: neteaseSession,
-            qishuiSession: qishuiSession,
+
             kugouSession: kugouSession
         )
         // v56：全量 load 收尾启前台快轮询（发布成功与保留旧
@@ -758,14 +744,13 @@ final class RecommendationsService: ObservableObject {
         await beginFastPolling(
             api: api, qqSession: qqSession,
             neteaseSession: neteaseSession,
-            qishuiSession: qishuiSession,
+
             kugouSession: kugouSession
         )
         // v57：load 在途期间被让路的指纹触发槽刷新在此补跑。
         await drainPendingSlotRefresh()
     }
 
-    /// v43（ITEM W2）立、v44 订正：前台重验——用户在 QQ/网易/汽水
     /// 原平台改了收藏，切回聚合时首页 10 分钟 TTL 不再把旧列表
     /// 钉死：绕过 TTL 只重拉三平台喜欢槽（MusicSourceAPI
     /// .likedOnlyFeed），只替换「收藏歌曲」分区，并按 load() 的
@@ -786,7 +771,7 @@ final class RecommendationsService: ObservableObject {
     /// 是重验的超集，且重验领新一代会作废在途 load 的发布资格
     /// （v44 实测手动下拉被 15 秒兜底重验顶掉、戳来源不属实）。
     /// v46 传播兜底改短促连验（取代 v44 的 15 秒单发兜底——
-    /// v45 实测首验撞上汽水传播延迟、键集未变，要等满 15 秒
+
     /// 才更新，用户判「无法即时同步」）：本次发布后收藏键集
     /// 与取数前完全一致（无法区分「真没变」与「平台增删还没
     /// 传播到列表接口」）时，按 +3s/+8s/+15s/+30s/+60s 再
@@ -813,14 +798,12 @@ final class RecommendationsService: ObservableObject {
     /// 兼容（恒以默认值进入），无人再排后继步。
     func revalidateFavoritesIfStale(
         api: MusicSourceAPI, qqSession: MusicSession?,
-        neteaseSession: MusicSession?, qishuiSession: MusicSession?,
-        kugouSession: MusicSession?,
+        neteaseSession: MusicSession?, kugouSession: MusicSession?,
         burstStep: Int = 0, burstSeries: Int = 0,
         heartbeatStartedAt: Date? = nil
     ) async {
         let key = Self.accountKey(
-            qq: qqSession, netease: neteaseSession, qishui: qishuiSession,
-            kugou: kugouSession
+            qq: qqSession, netease: neteaseSession, kugou: kugouSession
         )
         let state = await MainActor.run {
             // v46：前台触发（burstStep=0）领新连验令牌，正在跑的
@@ -866,7 +849,7 @@ final class RecommendationsService: ObservableObject {
         guard state.hasFavorites, state.lastKey == key else {
             await load(api: api, qqSession: qqSession,
                        neteaseSession: neteaseSession,
-                       qishuiSession: qishuiSession,
+
                        kugouSession: kugouSession, force: true)
             return
         }
@@ -903,7 +886,7 @@ final class RecommendationsService: ObservableObject {
         guard let generation else { return }
         let result = await api.likedOnlyFeed(
             qqSession: qqSession, neteaseSession: neteaseSession,
-            qishuiSession: qishuiSession,
+
             kugouSession: kugouSession, cloudSongs: cloudSnapshot
         )
         let outcome = await MainActor.run {
@@ -966,7 +949,7 @@ final class RecommendationsService: ObservableObject {
             await beginFastPolling(
                 api: api, qqSession: qqSession,
                 neteaseSession: neteaseSession,
-                qishuiSession: qishuiSession,
+
                 kugouSession: kugouSession
             )
             await drainPendingSlotRefresh()
@@ -976,7 +959,7 @@ final class RecommendationsService: ObservableObject {
         await noteConvergence(
             status: result.slotStatus, api: api,
             qqSession: qqSession, neteaseSession: neteaseSession,
-            qishuiSession: qishuiSession,
+
             kugouSession: kugouSession
         )
         // v56：持续追赶改由指纹快轮询承担（见 beginFastPolling
@@ -991,13 +974,13 @@ final class RecommendationsService: ObservableObject {
         await rebuildPollBaseline(
             api: api, qqSession: qqSession,
             neteaseSession: neteaseSession,
-            qishuiSession: qishuiSession,
+
             kugouSession: kugouSession
         )
         await beginFastPolling(
             api: api, qqSession: qqSession,
             neteaseSession: neteaseSession,
-            qishuiSession: qishuiSession,
+
             kugouSession: kugouSession
         )
         await drainPendingSlotRefresh()
@@ -1024,7 +1007,7 @@ final class RecommendationsService: ObservableObject {
 
     /// v57：把已发布收藏分区按平台拆成列（单槽刷新时未拉
     /// 槽的 carried 来源）：QQ 列、网易 liked 列（sourceLabel
-    /// 为空者；云盘行不入列、走 cloudSongs 快照）、汽水列。
+
     private static func decomposeFavorites(
         _ section: RecommendationSection?
     ) -> [String: [Song]] {
@@ -1035,7 +1018,6 @@ final class RecommendationsService: ObservableObject {
             "ne": songs.filter {
                 $0.source == .netease && $0.sourceLabel == nil
             },
-            "qs": songs.filter { $0.source == .qishui },
             "kg": songs.filter { $0.source == .kugou },
         ]
     }
@@ -1045,7 +1027,7 @@ final class RecommendationsService: ObservableObject {
         case "qq": return "QQ"
         case "ne": return "网易"
         case "kg": return "酷狗"
-        default: return "汽水"
+        default: return slot
         }
     }
 
@@ -1053,7 +1035,7 @@ final class RecommendationsService: ObservableObject {
     /// 平台的喜欢槽，其余平台用当前已发布分区拆出的列原样
     /// 组装（likedOnlyFeed 的 onlySlot/carried），逐槽拉到
     /// 即发布（与全量 load/重验同一把代际门），不等其他平台
-    /// （QQ 的慢补全不再拖住网易/汽水的对齐）。前置闸与全量
+
     /// 重验同口径：无收藏分区/账号键变 → 不处理（那是全量
     /// load 的事）；在途/合并窗（1 秒）→ 跳过（基线未动、
     /// 下 tick 重检，不静默丢）。每槽结果盖「快刷 平台
@@ -1064,16 +1046,15 @@ final class RecommendationsService: ObservableObject {
     func revalidateFavoritesSlots(
         _ slots: [String],
         api: MusicSourceAPI, qqSession: MusicSession?,
-        neteaseSession: MusicSession?, qishuiSession: MusicSession?,
-        kugouSession: MusicSession?
+        neteaseSession: MusicSession?, kugouSession: MusicSession?
     ) async -> (published: Set<String>,
                 status: [String: LikedSlotStatus]) {
-        let ordered = ["qq", "ne", "qs", "kg"]
+        let ordered = ["qq", "ne", "kg"]
             .filter { slots.contains($0) }
         guard !ordered.isEmpty else { return ([], [:]) }
         let key = Self.accountKey(
             qq: qqSession, netease: neteaseSession,
-            qishui: qishuiSession, kugou: kugouSession
+            kugou: kugouSession
         )
         let state = await MainActor.run {
             (hasFavorites: sections.contains { $0.title == "收藏歌曲" },
@@ -1118,12 +1099,11 @@ final class RecommendationsService: ObservableObject {
         for slot in ordered {
             let sessionMissing = (slot == "qq" && qqSession == nil)
                 || (slot == "ne" && neteaseSession == nil)
-                || (slot == "qs" && qishuiSession == nil)
                 || (slot == "kg" && kugouSession == nil)
             if sessionMissing { continue }
             let result = await api.likedOnlyFeed(
                 qqSession: qqSession, neteaseSession: neteaseSession,
-                qishuiSession: qishuiSession,
+
                 kugouSession: kugouSession,
                 cloudSongs: cloudSnapshot,
                 onlySlot: slot, carried: carried
@@ -1165,7 +1145,7 @@ final class RecommendationsService: ObservableObject {
                         case "kg":
                             return song.source == .kugou
                         default:
-                            return song.source == .qishui
+                            return false
                         }
                     }.count
                 diagnostic = Self.stampingSlotMark(
@@ -1214,14 +1194,14 @@ final class RecommendationsService: ObservableObject {
             await rebuildPollBaseline(
                 api: api, qqSession: qqSession,
                 neteaseSession: neteaseSession,
-                qishuiSession: qishuiSession,
+
                 kugouSession: kugouSession
             )
         }
         await beginFastPolling(
             api: api, qqSession: qqSession,
             neteaseSession: neteaseSession,
-            qishuiSession: qishuiSession,
+
             kugouSession: kugouSession
         )
         // v59（任务一）：槽刷新后同样对账触发收敛——收敛循环
@@ -1230,7 +1210,7 @@ final class RecommendationsService: ObservableObject {
         await noteConvergence(
             status: statusMap, api: api, qqSession: qqSession,
             neteaseSession: neteaseSession,
-            qishuiSession: qishuiSession,
+
             kugouSession: kugouSession
         )
         return (published, statusMap)
@@ -1240,39 +1220,29 @@ final class RecommendationsService: ObservableObject {
     /// 分槽刷新每次发布后调用，按各槽对账决定是否启收敛循环：
     /// - QQ/网易：authority 在手且实拉 ≠ 权威 → 启该槽收敛
     ///   （已在跑的不叠启，跑着的循环每轮自取新鲜对账判停）。
-    /// - 汽水：发布的 ID 集哈希与上次不同 → 启汽水长收敛；
+
     ///   首次发布只记基线（与快轮询基线同口径）。列表计数
-    ///   不作汽水权威（滞后于官方 App，12:31 实证）。
+
     /// 状态变更全在 MainActor 临界区内，启任务不阻塞调用方。
     private func noteConvergence(
         status: [String: LikedSlotStatus],
         api: MusicSourceAPI, qqSession: MusicSession?,
-        neteaseSession: MusicSession?, qishuiSession: MusicSession?,
-        kugouSession: MusicSession?
+        neteaseSession: MusicSession?, kugouSession: MusicSession?
     ) async {
         guard !status.isEmpty else { return }
         let starts: [(slot: String, initial: LikedSlotStatus)] =
             await MainActor.run { () -> [(String, LikedSlotStatus)] in
                 var out: [(String, LikedSlotStatus)] = []
-                for slot in ["qq", "ne", "qs", "kg"] {
+                for slot in ["qq", "ne", "kg"] {
                     guard let slotStatus = status[slot] else {
                         continue
                     }
-                    if slot == "qs" {
-                        let previous = lastPublishedQishuiHash
-                        lastPublishedQishuiHash = slotStatus.idHash
-                        guard let previous,
-                              previous != slotStatus.idHash,
-                              convergenceTasks["qs"] == nil
-                        else { continue }
-                        out.append((slot, slotStatus))
-                    } else {
-                        guard let authority = slotStatus.authority,
-                              authority != slotStatus.fetched,
-                              convergenceTasks[slot] == nil
-                        else { continue }
-                        out.append((slot, slotStatus))
-                    }
+                    guard let authority = slotStatus.authority,
+                          authority != slotStatus.fetched,
+                          convergenceTasks[slot] == nil
+                    else { continue }
+                    out.append((slot, slotStatus))
+
                 }
                 return out.map { (slot: $0.0, initial: $0.1) }
             }
@@ -1288,7 +1258,7 @@ final class RecommendationsService: ObservableObject {
                     slot: start.slot, token: token, api: api,
                     qqSession: qqSession,
                     neteaseSession: neteaseSession,
-                    qishuiSession: qishuiSession,
+
                     kugouSession: kugouSession,
                     initial: start.initial
                 )
@@ -1311,7 +1281,7 @@ final class RecommendationsService: ObservableObject {
     /// - QQ/网易：约 2 秒一发、预算约 30 秒；终止 = 实拉 ==
     ///   权威。治「取消收藏后服务端分步传播、单发刷新拉到
     ///   旧形态」的 10–20 秒尾巴（交集裁剪先行、收敛兜底）。
-    /// - 汽水：约 25 秒一发、预算约 5 分钟；终止 = ID 集连
+
     ///   续两次与上轮相同（列表计数不可靠、不看计数）。
     ///   触发前置是 noteConvergence 探到 ID 集刚变化——服务
     ///   端分钟级分步传播（5→6 已证）靠这条长窗追平。
@@ -1319,20 +1289,16 @@ final class RecommendationsService: ObservableObject {
     /// 后台、全量/手动 load 在途、代次被他人领取——任一出
     /// 现即停（让位的新一代发布后会重新对账、需要时再启）。
     /// 预算耗尽仍未对上：页脚盖「收敛 平台 未收敛 权威N
-    /// 拉到M」（汽水作「ID集仍在变」）；收敛成功清旧戳。
+
     private func convergenceLoop(
         slot: String, token: Int,
         api: MusicSourceAPI, qqSession: MusicSession?,
-        neteaseSession: MusicSession?, qishuiSession: MusicSession?,
-        kugouSession: MusicSession?,
+        neteaseSession: MusicSession?, kugouSession: MusicSession?,
         initial: LikedSlotStatus
     ) async {
-        let isQishui = slot == "qs"
-        let interval: UInt64 = isQishui ? 25 : 2
-        let budget: TimeInterval = isQishui ? 300 : 30
+        let interval: UInt64 = 2
+        let budget: TimeInterval = 30
         let startedAt = Date()
-        var prevHash = initial.idHash
-        var stableRounds = 0
         var lastStatus = initial
         var converged = false
         var yielded = false
@@ -1349,7 +1315,7 @@ final class RecommendationsService: ObservableObject {
                         == .active
                     && lastAccountKey == Self.accountKey(
                         qq: qqSession, netease: neteaseSession,
-                        qishui: qishuiSession, kugou: kugouSession
+                        kugou: kugouSession
                     )
                     && !loadInFlight && !manualRefreshInFlight
             }
@@ -1360,7 +1326,7 @@ final class RecommendationsService: ObservableObject {
             let round = await revalidateFavoritesSlots(
                 [slot], api: api, qqSession: qqSession,
                 neteaseSession: neteaseSession,
-                qishuiSession: qishuiSession,
+
                 kugouSession: kugouSession
             )
             // 代次被他人领取（+1 是本轮自己领的）→ 让位停。
@@ -1382,25 +1348,12 @@ final class RecommendationsService: ObservableObject {
                 continue
             }
             lastStatus = status
-            if isQishui {
-                if status.idHash == prevHash {
-                    stableRounds += 1
-                    if stableRounds >= 2 {
-                        converged = true
-                        break
-                    }
-                } else {
-                    stableRounds = 0
-                    prevHash = status.idHash
-                }
-            } else if let authority = status.authority {
-                if status.fetched == authority {
-                    converged = true
-                    break
-                }
-            } else {
-                // 权威拿不到：无从对账，停（别空转烧请求）。
+            guard let authority = status.authority else {
                 yielded = true
+                break
+            }
+            if status.fetched == authority {
+                converged = true
                 break
             }
         }
@@ -1416,11 +1369,9 @@ final class RecommendationsService: ObservableObject {
                 )
             } else if !yielded {
                 // 预算耗尽仍未对上：如实盖戳（判读：权威与实
-                // 拉的最终差距；汽水无权威、记 ID 集仍在变）。
+
                 let text: String
-                if isQishui {
-                    text = "未收敛 ID集仍在变"
-                } else if let authority = lastStatus.authority {
+                if let authority = lastStatus.authority {
                     text = "未收敛 权威\(authority)"
                         + " 拉到\(lastStatus.fetched)"
                 } else {
@@ -1443,7 +1394,6 @@ final class RecommendationsService: ObservableObject {
         let work = await MainActor.run {
             () -> (slots: [String], api: MusicSourceAPI,
                    qq: MusicSession?, netease: MusicSession?,
-                   qishui: MusicSession?,
                    kugou: MusicSession?)? in
             guard !favoritesPollPendingSlots.isEmpty,
                   let context = favoritesPollContext,
@@ -1451,17 +1401,17 @@ final class RecommendationsService: ObservableObject {
                   !loadInFlight, !favoritesRevalidationInFlight,
                   UIApplication.shared.applicationState == .active
             else { return nil }
-            let slots = ["qq", "ne", "qs", "kg"]
+            let slots = ["qq", "ne", "kg"]
                 .filter { favoritesPollPendingSlots.contains($0) }
             favoritesPollPendingSlots = []
             return (slots, context.api, context.qq,
-                    context.netease, context.qishui, context.kugou)
+                    context.netease, context.kugou)
         }
         guard let work else { return }
         _ = await revalidateFavoritesSlots(
             work.slots, api: work.api, qqSession: work.qq,
             neteaseSession: work.netease,
-            qishuiSession: work.qishui,
+
             kugouSession: work.kugou
         )
     }
@@ -1473,17 +1423,16 @@ final class RecommendationsService: ObservableObject {
     /// 播继续推进也不会让基线错位）。
     private func rebuildPollBaseline(
         api: MusicSourceAPI, qqSession: MusicSession?,
-        neteaseSession: MusicSession?, qishuiSession: MusicSession?,
-        kugouSession: MusicSession?
+        neteaseSession: MusicSession?, kugouSession: MusicSession?
     ) async {
         let fresh = await api.favoritesFingerprints(
             qqSession: qqSession, neteaseSession: neteaseSession,
-            qishuiSession: qishuiSession, kugouSession: kugouSession
+            kugouSession: kugouSession
         )
         guard !fresh.isEmpty else { return }
         let key = Self.accountKey(
             qq: qqSession, netease: neteaseSession,
-            qishui: qishuiSession, kugou: kugouSession
+            kugou: kugouSession
         )
         await MainActor.run {
             guard favoritesPollContext?.key == key,
@@ -1505,8 +1454,7 @@ final class RecommendationsService: ObservableObject {
     /// 则基线整份重置、第一 tick 重新采纳。
     private func beginFastPolling(
         api: MusicSourceAPI, qqSession: MusicSession?,
-        neteaseSession: MusicSession?, qishuiSession: MusicSession?,
-        kugouSession: MusicSession?
+        neteaseSession: MusicSession?, kugouSession: MusicSession?
     ) async {
         await MainActor.run {
             guard UIApplication.shared.applicationState == .active,
@@ -1514,14 +1462,13 @@ final class RecommendationsService: ObservableObject {
             else { return }
             let key = Self.accountKey(
                 qq: qqSession, netease: neteaseSession,
-                qishui: qishuiSession, kugou: kugouSession
+                kugou: kugouSession
             )
             if favoritesPollContext?.key != key {
                 favoritesPollBaseline = [:]
             }
             favoritesPollContext = (
                 api: api, qq: qqSession, netease: neteaseSession,
-                qishui: qishuiSession,
                 kugou: kugouSession, key: key
             )
             favoritesPollTicksSinceFull = 0
@@ -1578,8 +1525,7 @@ final class RecommendationsService: ObservableObject {
     private func fastPollTick() async {
         let context = await MainActor.run {
             () -> (api: MusicSourceAPI, qq: MusicSession?,
-                   netease: MusicSession?, qishui: MusicSession?,
-                   kugou: MusicSession?, key: String)? in
+                   netease: MusicSession?, kugou: MusicSession?, key: String)? in
             guard let context = favoritesPollContext,
                   context.key == lastAccountKey,
                   UIApplication.shared.applicationState == .active,
@@ -1602,7 +1548,7 @@ final class RecommendationsService: ObservableObject {
         }
         let fingerprints = await context.api.favoritesFingerprints(
             qqSession: context.qq, neteaseSession: context.netease,
-            qishuiSession: context.qishui,
+
             kugouSession: context.kugou
         )
         if Task.isCancelled { return }
@@ -1669,7 +1615,7 @@ final class RecommendationsService: ObservableObject {
             await revalidateFavoritesIfStale(
                 api: context.api, qqSession: context.qq,
                 neteaseSession: context.netease,
-                qishuiSession: context.qishui,
+
                 kugouSession: context.kugou
             )
         case .slots(let changedSlots):
@@ -1678,7 +1624,7 @@ final class RecommendationsService: ObservableObject {
                 let merged = favoritesPollPendingSlots
                     .union(changedSlots)
                 favoritesPollPendingSlots = []
-                return ["qq", "ne", "qs", "kg"]
+                return ["qq", "ne", "kg"]
                     .filter { merged.contains($0) }
             }
             // 指纹取回期间有 load/重验抢先开跑 → 不静默丢：
@@ -1705,7 +1651,7 @@ final class RecommendationsService: ObservableObject {
             _ = await revalidateFavoritesSlots(
                 todo, api: context.api, qqSession: context.qq,
                 neteaseSession: context.netease,
-                qishuiSession: context.qishui,
+
                 kugouSession: context.kugou
             )
         }
@@ -1819,7 +1765,7 @@ final class RecommendationsService: ObservableObject {
     }
 
     /// v59（任务一）：盖/清单槽「收敛 平台 …」戳——收敛循环
-    /// 超时未对上时盖「未收敛 权威N 拉到M」（汽水为 ID 集口
+
     /// 径），收敛成功时整段清除（text=nil）。按平台整段替换
     /// （前缀「收敛 QQ 」等），永不累积。
     private static func stampingConvergence(
@@ -1837,13 +1783,13 @@ final class RecommendationsService: ObservableObject {
     }
 
     /// v43（ITEM W2）：把新拉到的三喜欢槽诊断段换进旧诊断串——
-    /// 段以「；」连接，按「QQ 我喜欢 / 网易 我喜欢 / 汽水 我喜欢」
+
     /// 前缀定位旧段整段替换，旧串里没有的追加到末尾；其余槽的段
     /// 仍是上次全量加载的事实，原样保留。
     private static func mergingLikedDiagnostics(
         previous: String?, liked: [String]
     ) -> String {
-        let prefixes = ["QQ 我喜欢", "网易 我喜欢", "汽水 我喜欢",
+        let prefixes = ["QQ 我喜欢", "网易 我喜欢",
                         "酷狗 我喜欢"]
         var segments = (previous ?? "")
             .split(separator: "；", omittingEmptySubsequences: true)

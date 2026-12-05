@@ -242,12 +242,12 @@ struct HomeView: View {
     /// v31（用户 2026-11-29 12:18 安卓截图定版）：搜索三平台同时搜、
     /// 按平台分组同屏——顶部「已加载 N 首」+「播放搜索结果」（按展示
     /// 顺序合并播放）；每组平台名 +「播放本列」+ 歌曲直列；单源失败
-    /// 只在该组显示失败小字。分组与顺序恒为 网易云 → QQ音乐 → 汽水。
+
     /// 此前 v30 及更早是单音源分段切换 + 平铺一列，已按截图重构、
     /// 切换器删除。
     /// v34（ITEM 2，用户 12:59 定版）：三列在任何尺寸都同屏并排
-    /// （v31 只在宽屏并排、iPhone 竖屏上下堆叠——汽水列被压在 QQ 的
-    /// 二十多行之下，滚不到就等于不存在，真机报「汽水组根本不出现」；
+
+
     /// 数据其实三源都回了，截图「已加载 60 首」即证）。每列结果在
     /// 列内独立纵向滚动（本区给定高度，嵌在首页外层滚动里）；每列
     /// 恒渲染：有结果显结果、无结果显空、失败显原因小字、未开始显
@@ -271,7 +271,7 @@ struct HomeView: View {
                 .disabled(viewModel.totalSearchCount == 0)
             }
             // v113（V99-SPEC 1）：两排两列——一格一个平台
-            // （网易/QQ 一排、汽水/酷狗一排，顺序同
+
             // searchSourceOrder）；总高与 v112 四列同额，
             // 两排均分，每格内独立滚动。
             VStack(spacing: 10) {
@@ -283,7 +283,6 @@ struct HomeView: View {
                 }
                 .frame(height: searchRowHeight)
                 HStack(alignment: .top, spacing: 10) {
-                    searchGroupColumn(.qishui)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     searchGroupColumn(.kugou)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -523,14 +522,13 @@ struct HomeView: View {
 
     /// v27：收藏英雄区，镜像安卓版「全部喜欢」——caps 小标签、大标题、
     /// 总数、平台分项、动作行（播放全部 / 搜索 / 推荐）。
-    /// v28：汽水接通后分项变三项（网易云 / QQ音乐 / 汽水）。
+
     /// v90：酷狗二期同步已通，分项补酷狗（网易云 / QQ音乐 /
-    /// 酷狗 / 汽水四项，与合并总数同口径按 source 数）。
+
     private func favoritesHero(songs: [Song]) -> some View {
         let neteaseCount = songs.filter { $0.source == .netease }.count
         let qqCount = songs.filter { $0.source == .qq }.count
         let kugouCount = songs.filter { $0.source == .kugou }.count
-        let qishuiCount = songs.filter { $0.source == .qishui }.count
         return VStack(alignment: .leading, spacing: 8) {
             Text("YOUR FAVORITES")
                 .font(.caption)
@@ -543,7 +541,7 @@ struct HomeView: View {
             Text("\(songs.count) 首歌曲")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            Text("网易云：\(neteaseCount) 首 · QQ音乐：\(qqCount) 首 · 酷狗：\(kugouCount) 首 · 汽水：\(qishuiCount) 首")
+            Text("网易云：\(neteaseCount) 首 · QQ音乐：\(qqCount) 首 · 酷狗：\(kugouCount) 首")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack(spacing: 10) {
@@ -800,7 +798,7 @@ struct HomeView: View {
 /// 首页正文撤出后收进这里。数据线复用 RecommendationsService.sections
 /// （经 HomeViewModel 转发变更通知，加载完成浮窗内也会刷新）。
 /// v30（用户 11-29 12:09 截图定版）：浮窗按安卓推荐页重排——**按平台
-/// 分栏**：每平台一栏（顺序网易云 → QQ音乐，与安卓截图一致；汽水无
+
 /// 推荐接口、不出现），平台名打头，栏内依次「每日推荐 查看全部 ›」
 /// （预览 4 张歌卡）+「推荐歌单 查看全部 ›」（预览 4 张歌单卡）。
 /// 宽屏（regular：横屏 / iPad）两栏并排，窄屏（竖屏手机）上下堆叠。
@@ -845,7 +843,6 @@ struct RecommendationsSheetView: View {
         viewModel.recommendationsService.sections.first { $0.title == "推荐歌单" }
     }
 
-    /// 平台顺序与安卓截图一致：网易云在前、QQ音乐在后；汽水无推荐
     /// 数据（homeFeed 不产出），不建栏。
     private var groups: [PlatformGroup] {
         [MusicSource.netease, .qq].map { source in
@@ -917,7 +914,7 @@ struct RecommendationsSheetView: View {
                             .frame(maxWidth: .infinity, alignment: .center)
                             .padding(.top, 40)
                     }
-                    // 歌单拉空/失败提示（含 v30 汽水失败原文）。
+
                     if let notice = viewModel.playlistNotice {
                         Text(notice)
                             .font(.footnote)

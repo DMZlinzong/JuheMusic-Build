@@ -18,7 +18,7 @@ import WebKit
 /// 不读表单、不接触用户输入的账号密码验证码——凭证只以
 /// cookie 形式出现。数据存储用 WKWebsiteDataStore.default()
 /// （持久化），与系统 Safari 不共享，但本 App 内多次打开
-/// 可复用网页登录态（与网易 / 汽水网页登录同口径）。
+/// 可复用网页登录态（与网易网页登录同口径）。
 struct QQWebLoginView: View {
     @ObservedObject var loginService: LoginService
     @Environment(\.dismiss) private var dismiss
@@ -180,7 +180,7 @@ struct QQWebLoginView: View {
 final class QQWebViewStore: ObservableObject {
     var webView: WKWebView?
 
-    /// JS 其一（与汽水网页登录同款）：改写 viewport——
+    /// JS 其一：改写 viewport——
     /// 桌面站点写死 maximum-scale=1、user-scalable=no 禁
     /// 缩放时，页面元素可能溢出屏幕点不到；改后允许捏合
     /// 缩放兜底。
@@ -274,7 +274,7 @@ private struct QQWebView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         // 桌面 Safari UA：让 y.qq.com 渲染完整的桌面网页
-        // 登录 UI（与网易 / 汽水网页登录同串、同口径）。
+        // 登录 UI（与网易网页登录同串、同口径）。
         webView.customUserAgent =
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
             "AppleWebKit/605.1.15 (KHTML, like Gecko) " +

@@ -29,7 +29,19 @@ final class QueueStore: ObservableObject {
     /// 调用方此时不应播放——安卓侧同样是“队列为空则放弃续播”。
     func load() -> QueueSnapshot? {
         guard let data = try? Data(contentsOf: snapshotURL) else { return nil }
-        return try? JSONDecoder().decode(QueueSnapshot.self, from: data)
+        let decoder = JSONDecoder()
+        if let snapshot = try? decoder.decode(QueueSnapshot.self, from: data) { return snapshot }
+        guard var json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let items = json["items"] as? [[String: Any]],
+              let current = json["currentIndex"] as? Int else { return nil }
+        let kept = items.indices.filter { !LegacyMusicMigration.isRetiredSong(items[$0]) }
+        guard !kept.isEmpty, kept.count < items.count else { return nil }
+        let selected = kept.firstIndex(where: { $0 >= current }) ?? (kept.count - 1)
+        json["items"] = kept.map { items[$0] }
+        json["currentIndex"] = selected
+        if kept[selected] != current { json["positionSeconds"] = 0 }
+        guard let migrated = try? JSONSerialization.data(withJSONObject: json) else { return nil }
+        return try? decoder.decode(QueueSnapshot.self, from: migrated)
     }
 
     /// 记录一次播放状态（队列 + 当前下标 + 进度），防抖写入。

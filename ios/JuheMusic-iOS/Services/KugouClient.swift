@@ -68,7 +68,6 @@ struct KugouAuth {
 final class KugouClient {
     static let shared = KugouClient()
 
-    /// v89（二期）：收藏 / 取消收藏探针（同汽水口径：粘性、
     /// 赋值同步落盘、init 读回）——认领到哪张单、写发成没
     /// 成、复查在不在，全记在这里，MusicSourceAPI 拼进
     /// 「酷狗 我喜欢」诊断行尾，设备截图可核。
@@ -606,7 +605,7 @@ final class KugouClient {
             url: url, headers: Self.baseHeaders(auth: auth))
         let data = json["data"] as? [String: Any]
         let lists = data?["lists"] as? [[String: Any]] ?? []
-        let total = data.map { Int(QishuiJSON.num($0, "total")) }
+        let total = data.map { Int(KugouJSON.num($0, "total")) }
             ?? lists.count
         return (lists.compactMap(Self.song(fromSearchItem:)),
                 total > 0 ? total : lists.count)
@@ -617,7 +616,7 @@ final class KugouClient {
     /// 换 240；音质链三 hash 与 album_id / album_audio_id 落
     /// Song 酷狗字段。歌名空或 hash 空的条目丢弃。
     static func song(fromSearchItem item: [String: Any]) -> Song? {
-        let hash = QishuiJSON.str(item, "FileHash")
+        let hash = KugouJSON.str(item, "FileHash")
         let name = stripHtml(
             firstText(item, ["SongName", "FileName", "OriSongName"]))
         guard !hash.isEmpty, !name.isEmpty else { return nil }
@@ -628,9 +627,9 @@ final class KugouClient {
                 .filter { !$0.isEmpty }
         }
         let artist = artistNames.isEmpty
-            ? stripHtml(QishuiJSON.str(item, "SingerName"))
+            ? stripHtml(KugouJSON.str(item, "SingerName"))
             : artistNames.joined(separator: " / ")
-        let albumID = QishuiJSON.str(item, "AlbumID")
+        let albumID = KugouJSON.str(item, "AlbumID")
         let mixSongID = firstText(item, ["MixSongID", "mixsongid"])
         let albumAudioRaw = firstText(
             item, ["EMixSongID", "AlbumAudioID", "album_audio_id"])
@@ -651,24 +650,24 @@ final class KugouClient {
         }
         if cover.isEmpty {
             let transParam = item["trans_param"] as? [String: Any]
-            cover = QishuiJSON.str(transParam, "union_cover")
+            cover = KugouJSON.str(transParam, "union_cover")
         }
         cover = cover.replacingOccurrences(of: "{size}", with: "240")
-        let albumName = stripHtml(QishuiJSON.str(item, "AlbumName"))
+        let albumName = stripHtml(KugouJSON.str(item, "AlbumName"))
         var song = Song(
             id: hash,
             title: name,
             artist: artist,
             album: albumName.isEmpty ? nil : albumName,
             source: .kugou,
-            duration: TimeInterval(QishuiJSON.num(item, "Duration")),
+            duration: TimeInterval(KugouJSON.num(item, "Duration")),
             coverURL: cover.isEmpty ? nil : URL(string: cover)
         )
         song.kugouAlbumID = albumID.isEmpty ? nil : albumID
         song.kugouAlbumAudioID = albumAudioID.isEmpty ? nil : albumAudioID
-        let hq = QishuiJSON.str(item, "HQFileHash")
-        let sq = QishuiJSON.str(item, "SQFileHash")
-        let res = QishuiJSON.str(item, "ResFileHash")
+        let hq = KugouJSON.str(item, "HQFileHash")
+        let sq = KugouJSON.str(item, "SQFileHash")
+        let res = KugouJSON.str(item, "ResFileHash")
         song.kugouHQHash = hq.isEmpty ? nil : hq
         song.kugouSQHash = sq.isEmpty ? nil : sq
         song.kugouResHash = res.isEmpty ? nil : res
@@ -680,7 +679,7 @@ final class KugouClient {
     ) -> String {
         guard let dict else { return "" }
         for key in keys {
-            let value = QishuiJSON.str(dict, key)
+            let value = KugouJSON.str(dict, key)
             if !value.isEmpty { return value }
         }
         return ""
@@ -901,7 +900,7 @@ final class KugouClient {
         guard let json = try? await requestJSON(url: url, headers: headers)
         else { return .miss }
         let playURL = Self.pickPlayUrl(json)
-        if QishuiJSON.num(json, "status") == 1, !playURL.isEmpty {
+        if KugouJSON.num(json, "status") == 1, !playURL.isEmpty {
             return .url(playURL, level: level)
         }
         let errMsg = Self.firstText(json, ["error", "msg"])
@@ -936,7 +935,7 @@ final class KugouClient {
         guard let json = try? await requestJSON(url: url, headers: headers)
         else { return .miss }
         let playURL = Self.firstText(json, ["url", "backup_url"])
-        if QishuiJSON.num(json, "status") == 1, !playURL.isEmpty {
+        if KugouJSON.num(json, "status") == 1, !playURL.isEmpty {
             return .url(
                 playURL.trimmingCharacters(in: .whitespaces),
                 level: "standard")
@@ -981,8 +980,8 @@ final class KugouClient {
         else { return .miss }
         let data = json["data"] as? [String: Any]
         let playURL = Self.firstText(data, ["play_url", "play_backup_url"])
-        if QishuiJSON.num(json, "status") == 1, !playURL.isEmpty {
-            let bitrate = QishuiJSON.num(data, "bitrate")
+        if KugouJSON.num(json, "status") == 1, !playURL.isEmpty {
+            let bitrate = KugouJSON.num(data, "bitrate")
             let level = bitrate >= 900
                 ? "lossless" : (bitrate >= 300 ? "exhigh" : "standard")
             return .url(
@@ -991,7 +990,7 @@ final class KugouClient {
                 level: level)
         }
         let topErr = Self.firstText(json, ["error", "msg"])
-        let errMsg = topErr.isEmpty ? QishuiJSON.str(data, "msg") : topErr
+        let errMsg = topErr.isEmpty ? KugouJSON.str(data, "msg") : topErr
         if let kind = Self.restriction(errMsg) {
             return .restricted(
                 message: errMsg, vip: kind.vip, login: kind.login)
@@ -1029,7 +1028,7 @@ final class KugouClient {
         let search = try await requestJSON(url: searchURL, headers: headers)
         let candidates = search["candidates"] as? [[String: Any]] ?? []
         guard let candidate = candidates.first,
-              !QishuiJSON.str(candidate, "id").isEmpty else {
+              !KugouJSON.str(candidate, "id").isEmpty else {
             return ""
         }
         guard let downloadURL = Self.makeURL(
@@ -1037,8 +1036,8 @@ final class KugouClient {
             query: [
                 ("ver", "1"),
                 ("client", "pc"),
-                ("id", QishuiJSON.str(candidate, "id")),
-                ("accesskey", QishuiJSON.str(candidate, "accesskey")),
+                ("id", KugouJSON.str(candidate, "id")),
+                ("accesskey", KugouJSON.str(candidate, "accesskey")),
                 ("fmt", "lrc"),
                 ("charset", "utf8"),
             ]) else {
@@ -1047,7 +1046,7 @@ final class KugouClient {
         let lyricJSON = try await requestJSON(
             url: downloadURL, headers: headers)
         return Self.decodeLyricContent(
-            QishuiJSON.str(lyricJSON, "content"))
+            KugouJSON.str(lyricJSON, "content"))
     }
 
     /// decodeKugouLyricContent 移植：base64 解码（去 BOM）
@@ -1150,7 +1149,7 @@ final class KugouClient {
         let json = try await requestJSONPost(
             url: url, headers: headers, body: bodyText,
             bypassCache: bypassCache)
-        if json["status"] != nil, QishuiJSON.num(json, "status") == 0 {
+        if json["status"] != nil, KugouJSON.num(json, "status") == 0 {
             let message = Self.firstText(json, ["error", "msg", "message"])
             throw KugouError.network(
                 message.isEmpty ? "酷狗网关返回失败" : message)
@@ -1189,7 +1188,7 @@ final class KugouClient {
                 url: url, headers: headers, body: bodyText)
         let compact = noteWriteReply(
             isAdd: isAdd, httpStatus: httpStatus, rawBody: rawBody)
-        if json["status"] != nil, QishuiJSON.num(json, "status") == 0 {
+        if json["status"] != nil, KugouJSON.num(json, "status") == 0 {
             let message = Self.firstText(json, ["error", "msg", "message"])
             throw KugouError.network(
                 message.isEmpty ? "酷狗网关返回失败" : message)
@@ -1207,7 +1206,7 @@ final class KugouClient {
     ) -> String {
         var code = "-"
         if let data = rawBody.data(using: .utf8),
-           let json = QishuiJSON.parse(data) {
+           let json = KugouJSON.parse(data) {
             let codeKeys = ["status", "error_code", "err_code", "code"]
             for key in codeKeys {
                 if let value = json[key] {
@@ -1216,7 +1215,7 @@ final class KugouClient {
                 }
             }
             if code == "-" {
-                let inner = QishuiJSON.obj(json, "data")
+                let inner = KugouJSON.obj(json, "data")
                 for key in codeKeys {
                     if let value = inner[key] {
                         code = String("\(value)")
@@ -1305,15 +1304,15 @@ final class KugouClient {
             isPrimaryFavoriteName(playlistDisplayName($0))
         }) { return fav }
         if let fav = lists.first(where: {
-            QishuiJSON.num($0, "type") == 0
+            KugouJSON.num($0, "type") == 0
                 && isPrimaryFavoriteName(playlistDisplayName($0))
         }) { return fav }
         if let fav = lists.first(where: {
             isFavoriteName(playlistDisplayName($0))
         }) { return fav }
         if let fav = lists.first(where: {
-            QishuiJSON.num($0, "is_default") == 1
-                || QishuiJSON.num($0, "default") == 1
+            KugouJSON.num($0, "is_default") == 1
+                || KugouJSON.num($0, "default") == 1
         }) { return fav }
         return nil
     }
@@ -1324,9 +1323,9 @@ final class KugouClient {
             item, ["list_create_listid", "listid", "list_id"])
         if !direct.isEmpty { return direct }
         let parsed = parseListId(
-            QishuiJSON.str(item, "global_collection_id"))
+            KugouJSON.str(item, "global_collection_id"))
         if !parsed.isEmpty { return parsed }
-        return QishuiJSON.str(item, "id")
+        return KugouJSON.str(item, "id")
     }
 
     /// 歌单全集（get_all_list 分页合并，pagesize 50、最多
@@ -1371,7 +1370,7 @@ final class KugouClient {
         var total = 0
         for key in ["count", "m_count", "song_count", "total",
                     "list_count"] {
-            let value = Int(QishuiJSON.num(fav, key))
+            let value = Int(KugouJSON.num(fav, key))
             if value > 0 { total = value; break }
         }
         return FavoriteListClaim(
@@ -1414,7 +1413,7 @@ final class KugouClient {
                   let file = dict["file"] as? [[String: Any]] {
             items = file
         }
-        return (items, Int(QishuiJSON.num(data, "count")))
+        return (items, Int(KugouJSON.num(data, "count")))
     }
 
     /// 喜欢单全量条目（服务端序旧→新，分页拉全；上限 500
@@ -1497,11 +1496,11 @@ final class KugouClient {
             shaped["MixSongID"] = mix
         }
         if shaped["Duration"] == nil {
-            let duration = QishuiJSON.num(item, "duration")
+            let duration = KugouJSON.num(item, "duration")
             if duration > 0 {
                 shaped["Duration"] = duration
             } else {
-                let timelen = QishuiJSON.num(item, "timelen")
+                let timelen = KugouJSON.num(item, "timelen")
                 if timelen > 0 { shaped["Duration"] = (timelen + 500) / 1000 }
             }
         }
@@ -1944,5 +1943,44 @@ final class KugouClient {
             lastUncollectProbe = "上次取消：\(claimText)"
                 + " 发OK \(compact) 复查已删"
         }
+    }
+}
+
+private enum KugouJSON {
+    static func obj(_ dict: [String: Any]?, _ key: String) -> [String: Any] {
+        (dict?[key] as? [String: Any]) ?? [:]
+    }
+
+    static func arr(_ dict: [String: Any]?, _ key: String) -> [[String: Any]] {
+        (dict?[key] as? [[String: Any]]) ?? []
+    }
+
+    /// 字符串取数：String 原样；NSNumber 取其字符串形（整数不带小数点）。
+    static func str(_ dict: [String: Any]?, _ key: String) -> String {
+        guard let value = dict?[key] else { return "" }
+        if let string = value as? String { return string }
+        if let number = value as? NSNumber { return number.stringValue }
+        return ""
+    }
+
+    static func num(_ dict: [String: Any]?, _ key: String) -> Int64 {
+        guard let value = dict?[key] else { return 0 }
+        if let number = value as? NSNumber { return number.int64Value }
+        if let string = value as? String { return Int64(string) ?? 0 }
+        return 0
+    }
+
+    static func bool(_ dict: [String: Any]?, _ key: String) -> Bool {
+        guard let value = dict?[key] else { return false }
+        if let bool = value as? Bool { return bool }
+        if let number = value as? NSNumber { return number.intValue != 0 }
+        if let string = value as? String {
+            return ["true", "1", "yes"].contains(string.lowercased())
+        }
+        return false
+    }
+
+    static func parse(_ data: Data) -> [String: Any]? {
+        try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }
 }

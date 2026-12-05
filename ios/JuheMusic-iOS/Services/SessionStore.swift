@@ -37,18 +37,6 @@ struct MusicSession: Codable, Equatable {
     /// 播放诊断会明示「authst缺失」，需退出 QQ 重新扫码登录一次补齐。
     var qqUin: String? = nil
     var qqMusicKey: String? = nil
-    /// v28：汽水 bd-ticket-guard 一套凭证（安卓 vault record 的同名字段，
-    /// 只在登录成功那一刻写，见 QishuiClient.finishLogin）。credential 存
-    /// ticket 本体；uid 另存一份供 platform 的 common_params.user_id 与
-    /// guard 签名取数。qishuiTsSign = 服务端签发的 ts_sign（guard 的
-    /// client-data 要回带）；qishuiDevice = params() 的 device_id/did/iid
-    /// （须与登录时一致）。旧会话解码兼容为 nil。
-    var qishuiUid: String? = nil
-    var qishuiTicket: String? = nil
-    var qishuiGuardKey: String? = nil
-    var qishuiCert: String? = nil
-    var qishuiTsSign: String? = nil
-    var qishuiDevice: String? = nil
     /// v83：酷狗凭证三件（官网登录页收割，见 KugouClient /
     /// LoginService.kugouAcceptWebLoginCookies）。credential 存
     /// 收割整串 cookie；kugouToken 直存 token 原值——网关参数
@@ -73,8 +61,6 @@ struct MusicSession: Codable, Equatable {
             let material = "\(accountID)\n\(server ?? "")\n\(provider ?? "")\n\(revision)"
             return SHA256.hex(of: material)
         case .netease:
-            return ""
-        case .qishui:
             return ""
         case .kugou:
             return ""
@@ -126,6 +112,24 @@ final class SessionStore: ObservableObject {
             }
         }
         serverAccount = loadServerAccountFromKeychain()
+        removeRetiredAccountData()
+    }
+
+    private func removeRetiredAccountData() {
+        for (itemService, account) in [(service, "qishui"),
+                                       ("com.example.juhemusic.ios.qishui-passport", "qishuiPassportCookie")] {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: itemService,
+                kSecAttrAccount as String: account,
+            ]
+            SecItemDelete(query as CFDictionary)
+        }
+        let defaults = UserDefaults.standard
+        for key in defaults.dictionaryRepresentation().keys
+            where key.hasPrefix("qishui.") || key.hasPrefix("juhe.qishui.") {
+            defaults.removeObject(forKey: key)
+        }
     }
 
     // MARK: - 服务器账号会话（v26）

@@ -1,14 +1,11 @@
 import Foundation
 
-/// 音源。v28 起三个平台：QQ、网易、汽水（QishuiClient，抖音扫码登录）。
 /// v83 起四个平台：加酷狗（KugouClient，官网登录页收割登录）。
 enum MusicSource: String, Codable, CaseIterable, Identifiable {
     /// LX 内部代号 tx
     case qq = "tx"
     /// LX 内部代号 wy
     case netease = "wy"
-    /// 汽水音乐（安卓 sourceKey = QISHUI）
-    case qishui = "qishui"
     /// 酷狗音乐（rawValue "kg" 与 RecommendationsService 槽键、
     /// 安卓 sourceKey 口径一致）
     case kugou = "kg"
@@ -19,7 +16,6 @@ enum MusicSource: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .qq: return "QQ音乐"
         case .netease: return "网易云音乐"
-        case .qishui: return "汽水音乐"
         case .kugou: return "酷狗音乐"
         }
     }
@@ -77,28 +73,6 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
     /// 解析时顺手留下。旧数据解码为 nil，此时 QQ 收藏会明示缺 id。
     var qqNumericId: Int64? = nil
     var qqSongType: Int? = nil
-    /// v43（ITEM W1）：汽水歌单条目级的 media_id（条目在歌单命名
-    /// 空间里的身份，与 track 的 base_info.id 未必同值——安卓
-    /// songFromEntry 在 base_info.id 缺失时即以 media_id 当条目
-    /// id 并能 mget 到整实体）。解析喜欢歌单/歌单详情时顺手留下，
-    /// 取消收藏时除 track id 外再按它补发一发（见 QishuiClient
-    /// .setCollected）。非歌单来源为 nil；旧数据解码为 nil。
-    var qishuiMediaID: String? = nil
-    /// v66：汽水歌单条目原样收录的 type 字面（条目/media/track_entity
-    /// 里 media_type/mediaType/type 的字符串原值；解析喜欢歌单时顺
-    /// 手留下）。现行值应为 "track"；若某条目不是这个字面，取消收藏
-    /// 第 4 发按它原样重发（见 QishuiClient.setCollected 接力）。
-    /// 非歌单来源 / 旧数据解码为 nil。
-    var qishuiEntryType: String? = nil
-    /// v67：汽水条目 track_entity 嵌套对象自身的 id（base_info.id
-    /// 优先、实体顶层 id 兜底，与 QishuiClient.song(from:) 的取
-    /// id 序一致）。条目解析此前只取 media_id（qishuiId 的来源
-    /// 即它），这个实体 id 从没被拿去发过 collect_action=0——
-    /// v66 实证 media_id 那发服务器无错回包却自报仍收藏，疑似
-    /// 取消认的是实体 id。解析喜欢歌单时顺手留下，取消接力第
-    /// 1 发先试它（见 QishuiClient.setCollected）。非歌单来源
-    /// 为 nil；旧数据解码为 nil。
-    var qishuiTrackID: String? = nil
     /// v83：酷狗歌曲的专辑 id 与 album_audio_id（mixsongid）——
     /// 取址三路（H5 网关 / 移动口 / Web 口）都要带 album_id，
     /// Web 口与歌词还要 album_audio_id。Song.id 本身存 FileHash
@@ -178,5 +152,13 @@ struct AudioSource: Codable, Equatable {
     var isRemote: Bool {
         guard let scheme = url.scheme?.lowercased() else { return false }
         return scheme == "http" || scheme == "https"
+    }
+}
+
+
+// Match stored records from the retired source without converting them to another provider.
+enum LegacyMusicMigration {
+    static func isRetiredSong(_ value: Any) -> Bool {
+        (value as? [String: Any])?["source"] as? String == "qishui"
     }
 }
