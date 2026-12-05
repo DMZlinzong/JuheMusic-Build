@@ -270,10 +270,6 @@ struct HomeView: View {
                 .foregroundStyle(Color.accentColor)
                 .disabled(viewModel.totalSearchCount == 0)
             }
-            // v113（V99-SPEC 1）：两排两列——一格一个平台
-
-            // searchSourceOrder）；总高与 v112 四列同额，
-            // 两排均分，每格内独立滚动。
             VStack(spacing: 10) {
                 HStack(alignment: .top, spacing: 10) {
                     searchGroupColumn(.netease)
@@ -282,12 +278,9 @@ struct HomeView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(height: searchRowHeight)
-                HStack(alignment: .top, spacing: 10) {
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    searchGroupColumn(.kugou)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(height: searchRowHeight)
+                searchGroupColumn(.kugou)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: searchRowHeight)
             }
             if !viewModel.isSearching, viewModel.totalSearchCount == 0,
                !viewModel.hasSearchError {

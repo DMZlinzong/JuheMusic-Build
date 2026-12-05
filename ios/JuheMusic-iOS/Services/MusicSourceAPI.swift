@@ -653,7 +653,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     static func idSetHash(_ songs: [Song]) -> String {
         let joined = songs.map { $0.id }.sorted()
             .joined(separator: ",")
-        return String(SHA256.hash(data: Data(joined.utf8)).map { String(format: "%02x", $0) }.joined().prefix(12)) + "·\(songs.count)"
+        return String(CryptoKit.SHA256.hash(data: Data(joined.utf8)).map { String(format: "%02x", $0) }.joined().prefix(12)) + "·\(songs.count)"
     }
 
     /// v59：按取数起点过滤收敛状态——只回带本程（since 之后）
