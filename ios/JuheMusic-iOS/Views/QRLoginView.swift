@@ -27,7 +27,12 @@ struct QRLoginView: View {
     /// 见 KugouWebLoginView）。
     @State private var showKugouWebLogin = false
     /// v131：酷狗短信登录表单状态。
-    @State private var kugouMobile = ""
+    /// v132：手机号跨次保留（只存本机 defaults 预填，
+    /// 探针永不记全号）——退出重进短信页时 @State
+    /// 清空、只输验证码会让登录按钮因手机号空而灰死，
+    /// 用户无从判读（21:23 真机实证）。
+    @AppStorage("juhe.kugou.lastMobile")
+    private var kugouMobile = ""
     @State private var kugouCode = ""
     @State private var kugouCountdown = 0
     @State private var kugouSending = false
@@ -149,7 +154,7 @@ struct QRLoginView: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(kugouCountdown > 0 || kugouSending
-                    || kugouMobile.count != 11)
+                    || normalizedKugouMobile.count != 11)
             }
             TextField("短信验证码", text: $kugouCode)
                 .keyboardType(.numberPad)
@@ -160,8 +165,20 @@ struct QRLoginView: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(kugouLoggingIn
-                || kugouMobile.count != 11
-                || kugouCode.count < 4)
+                || normalizedKugouMobile.count != 11
+                || normalizedKugouCode.count < 4)
+            // v132：禁用原因小字——按钮灰着必须说清
+            // 卡在哪一位数，禁止无声禁用。真值表：
+            // | 手机号 | 验证码 | 登录中 | 期望 |
+            // | 11 位 | ≥4 位 | 否 | 可点，无小字 |
+            // | ≠11 位 | 任意 | 否 | 灰+「手机号需 11 位（当前 X 位）」 |
+            // | 11 位 | <4 位 | 否 | 灰+「验证码需至少 4 位（当前 X 位）」 |
+            // | 任意 | 任意 | 是 | 灰+「登录中…」 |
+            if let reason = kugouLoginDisabledReason {
+                Text(reason)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
             if let message = kugouLoginMessage {
                 Text(message)
                     .font(.caption)
@@ -181,12 +198,19 @@ struct QRLoginView: View {
                 EmptyView()
             }
             Button("短信登录不行？用官方登录页登录（备选）") {
+                KugouClient.shared
+                    .noteLoginTap("web fallback tap")
                 showKugouWebLogin = true
             }
             .font(.caption)
             Spacer()
         }
         .padding()
+        .onAppear {
+            KugouClient.shared.noteLoginTap(
+                "sms page appear mobileLen="
+                + "\(normalizedKugouMobile.count)")
+        }
         .onReceive(Timer.publish(
             every: 1, on: .main, in: .common).autoconnect()
         ) { _ in
@@ -218,10 +242,46 @@ struct QRLoginView: View {
         return "\(action)失败：\(error.localizedDescription)"
     }
 
+    /// v132：手机号/验证码归一化——粘贴带空格、
+    /// +86 前缀时 v131 的 count==11 守卫会把按钮
+    /// 灰死且无任何提示（探针也无记录）。只留数字，
+    /// 13 位且 86 开头剥前缀。真值表：
+    /// | 输入 | 归一化 | 按钮 |
+    /// | 11 位纯数字 | 原样 | 可点 |
+    /// | +86/空格分隔 | 剥成 11 位 | 可点 |
+    /// | 位数不对 | 原样数字 | 灰（位数不对） |
+    private var normalizedKugouMobile: String {
+        var digits = kugouMobile.filter { $0.isNumber }
+        if digits.count == 13, digits.hasPrefix("86") {
+            digits = String(digits.dropFirst(2))
+        }
+        return digits
+    }
+
+    private var normalizedKugouCode: String {
+        kugouCode.filter { $0.isNumber }
+    }
+
+    /// v132：登录按钮禁用原因（与 disabled 条件
+    /// 同源判定，逐行对真值表；nil = 可点）。
+    private var kugouLoginDisabledReason: String? {
+        if kugouLoggingIn { return "登录中，请稍候…" }
+        if normalizedKugouMobile.count != 11 {
+            return "手机号需 11 位（当前 "
+                + "\(normalizedKugouMobile.count) 位）"
+        }
+        if normalizedKugouCode.count < 4 {
+            return "验证码需至少 4 位（当前 "
+                + "\(normalizedKugouCode.count) 位）"
+        }
+        return nil
+    }
+
     private func sendKugouCode() {
+        KugouClient.shared.noteLoginTap("sendcode tap")
         kugouSending = true
         kugouLoginMessage = nil
-        let mobile = kugouMobile
+        let mobile = normalizedKugouMobile
         Task {
             do {
                 try await KugouClient.shared
@@ -237,10 +297,11 @@ struct QRLoginView: View {
     }
 
     private func loginKugouSms() {
+        KugouClient.shared.noteLoginTap("login tap")
         kugouLoggingIn = true
         kugouLoginMessage = nil
-        let mobile = kugouMobile
-        let code = kugouCode
+        let mobile = normalizedKugouMobile
+        let code = normalizedKugouCode
         Task {
             do {
                 let result = try await KugouClient.shared

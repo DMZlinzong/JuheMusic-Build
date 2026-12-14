@@ -322,11 +322,33 @@ final class RecommendationsService: ObservableObject {
         }
     }
 
+    /// v132：账号键必须含 provider 与凭证指纹——
+    /// 同一 userid 从网页登录换短信登录（kugouweb→
+    /// kugouapp）时旧键只看 accountID 不变，10 分钟
+    /// TTL 内 load 直接回缓存，酷狗首数停在 0、
+    /// kg-liked 不更新，用户报「拉取失败」（21:21
+    /// 真机链条）。真值表：
+    /// | 变化 | 键 | 期望 |
+    /// | 同号换 provider/token | 变 | 作废缓存重拉 |
+    /// | 同号同凭证冷启动 | 不变 | TTL 内用缓存 |
+    /// | 换号/退出 | 变 | 作废缓存重拉 |
+    /// 指纹只取 SHA-256 前 8 位，凭证原值不进键、
+    /// 不落盘。
     static func accountKey(
         qq: MusicSession?, netease: MusicSession?,
         kugou: MusicSession?
     ) -> String {
-        "qq=\(qq?.accountID ?? "-")|wy=\(netease?.accountID ?? "-")|kg=\(kugou?.accountID ?? "-")"
+        func slot(_ session: MusicSession?) -> String {
+            guard let session else { return "-" }
+            let material = (session.provider ?? "")
+                + "|" + (session.credential ?? "")
+                + "|" + (session.kugouToken ?? "")
+            let fingerprint = String(
+                SHA256.hex(of: material).prefix(8))
+            return "\(session.accountID)#\(fingerprint)"
+        }
+        return "qq=\(slot(qq))|wy=\(slot(netease))"
+            + "|kg=\(slot(kugou))"
     }
 
     /// 缓存失效入口：账号变化由 accountKey 不匹配自动处理。

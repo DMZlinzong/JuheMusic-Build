@@ -1076,6 +1076,19 @@ final class KugouClient {
         var message: String
     }
 
+    /// v132：探针全出口覆盖——按钮点按本身也记
+    /// （tap …），UI 层经此入口写 kg-login，与
+    /// 发码/登录函数内事件同链同 key。真值表：
+    /// | 场景 | 期望探针 |
+    /// | 点红色已过期 | settings tap … |
+    /// | 点获取验证码 | sendcode tap → start → ok/fail |
+    /// | 点登录 | login tap → start → ok/fail |
+    /// | 点官网备选 | web fallback tap → web login … |
+    /// 任一出口无探针 = 该步没被执行，截图可定音。
+    func noteLoginTap(_ event: String) {
+        noteLoginProbe(event)
+    }
+
     private func noteLoginProbe(_ event: String) {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -1396,6 +1409,8 @@ final class KugouClient {
     /// UI 按码分文案（20015 频繁/20016 上限/
     /// 20017 需验证等以服务端 error_msg 为准兜底）。
     func sendKugouMobileCode(mobile: String) async throws {
+        noteLoginProbe(
+            "sendcode start \(Self.maskedMobile(mobile))")
         let session = SessionStore.shared.session(for: .kugou)
         let identity = await deviceIdentity(session: session)
         let bodyText = Self.jsonObject([
@@ -1444,6 +1459,8 @@ final class KugouClient {
     func loginKugouByVerifyCode(
         mobile: String, code: String
     ) async throws -> KugouAppLoginResult {
+        noteLoginProbe(
+            "login start \(Self.maskedMobile(mobile))")
         let session = SessionStore.shared.session(for: .kugou)
         let identity = await deviceIdentity(session: session)
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)

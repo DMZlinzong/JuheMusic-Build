@@ -20,7 +20,7 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v131")
+                        Text("iOS 版 v132")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
@@ -48,6 +48,10 @@ struct SettingsView: View {
                                     Button(kugouExpired
                                         ? "已过期，点此登录"
                                         : "重新登录") {
+                                        KugouClient.shared
+                                            .noteLoginTap(kugouExpired
+                                                ? "settings tap expired-login"
+                                                : "settings tap relogin")
                                         loginSource = .kugou
                                         showLoginSheet = true
                                     }
@@ -114,8 +118,20 @@ struct SettingsView: View {
                 updateCacheSize()
                 updateKugouProbes()
             }
+            // v132 根因修复：sheet 关闭不重触发本页
+            // onAppear（本页从未消失），v131 登录完回
+            // 设置页探针/过期标记全是 @State 旧值——
+            // kg-login 显「暂无记录」不等于没写。真值表：
+            // | 事件 | 探针刷新 |
+            // | sheet 关闭 | onDismiss 刷新 |
+            // | 会话变更（登录落盘） | onChange 刷新 |
+            // | 切回设置标签 | onAppear 刷新 |
+            .onChange(of: sessionStore.sessions) { _ in
+                updateKugouProbes()
+            }
             .sheet(isPresented: $showLoginSheet, onDismiss: {
                 loginService.cancel()
+                updateKugouProbes()
             }) {
                 QRLoginView(loginService: loginService)
                     .onAppear { loginService.startLogin(source: loginSource) }

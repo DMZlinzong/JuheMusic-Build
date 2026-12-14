@@ -1583,11 +1583,15 @@ final class LoginService: NSObject, ObservableObject {
         let auth = KugouClient.extractAuth(cookieHeader: credential)
         guard auth.loggedIn, !auth.userid.isEmpty,
               auth.userid != "0" else {
+            KugouClient.shared
+                .noteLoginTap("web login fail guard")
             return false
         }
         let old = sessionStore.session(for: .kugou)
         if let oldToken = old?.kugouToken, !oldToken.isEmpty,
            auth.token.isEmpty {
+            KugouClient.shared
+                .noteLoginTap("web login blocked downgrade")
             // 防降级：完整会话在册，半登录收割不覆盖。
             await MainActor.run {
                 self.statusDetail =
@@ -1622,6 +1626,11 @@ final class LoginService: NSObject, ObservableObject {
         session.kugouMid = mid
         session.kugouDfid = auth.dfid
         sessionStore.save(session)
+        // v132：网页备选落盘也记 kg-login——与短信路
+        // 区分，截图一眼定音走了哪条路（网页 token
+        // 不能续期，过期标记不清除）。
+        KugouClient.shared.noteLoginTap(
+            "web login saved provider=kugouweb")
         let partial = !auth.playbackReady
         await MainActor.run {
             self.state = .success
@@ -1649,6 +1658,8 @@ final class LoginService: NSObject, ObservableObject {
     ) async -> Bool {
         guard !result.token.isEmpty,
               !result.userid.isEmpty, result.userid != "0" else {
+            KugouClient.shared
+                .noteLoginTap("login save fail guard")
             return false
         }
         let credential = KugouClient.cookieHeader(from: [
@@ -1670,6 +1681,8 @@ final class LoginService: NSObject, ObservableObject {
         session.kugouMid = result.mid
         session.kugouDfid = result.dfid
         sessionStore.save(session)
+        KugouClient.shared.noteLoginTap(
+            "login saved provider=kugouapp")
         await MainActor.run {
             self.state = .success
             self.statusDetail = "酷狗短信登录成功（\(displayName)）"
