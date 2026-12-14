@@ -1791,6 +1791,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         let accountKey = RecommendationsService.accountKey(
             qq: qqSession, netease: neteaseSession, kugou: kugouSession
         )
+        // v128：无酷狗会话时槽位根本不建，跳过必写探针
+        // （同步跑过设置页两行必有内容，不再「暂无记录」）。
+        if kugouSession == nil {
+            KugouClient.shared.noteSyncSlotProbe("skip nosession")
+        }
         if homeLastGood.accountKey != accountKey {
             homeLastGood = HomeFeedLastGood()
             homeLastGood.accountKey = accountKey
@@ -2317,6 +2322,11 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         let accountKey = RecommendationsService.accountKey(
             qq: qqSession, netease: neteaseSession, kugou: kugouSession
         )
+        // v128：无酷狗会话时槽位根本不建，跳过必写探针
+        // （同步跑过设置页两行必有内容，不再「暂无记录」）。
+        if kugouSession == nil {
+            KugouClient.shared.noteSyncSlotProbe("skip nosession")
+        }
         if homeLastGood.accountKey != accountKey {
             homeLastGood = HomeFeedLastGood()
             homeLastGood.accountKey = accountKey
@@ -2895,8 +2905,17 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             ? "" : "；\(uncollectProbe)"
         let auth = KugouClient.auth(for: session)
         guard auth.playbackReady else {
-            return ([], "我喜欢失败：收藏同步需完整登录"
-                + "（缺 token），请重新登录酷狗" + uncollectSuffix)
+            // v128 根因落点：此前守卫不过直接回 0 首、
+            // 不写任何探针，v126 续期与 v127 探针全被
+            // 挡在这道门外（同步跑完设置页仍「暂无
+            // 记录」）。现在跳过必写探针并带凭证形状，
+            // 且文案明示重新登录、不静默装 0 首。
+            KugouClient.shared.noteSyncSlotProbe(
+                "skip notready "
+                    + KugouClient.authShape(session: session))
+            return ([], "我喜欢失败：酷狗登录已过期，"
+                + "请重新登录酷狗音乐（缺完整凭证）"
+                + uncollectSuffix)
         }
         do {
             let result = try await KugouClient.shared.likedSongs(

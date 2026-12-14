@@ -304,9 +304,17 @@ final class KugouClient {
             ? first(kugoo, ["KugooID", "kugouID", "userid", "uid"])
             : topUserid
         auth.userid = rawUserid.filter { $0 >= "0" && $0 <= "9" }
-        let topToken = first(obj, ["token", "Token", "t", "T"])
-        auth.token = topToken.isEmpty
-            ? first(kugoo, ["t", "token"]) : topToken
+        // v128：token 键名加宽（kg_token/KugooToken 与复合
+        // 内 Token/T）并 percent-decode——旧口径只认
+        // token|Token|t|T + 复合 t|token，键名对不上时
+        // token 读成空、playbackReady 假、同步被包装层
+        // 守卫静默挡下（见 V128-NOTES 根因）。
+        let topToken = first(obj, [
+            "token", "Token", "t", "T", "kg_token", "KugooToken",
+        ])
+        let rawToken = topToken.isEmpty
+            ? first(kugoo, ["t", "token", "Token", "T"]) : topToken
+        auth.token = rawToken.removingPercentEncoding ?? rawToken
         auth.mid = first(obj, ["kg_mid", "KG_MID", "mid"])
         let dfid = first(obj, ["kg_dfid", "KG_DFID", "dfid", "DFID"])
         auth.dfid = dfid.isEmpty ? "-" : dfid
@@ -339,6 +347,23 @@ final class KugouClient {
             return guest
         }
         var auth = extractAuth(cookieHeader: session.credential ?? "")
+        // v128：userid 兜底认 session.accountID（登录收割
+        // 落盘时 accountID = auth.userid，见 LoginService
+        // kugouAcceptWebLoginCookies）。credential 反解
+        // userid 失败而 accountID 在册时，旧口径 userid
+        // 为空 → playbackReady 假 → 同步静默 0 首。
+        // 真值表：反解 userid 有效 → 用反解值；反解空/0
+        // 且 accountID 纯数字非 0 → 用 accountID；两者
+        // 都无效 → userid 保持空（探针记形状定音）。
+        if auth.userid.isEmpty || auth.userid == "0" {
+            let accountDigits = session.accountID.filter {
+                $0 >= "0" && $0 <= "9"
+            }
+            if accountDigits == session.accountID,
+               !accountDigits.isEmpty, accountDigits != "0" {
+                auth.userid = accountDigits
+            }
+        }
         if let token = session.kugouToken, !token.isEmpty {
             auth.token = token
         }
@@ -394,6 +419,45 @@ final class KugouClient {
         formatter.dateFormat = "HH:mm:ss"
         lastLikedFetchProbe =
             "kg-liked \(formatter.string(from: Date())) \(event)"
+    }
+
+    /// v128：凭证形状探针——只记有无与长度档位
+    /// （0 / s=1-15 / m=16-63 / l=64+），绝不记值。
+    /// uid=有效 userid 解析结果，tok=有效 token，
+    /// cred=credential 串，direct=kugouToken 直存，
+    /// acct=session.accountID。设置页截图据此分清
+    /// 半登录无 token / 反解失败 / 直存丢失三支。
+    static func authShape(session: MusicSession?) -> String {
+        func tier(_ value: String?) -> String {
+            let count = value?.count ?? 0
+            switch count {
+            case 0: return "0"
+            case 1...15: return "s"
+            case 16...63: return "m"
+            default: return "l"
+            }
+        }
+        guard let session else { return "nosession" }
+        let auth = auth(for: session)
+        return "uid=\(tier(auth.userid))"
+            + " tok=\(tier(auth.token))"
+            + " cred=\(tier(session.credential))"
+            + " direct=\(tier(session.kugouToken))"
+            + " acct=\(tier(session.accountID))"
+            + " ready=\(auth.playbackReady ? 1 : 0)"
+    }
+
+    /// v128：同步路径酷狗槽跳过/入口探针（包装层
+    /// MusicSourceAPI.kugouLikedSongs 与槽位组装调用）。
+    /// v127 探针只写在 likedSongs 内部，包装层守卫
+    /// （playbackReady 假）提前返回时一次都走不到，
+    /// 同步跑完两行仍「暂无记录」（2026-12-14 录屏
+    /// 实证）。本函数保证只要同步跑过、设置页两行
+    /// 必有内容：kg-liked 记本程结局，kg-auth 事件链
+    /// 记跳过原因。
+    func noteSyncSlotProbe(_ event: String) {
+        noteLikedFetchProbe(event)
+        noteRefreshProbe(event)
     }
 
     /// v127 鉴权类失败判定真值表（先表后码）：网关
@@ -2173,7 +2237,8 @@ final class KugouClient {
                        claim: FavoriteListClaim) {
         let auth = Self.auth(for: session)
         guard auth.playbackReady else {
-            noteLikedFetchProbe("fail notoken")
+            noteLikedFetchProbe(
+                "fail notoken \(Self.authShape(session: session))")
             throw KugouError.authRequired(
                 "收藏同步需完整登录（缺 token），请重新登录酷狗")
         }
