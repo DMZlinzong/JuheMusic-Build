@@ -414,7 +414,7 @@ final class KugouClient {
         _ json: [String: Any]
     ) -> (code: Int, message: String, isAuth: Bool) {
         let data = KugouJSON.obj(json, "data")
-        let code = [
+        let code = Int([
             KugouJSON.num(json, "error_code"),
             KugouJSON.num(json, "errcode"),
             KugouJSON.num(json, "err_code"),
@@ -423,10 +423,10 @@ final class KugouClient {
             KugouJSON.num(data, "errcode"),
             KugouJSON.num(data, "err_code"),
             KugouJSON.num(data, "code"),
-        ].first { $0 != 0 } ?? 0
-        var message = firstText(json, ["error", "msg", "message"])
+        ].first { $0 != 0 } ?? 0)
+        var message = Self.firstText(json, ["error", "msg", "message"])
         if message.isEmpty {
-            message = firstText(data, ["error", "msg", "message"])
+            message = Self.firstText(data, ["error", "msg", "message"])
         }
         if authFailureCodes.contains(code) {
             return (code, message, true)
@@ -1148,7 +1148,8 @@ final class KugouClient {
             KugouJSON.num(data, "errcode"),
             KugouJSON.num(data, "err_code"),
             KugouJSON.num(data, "code"),
-        ].first { authFailureCodes.contains($0) }
+        ].first { authFailureCodes.contains(Int($0)) }
+            .map { Int($0) }
     }
 
     /// 音质链候选（KUGOU_QUALITY_CHAIN 移植）：Res（Hi-Res）
