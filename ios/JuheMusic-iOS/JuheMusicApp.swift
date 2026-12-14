@@ -1,5 +1,11 @@
 import SwiftUI
 
+/// iOS 版标签唯一来源（设置页版本号行与 launch
+/// 探针共读，防 v133 写死 launch v133 漂移）。
+enum AppVersion {
+    static let label = "v135"
+}
+
 /// App 入口。
 /// 启动时恢复一次上次播放（PlaybackService.restoreFromSnapshotIfNeeded，
 /// 每进程只恢复一次；队列为空时什么都不做）。
@@ -34,10 +40,11 @@ struct JuheMusicApp: App {
                 .environmentObject(downloadService)
                 .task {
                     // v133：启动留痕——v132 真机闪退无
-                    // 确切崩溃点；本行进 kg-login 链，
-                    // 能打开即见 launch v133。
+                    // 确切崩溃点；本行进 kg-login 链。
+                    // v135：版本号动态读 AppVersion.label，
+                    // 不再写死（此前恒 launch v133）。
                     KugouClient.shared
-                        .noteLoginTap("launch v133")
+                        .noteLoginTap("launch \(AppVersion.label)")
                     await playbackService.restoreFromSnapshotIfNeeded()
                     // v131：酷狗冷启动补刷（距上次续期/
                     // 登录成功 >24h 且 token 在手才刷，

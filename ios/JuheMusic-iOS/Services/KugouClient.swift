@@ -2652,13 +2652,19 @@ final class KugouClient {
 
     /// v133：安卓口径网关请求（KuGouMusicApi 业务路
     /// 原样：默认参数 appid 1005/clientver 20489 +
-    /// 安卓签名 + kg 头，x-router cloudlist）。只作
-    /// H5 鉴权失败时的一次兜底重试；status=0 抛错
-    /// 并记原始码探针。
+    /// 安卓签名 + kg 头）。v135：router 可选——上游
+    /// playlist_track_all 不带 x-router（pubsongscdn
+    /// 一行被注释），v134 默认 cloudlist 路由把
+    /// /pubsongs 请求错送云歌单服务，歌单详情必败；
+    /// 传 nil 即不带 x-router 头，与上游逐字一致。
+    /// status=0 按 gatewayFailure 真值表分流：鉴权类
+    /// 抛 tokenExpired 供续期，非鉴权原码上抛——
+    /// v134 一律抛 tokenExpired 会掩盖原始码、触发
+    /// 无意义续期。探针记原始码。
     private func androidGatewayRequest(
         path: String, extraParams: [String: String],
         bodyText: String, auth: KugouAuth,
-        router: String = "cloudlist.service.kugou.com",
+        router: String? = "cloudlist.service.kugou.com",
         method: String = "POST"
     ) async throws -> [String: Any] {
         var params = Self.androidDefaultParams(
@@ -2676,8 +2682,10 @@ final class KugouClient {
             dfid: auth.dfid, mid: auth.mid,
             userAgent: Self.androidUA,
             clienttime: params["clienttime"] ?? "")
-        headers["x-router"] = router
-        headers["Content-Type"] = "application/json"
+        if let router { headers["x-router"] = router }
+        if method != "GET" {
+            headers["Content-Type"] = "application/json"
+        }
         let json: [String: Any]
         if method == "GET" {
             json = try await requestJSON(url: url, headers: headers)
@@ -2691,8 +2699,15 @@ final class KugouClient {
             noteRefreshProbe(
                 "gateway android fail code=\(failure.code)"
                 + " path=\(path)")
-            throw KugouError.tokenExpired(
-                "酷狗登录已过期，请重新登录酷狗音乐")
+            if failure.isAuth {
+                throw KugouError.tokenExpired(
+                    "酷狗登录已过期，请重新登录酷狗音乐")
+            }
+            throw KugouError.network(
+                (failure.message.isEmpty
+                    ? "酷狗网关返回失败" : failure.message)
+                + (failure.code != 0
+                    ? " code=\(failure.code)" : ""))
         }
         return json
     }
@@ -3275,7 +3290,8 @@ final class KugouClient {
         }
         if let dict = node as? [String: Any] {
             for key in ["song_list", "songlist", "songs", "list",
-                        "info", "data", "items"] {
+                        "info", "data", "items", "file",
+                        "tracks", "audio_list"] {
                 if let child = dict[key] {
                     let found = extractSongs(child, depth: depth + 1)
                     if !found.isEmpty { return found }
@@ -3405,14 +3421,25 @@ final class KugouClient {
             }
         }
         walk(json, 0)
-        noteRefreshProbe("kg-playlists count=\(found.count)")
+        // v135：id 形状探针（只记形状不记值）——
+        // get_other_list_file_nofilt 要 global_collection_id
+        // （collection_… 形）；若推荐响应只给 numeric
+        // specialid，详情程必败，靠此行定音。
+        let idKind = found.first.map { entry in
+            entry.id.hasPrefix("collection_")
+                ? "collection"
+                : (Int64(entry.id) != nil ? "numeric" : "other")
+        } ?? "none"
+        noteRefreshProbe(
+            "kg-playlists count=\(found.count) idkind=\(idKind)")
         return found
     }
 
     /// 推荐歌单点开拉歌（KuGouMusicApi
     /// playlist_track_all 原样：GET
     /// /pubsongs/v2/get_other_list_file_nofilt，
-    /// global_collection_id 入参，安卓签名）。
+    /// global_collection_id 入参，安卓签名，不带
+    /// x-router；v135 兜底链见 playlistSongs(auth:)）。
     func playlistSongs(
         globalCollectionID: String, session: MusicSession
     ) async throws -> [Song] {
@@ -3435,34 +3462,149 @@ final class KugouClient {
         }
     }
 
+    /// v135 歌单详情兜底链真值表（23:15 真机实证
+    /// v134 点开必败；根因分级见 V135-NOTES）：
+    /// | 程 | 口径 | 成（count>0） | 空/败 |
+    /// | 1 android | 上游原样：安卓签名、不带
+    ///   x-router、pagesize=30 | 回歌 | 下一程 |
+    /// | 2 android-cdn | 同 1 + x-router
+    ///   pubsongscdn（上游注释行） | 回歌 | 下一程 |
+    /// | 3 android-guest | 同 1 去 token/userid
+    ///   （公开歌单游客可读） | 回歌 | 下一程 |
+    /// | 4 h5 | H5 公共参数+H5 签名 GET +
+    ///   x-router pubsongscdn | 回歌 | 抛错 |
+    /// 全程败：任一程鉴权类失败抛 tokenExpired
+    /// （上层续期一次整链重试），否则抛最后一程
+    /// 原错；全程空回空（UI 明示拉不到）。
+    /// 每程探针 kg-playlist-songs route=/count=/code=。
     private func playlistSongs(
         globalCollectionID: String, auth: KugouAuth
     ) async throws -> [Song] {
+        var guest = auth
+        guest.token = ""
+        guest.userid = ""
+        guest.playbackReady = false
+        let routes: [(label: String, auth: KugouAuth,
+                      router: String?, h5: Bool)] = [
+            ("android", auth, nil, false),
+            ("android-cdn", auth, "pubsongscdn.kugou.com", false),
+            ("android-guest", guest, nil, false),
+            ("h5", auth, "pubsongscdn.kugou.com", true),
+        ]
+        var lastError: Error?
+        var sawAuthFailure = false
+        for route in routes {
+            do {
+                let songs = try await playlistSongsAttempt(
+                    globalCollectionID: globalCollectionID,
+                    auth: route.auth, router: route.router,
+                    h5: route.h5)
+                noteRefreshProbe(
+                    "kg-playlist-songs route=\(route.label)"
+                    + " count=\(songs.count)")
+                if !songs.isEmpty { return songs }
+            } catch KugouError.tokenExpired {
+                sawAuthFailure = true
+                noteRefreshProbe(
+                    "kg-playlist-songs route=\(route.label)"
+                    + " fail auth")
+            } catch {
+                lastError = error
+                noteRefreshProbe(
+                    "kg-playlist-songs route=\(route.label)"
+                    + " fail "
+                    + String(error.localizedDescription
+                        .prefix(40)))
+            }
+        }
+        if sawAuthFailure {
+            throw KugouError.tokenExpired(
+                "酷狗登录已过期，请重新登录酷狗音乐")
+        }
+        if let lastError { throw lastError }
+        return []
+    }
+
+    /// 单程分页拉歌：pagesize=30 与上游默认一致，
+    /// 上限 40 页（1200 首）短页/无新增收口。
+    private func playlistSongsAttempt(
+        globalCollectionID: String, auth: KugouAuth,
+        router: String?, h5: Bool
+    ) async throws -> [Song] {
         var collected: [Song] = []
         var seen = Set<String>()
-        for page in 1...10 {
-            let json = try await androidGatewayRequest(
-                path: "/pubsongs/v2/get_other_list_file_nofilt",
-                extraParams: [
-                    "area_code": "1",
-                    "begin_idx": String((page - 1) * 100),
-                    "plat": "1", "type": "1", "mode": "1",
-                    "personal_switch": "1",
-                    "extend_fields": "abtags,hot_cmt,popularization",
-                    "pagesize": "100",
-                    "global_collection_id": globalCollectionID,
-                ],
-                bodyText: "", auth: auth, method: "GET")
+        for page in 1...40 {
+            let extra: [String: String] = [
+                "area_code": "1",
+                "begin_idx": String((page - 1) * 30),
+                "plat": "1", "type": "1", "mode": "1",
+                "personal_switch": "1",
+                "extend_fields": "abtags,hot_cmt,popularization",
+                "pagesize": "30",
+                "global_collection_id": globalCollectionID,
+            ]
+            let json: [String: Any]
+            if h5 {
+                json = try await h5PlaylistSongsRequest(
+                    extraParams: extra, auth: auth,
+                    router: router)
+            } else {
+                json = try await androidGatewayRequest(
+                    path: "/pubsongs/v2/get_other_list_file_nofilt",
+                    extraParams: extra,
+                    bodyText: "", auth: auth,
+                    router: router, method: "GET")
+            }
             let songs = extractSongs(json)
             var added = 0
             for song in songs where seen.insert(song.id).inserted {
                 collected.append(song)
                 added += 1
             }
-            if songs.count < 100 || added == 0 { break }
+            if songs.count < 30 || added == 0 { break }
         }
-        noteRefreshProbe("kg-playlist-songs count=\(collected.count)")
         return collected
+    }
+
+    /// H5 口径歌单拉歌（兜底程）：H5 公共参数 +
+    /// H5 签名 GET（同 playViaH5 构造），status=0
+    /// 按 gatewayFailure 真值表分流抛错。
+    private func h5PlaylistSongsRequest(
+        extraParams: [String: String], auth: KugouAuth,
+        router: String?
+    ) async throws -> [String: Any] {
+        var params = Self.buildH5Params(
+            auth: auth, extra: extraParams)
+        params["signature"] = Self.signatureH5Params(
+            params, bodyJSON: nil)
+        guard let url = Self.makeURL(
+            Self.gatewayBase
+                + "/pubsongs/v2/get_other_list_file_nofilt",
+            query: params.keys.sorted()
+                .map { ($0, params[$0] ?? "") })
+        else { throw KugouError.invalidResponse }
+        var headers = Self.baseHeaders(auth: auth)
+        headers["User-Agent"] = Self.h5UA
+        if let router { headers["x-router"] = router }
+        let json = try await requestJSON(
+            url: url, headers: headers)
+        if json["status"] != nil,
+           KugouJSON.num(json, "status") == 0 {
+            let failure = Self.gatewayFailure(json)
+            noteRefreshProbe(
+                "gateway h5 fail code=\(failure.code)"
+                + " path=/pubsongs/v2/get_other_list_file_nofilt")
+            if failure.isAuth {
+                throw KugouError.tokenExpired(
+                    "酷狗登录已过期，请重新登录酷狗音乐")
+            }
+            throw KugouError.network(
+                (failure.message.isEmpty
+                    ? "酷狗网关返回失败" : failure.message)
+                + (failure.code != 0
+                    ? " code=\(failure.code)" : ""))
+        }
+        return json
     }
 
     /// 拉喜欢单全量：认领 → 分页拉全 → 整表反转（服务端

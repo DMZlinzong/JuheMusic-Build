@@ -18,6 +18,9 @@ struct SettingsView: View {
     /// 退出后短信登录会话丢失（login ok/refresh ok
     /// 后 skip nosession）。退出必须二次确认。
     @State private var pendingLogout: MusicSource?
+    /// v135：调试探针默认隐藏（用户要求）；点顶部
+    /// 版本号行切换显隐，探针落盘照常、唤出即刷新。
+    @State private var showDebugProbes = false
 
     var body: some View {
         NavigationStack {
@@ -25,11 +28,18 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v134")
+                        Text("iOS 版 \(AppVersion.label)")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
                             .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        showDebugProbes.toggle()
+                        if showDebugProbes {
+                            updateKugouProbes()
+                        }
                     }
                     Text("iOS 版独立计数，从 v1 开始；与安卓手机版的 v6、车机版的 v12 各数各的。")
                         .font(.caption)
@@ -77,23 +87,27 @@ struct SettingsView: View {
                             }
                         }
                     }
-                    // v127：酷狗续期/收藏探针直显（首页诊断行
-                    // v114 已删渲染，探针改露设置页酷狗行下；
-                    // 只记事件与码，不含 token 值）。
-                    Text(kugouAuthProbeText.isEmpty
-                        ? "kg-auth 暂无记录" : kugouAuthProbeText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(kugouLikedProbeText.isEmpty
-                        ? "kg-liked 暂无记录" : kugouLikedProbeText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    // v131：短信登录探针第三行（只记事件
-                    // 与码、手机号脱敏）。
-                    Text(kugouLoginProbeText.isEmpty
-                        ? "kg-login 暂无记录" : kugouLoginProbeText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    // v135：调试探针默认隐藏，点版本号行
+                    // 唤出（探针落盘照常）。
+                    if showDebugProbes {
+                        // v127：酷狗续期/收藏探针直显（首页诊断行
+                        // v114 已删渲染，探针改露设置页酷狗行下；
+                        // 只记事件与码，不含 token 值）。
+                        Text(kugouAuthProbeText.isEmpty
+                            ? "kg-auth 暂无记录" : kugouAuthProbeText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(kugouLikedProbeText.isEmpty
+                            ? "kg-liked 暂无记录" : kugouLikedProbeText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        // v131：短信登录探针第三行（只记事件
+                        // 与码、手机号脱敏）。
+                        Text(kugouLoginProbeText.isEmpty
+                            ? "kg-login 暂无记录" : kugouLoginProbeText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Section("播放缓存") {
