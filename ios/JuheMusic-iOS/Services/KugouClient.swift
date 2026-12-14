@@ -460,9 +460,30 @@ final class KugouClient {
         var merged = chain ?? (lastTokenRefreshProbe.isEmpty
             ? segment
             : lastTokenRefreshProbe + " → " + segment)
-        while merged.count > 320,
-              let cut = merged.range(of: " → ") {
-            merged = String(merged[cut.upperBound...])
+        // v130：链长放宽 320→480，且裁剪时结果事件优先
+        // 保留——v129 真机 refresh 结果被 suppressed/
+        // gateway 重复段顶出链外，截图看不到成败。
+        // 真值表：超长时先丢最旧的非结果段（suppressed/
+        // gateway fail/expired/skip）；全是结果段才丢最旧
+        // 结果段；链尾最新段永不丢。
+        func isResultSegment(_ text: String) -> Bool {
+            text.contains("refresh ok")
+                || text.contains("refresh fail")
+                || text.contains("refresh error")
+                || text.contains("refresh gw-https")
+                || text.contains("refresh login-http")
+        }
+        while merged.count > 480 {
+            var segments = merged
+                .components(separatedBy: " → ")
+            guard segments.count > 1 else { break }
+            if let drop = segments.dropLast().firstIndex(
+                where: { !isResultSegment($0) }) {
+                segments.remove(at: drop)
+            } else {
+                segments.removeFirst()
+            }
+            merged = segments.joined(separator: " → ")
         }
         lastTokenRefreshProbe = merged
         lastCollectionProbe = merged
@@ -797,13 +818,6 @@ final class KugouClient {
             .joined()
         query["signature"] = Self.md5Hex(
             Self.androidSalt + paramsString + bodyText + Self.androidSalt)
-        guard let url = Self.makeURL(
-            "https://login.user.kugou.com/v5/login_by_token",
-            query: query.keys.sorted().map { ($0, query[$0] ?? "") })
-        else {
-            noteRefreshProbe("refresh fail badresp")
-            return nil
-        }
         var headers = Self.baseHeaders(auth: auth)
         headers["User-Agent"] =
             "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi"
@@ -811,20 +825,66 @@ final class KugouClient {
         headers["dfid"] = auth.dfid
         headers["mid"] = auth.mid
         headers["clienttime"] = String(nowSec)
-        let json: [String: Any]
-        do {
-            json = try await requestJSONPost(
-                url: url, headers: headers, body: bodyText)
-        } catch {
-            noteRefreshProbe(
-                "refresh error \(Self.shortError(error))")
+        // v130 传输兜底链（真机+本机实测，见 V130-NOTES）：
+        // login.user.kugou.com 的 443 不提供 TLS（握手被掐，
+        // v129 真机「TLS错误导致安全连接失败」；本机 curl
+        // https 同样空回包），该服务本是明文 HTTP（公开
+        // Dart 实现 baseURL=http://login.user.kugou.com）。
+        // 顺序：①https://gateway.kugou.com + x-router 头
+        // （KuGouMusicApi 原版口径，TLS 正常、无需 ATS
+        // 例外，本机空 POST 回 status=0/20010 与直连
+        // http 一致）→ ②http://login.user.kugou.com 直连
+        // （Info.plist 仅此域 ATS 例外）。签名/加密/body
+        // 不变，只换传输层。
+        // 兜底真值表（先表后码）：
+        // | 本程结局 | 期望 |
+        // | 传输错误（TLS/网络/HTTP 非 2xx/非 JSON） | 记探针，试下一程 |
+        // | status=1 | 成功，停 |
+        // | status≠1 带 error_code | 后端已答复（如 20018 拒），停，不换程 |
+        // | 两程皆传输错误 | 回 nil，上层明示重新登录 |
+        let endpoints: [(label: String, base: String,
+                         router: String?)] = [
+            ("gw-https", "https://gateway.kugou.com"
+                + "/v5/login_by_token", "login.user.kugou.com"),
+            ("login-http", "http://login.user.kugou.com"
+                + "/v5/login_by_token", nil),
+        ]
+        var json: [String: Any]?
+        var answeredCode: Int64?
+        for endpoint in endpoints {
+            guard let url = Self.makeURL(
+                endpoint.base,
+                query: query.keys.sorted()
+                    .map { ($0, query[$0] ?? "") })
+            else { continue }
+            var attemptHeaders = headers
+            if let router = endpoint.router {
+                attemptHeaders["x-router"] = router
+            }
+            do {
+                let attempt = try await requestJSONPost(
+                    url: url, headers: attemptHeaders,
+                    body: bodyText)
+                if KugouJSON.num(attempt, "status") == 1 {
+                    json = attempt
+                    noteRefreshProbe(
+                        "refresh ok via \(endpoint.label)")
+                    break
+                }
+                answeredCode = KugouJSON.num(
+                    attempt, "error_code")
+                break
+            } catch {
+                noteRefreshProbe(
+                    "refresh \(endpoint.label) error "
+                    + Self.shortError(error))
+            }
+        }
+        if let answeredCode {
+            noteRefreshProbe("refresh fail code=\(answeredCode)")
             return nil
         }
-        guard KugouJSON.num(json, "status") == 1 else {
-            let code = KugouJSON.num(json, "error_code")
-            noteRefreshProbe("refresh fail code=\(code)")
-            return nil
-        }
+        guard let json else { return nil }
         let data = KugouJSON.obj(json, "data")
         var newToken = ""
         var newUserid = KugouJSON.str(data, "userid")
@@ -871,7 +931,7 @@ final class KugouClient {
             refreshed.userid = newUserid
         }
         refreshed.playbackReady = true
-        noteRefreshProbe("refresh ok")
+        // 「refresh ok via <程>」已在兜底链成功处记过。
         return refreshed
     }
 
