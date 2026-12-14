@@ -1890,9 +1890,10 @@ final class KugouClient {
     /// 搜索单页（v113 自 search 抽出，形状逐字不变，只
     /// page 可变）；total 取 data.total（无则本页条数）。
     private func searchPage(
-        keyword: String, page: Int, session: MusicSession?
+        keyword: String, page: Int, session: MusicSession?,
+        authOverride: KugouAuth? = nil
     ) async throws -> (songs: [Song], total: Int) {
-        let auth = Self.auth(for: session)
+        let auth = authOverride ?? Self.auth(for: session)
         guard let url = Self.makeURL(
             "https://songsearch.kugou.com/song_search_v2",
             query: [
@@ -1919,8 +1920,28 @@ final class KugouClient {
         let lists = data?["lists"] as? [[String: Any]] ?? []
         let total = data.map { Int(KugouJSON.num($0, "total")) }
             ?? lists.count
-        return (lists.compactMap(Self.song(fromSearchItem:)),
-                total > 0 ? total : lists.count)
+        let songs = lists.compactMap(Self.song(fromSearchItem:))
+        // v134 全路径审计：搜索是 web 口径（appid 1014）
+        // 带 app token（1005）；v133 真机搜索酷狗列有
+        // 结果（实证可用），但带 token 回空时游客口径
+        // （userid=-1、无 token）重试一次兜底，探针记数。
+        if songs.isEmpty, !auth.token.isEmpty {
+            var guest = auth
+            guest.token = ""
+            guest.userid = ""
+            guest.rawCookie = ""
+            if let retry = try? await searchPage(
+                keyword: keyword, page: page, session: nil,
+                authOverride: guest),
+               !retry.songs.isEmpty {
+                noteRefreshProbe(
+                    "search guest-retry count=\(retry.songs.count)")
+                return retry
+            }
+            noteRefreshProbe("search empty code="
+                + "\(Int(KugouJSON.num(json, "error_code")))")
+        }
+        return (songs, total > 0 ? total : lists.count)
     }
 
     /// mapKugouSearchItem 移植：FileHash 主键；歌手取 Singers
@@ -2533,6 +2554,9 @@ final class KugouClient {
         let candidates = search["candidates"] as? [[String: Any]] ?? []
         guard let candidate = candidates.first,
               !KugouJSON.str(candidate, "id").isEmpty else {
+            // v134 审计：歌词 krcs 无授权口径，不带 token，
+            // 与 app token 无关；探针只记候选数定音。
+            noteRefreshProbe("kg-lyrics candidates=0")
             return ""
         }
         guard let downloadURL = Self.makeURL(
@@ -2783,6 +2807,20 @@ final class KugouClient {
                 "gateway fail code=\(failure.code) path=\(path)"
                     + " auth=\(failure.isAuth ? 1 : 0)\(msgPart)")
             if failure.isAuth {
+                // v134 全路径审计：收藏写入与拉取同病
+                // （app token 1005 走 H5 1014 被拒），
+                // 鉴权失败安卓口径同路重试一次；成回
+                // 紧凑形供复查判读，败才抛过期续期。
+                // 真值表同读路：鉴权码→重试，非鉴权→原错。
+                if (try? await androidGatewayRequest(
+                    path: path, extraParams: extraParams,
+                    bodyText: bodyText, auth: auth)) != nil {
+                    noteRefreshProbe(
+                        "write android ok path=\(path)")
+                    return compact + "安卓ok"
+                }
+                noteRefreshProbe(
+                    "write android fail path=\(path)")
                 throw KugouError.tokenExpired(
                     "酷狗登录已过期，请重新登录酷狗音乐")
             }

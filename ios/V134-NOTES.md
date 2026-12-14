@@ -74,3 +74,27 @@
    play android ok（或 H5 直接成功无此行）。
 5. 任一步失败截设置页三行探针（kg-daily/kg-playlists/
    play android 的 count/code 即卡点）。
+
+## 酷狗全路径口径审计（用户 22:14「一次把活干好」）
+
+| 路径 | 原口径 | 改后口径 | 证据分级 |
+|---|---|---|---|
+| 登录（发码/短信） | 安卓 1005/20489/安卓签名 | 不变 | 已实证 login ok |
+| 续期 login_by_token | 安卓 1005/20489 | 不变 | 已实证 refresh ok |
+| 收藏拉取 get_all_list/get_list_all_file | H5 1014 → 鉴权失败安卓重试（v133） | 不变 | 已实证 gateway android ok |
+| 收藏指纹（认领） | 同收藏拉取路 | 不变 | 已实证（同路） |
+| 收藏写入 add_song/delete_songs | H5 1014 无重试 | 鉴权失败安卓口径同路重试一次，探针 write android ok/fail | 假设（与拉取同病同修，待真机） |
+| 播放取址 /v5/url | H5 1014 → 移动/Web | H5 鉴权失败安卓口径（song_url.js 原样）重试一次，探针 play android ok/fail code= | 假设（22:12 报错实证 H5 被拒，安卓路待真机） |
+| 下载取址 | 同 resolvePlayURL | 同播放一并覆盖 | 同上 |
+| 搜索 song_search_v2 | web 1014 带 app token | 带 token 回空游客口径重试一次，探针 search guest-retry/empty code= | 已实证可用（v133 截图酷狗列有结果），兜底为假设 |
+| 每日推荐 | 无（未接） | 安卓网关 everydayrec | 公开口径，响应形状假设 |
+| 推荐歌单 | 无（未接） | 安卓网关 specialrec | 公开口径，响应形状假设 |
+| 歌单详情 | 占位 return [] | 安卓网关 get_other_list_file_nofilt | 公开口径，响应形状假设 |
+| 歌词 krcs | 无授权不带 token | 不变，加 candidates=0 探针 | 与 token 无关 |
+
+没核到/不在本版：酷狗用户歌单列表、排行榜、FM、会员状态——
+App 内无入口，未施工；官网网页登录备选路保留（收割 token
+仍不可续期，仅作短信路失效兜底，设置页过期标记会明示）。
+
+验收口径（用户定）：盖装后酷狗登录态下收藏/播放/下载/
+搜索/推荐/歌词全通才算完。
