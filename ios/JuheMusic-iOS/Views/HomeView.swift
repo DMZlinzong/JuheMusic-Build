@@ -793,6 +793,8 @@ struct HomeView: View {
 /// 推荐接口、不出现），平台名打头，栏内依次「每日推荐 查看全部 ›」
 /// （预览 4 张歌卡）+「推荐歌单 查看全部 ›」（预览 4 张歌单卡）。
 /// 宽屏（regular：横屏 / iPad）两栏并排，窄屏（竖屏手机）上下堆叠。
+/// v136（用户 12-14 23:38 定版）：三板块堆叠改为顶部三胶囊按钮
+/// 切换，一次只显示选中平台一页（默认网易云），切换不重拉。
 /// 查看全部：每日推荐跳该平台整份每日歌曲的歌单页；推荐歌单跳该平台
 /// 全部歌单卡列表页。点歌播放（以该平台每日歌曲为队列）、点歌单卡
 /// 现拉歌曲进歌单页，行为保持。此前 v28 的合并双区渲染（整区直列 +
@@ -803,8 +805,12 @@ struct RecommendationsSheetView: View {
     @ObservedObject var viewModel: HomeViewModel
     @EnvironmentObject private var playback: PlaybackService
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var sheetRoute: SheetRoute?
+    /// v136（用户 12-14 23:38 定版，车机版视频参照）：推荐页改
+    /// 平台按钮切换——顶部「网易云 / QQ音乐 / 酷狗」三胶囊，
+    /// 点哪个只显示该平台的每日推荐+推荐歌单；默认网易云。
+    /// 切换只换视图分组、不重新拉取（homeFeed 数据已在内存）。
+    @State private var selectedSource: MusicSource = .netease
     /// v35（ITEM B）：浮窗内的播放页开关——点浮窗底部迷你卡在
     /// 浮窗内再套一层呈示打开 PlayerView（根层卡片不动）。
     @State private var sheetShowPlayer = false
@@ -834,18 +840,11 @@ struct RecommendationsSheetView: View {
         viewModel.recommendationsService.sections.first { $0.title == "推荐歌单" }
     }
 
-    /// 数据（homeFeed 不产出），不建栏。
+    /// v136：三平台恒建组（按钮页口径）——某平台无数据时
+    /// 该页显示空态文案，不再像 v134 那样整栏不出现；
+    /// 酷狗未登录/拉取失败点进酷狗页看到空态，不报错。
     private var groups: [PlatformGroup] {
-        // v134（用户拍板「一个平台一个板块」）：网易→
-        // QQ→酷狗各一板块；酷狗未登录/拉取失败不占位
-        // 不报错——无内容就不建栏，有每日/歌单才出现。
-        var sources: [MusicSource] = [.netease, .qq]
-        let kgHasContent = (dailySection?.items.contains {
-            $0.song?.source == .kugou
-        } ?? false) || (playlistSection?.items.contains {
-            $0.playlist?.source == .kugou
-        } ?? false)
-        if kgHasContent { sources.append(.kugou) }
+        let sources: [MusicSource] = [.netease, .qq, .kugou]
         return sources.map { source in
             PlatformGroup(
                 source: source,
@@ -881,7 +880,58 @@ struct RecommendationsSheetView: View {
         }
     }
 
+    /// v136 平台胶囊按钮行（浮窗顶部常驻，滚动不带走）。
+    /// 真值表（选中态 × 数据态 → 页面）：
+    /// - 选中网易云 → 只显网易组（每日推荐+推荐歌单）；
+    /// - 选中 QQ音乐 → 只显 QQ 组；
+    /// - 选中酷狗   → 只显酷狗组；
+    /// - 选中组每日/歌单皆空且无占位 → 空态文案，不报错；
+    /// - 切换不触发拉取，只换 selectedSource 重组视图。
+    private var platformPicker: some View {
+        HStack(spacing: 10) {
+            ForEach([MusicSource.netease, .qq, .kugou], id: \.self) { source in
+                let selected = selectedSource == source
+                Button {
+                    selectedSource = source
+                } label: {
+                    Text(platformButtonTitle(source))
+                        .font(.subheadline)
+                        .fontWeight(selected ? .semibold : .regular)
+                        .foregroundStyle(selected ? Color.white : Color.primary)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 8)
+                        .background(
+                            Capsule().fill(
+                                selected
+                                    ? Color.accentColor
+                                    : Color.secondary.opacity(0.15)
+                            )
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer()
+        }
+        .padding(.horizontal)
+        .padding(.top, 12)
+        .padding(.bottom, 4)
+    }
+
+    private func platformButtonTitle(_ source: MusicSource) -> String {
+        switch source {
+        case .netease: return "网易云"
+        case .qq: return "QQ音乐"
+        case .kugou: return "酷狗"
+        }
+    }
+
+    private var selectedGroup: PlatformGroup? {
+        groups.first { $0.source == selectedSource }
+    }
+
     private var sheetContent: some View {
+        VStack(spacing: 0) {
+            platformPicker
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     if viewModel.recommendationsService.isLoading,
@@ -889,31 +939,18 @@ struct RecommendationsSheetView: View {
                         ProgressView("加载推荐…")
                             .frame(maxWidth: .infinity, alignment: .center)
                             .padding(.top, 40)
-                    }
-                    if dailySection != nil || playlistSection != nil {
-                        if horizontalSizeClass == .regular {
-                            // 宽屏：两栏并排（与安卓截图同构）。
-                            HStack(alignment: .top, spacing: 16) {
-                                ForEach(groups, id: \.source) { group in
-                                    groupColumn(group)
-                                        .frame(maxWidth: .infinity)
-                                }
-                            }
+                    } else if let group = selectedGroup {
+                        if group.dailySongs.isEmpty,
+                           group.playlistItems.isEmpty,
+                           group.dailyPlaceholder == nil,
+                           group.playlistPlaceholder == nil {
+                            Text("暂时没有\(group.source.displayName)推荐内容")
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.top, 40)
                         } else {
-                            // 窄屏：上下堆叠，平台顺序不变。
-                            VStack(alignment: .leading, spacing: 28) {
-                                ForEach(groups, id: \.source) { group in
-                                    groupColumn(group)
-                                }
-                            }
+                            groupColumn(group)
                         }
-                    }
-                    if dailySection == nil, playlistSection == nil,
-                       !viewModel.recommendationsService.isLoading {
-                        Text("暂时没有推荐内容")
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.top, 40)
                     }
 
                     if let notice = viewModel.playlistNotice {
@@ -924,6 +961,7 @@ struct RecommendationsSheetView: View {
                 }
                 .padding()
             }
+        }
             .navigationTitle("推荐")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -949,12 +987,10 @@ struct RecommendationsSheetView: View {
             }
     }
 
-    /// 一个平台栏：平台名 → 每日推荐（预览 4）→ 推荐歌单（预览 4）。
+    /// v136：选中平台页——每日推荐（预览 4）→ 推荐歌单（预览 4）。
+    /// 平台名由顶部胶囊按钮指示，页内不再重复大标题。
     private func groupColumn(_ group: PlatformGroup) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(group.source.displayName)
-                .font(.title3)
-                .fontWeight(.bold)
             VStack(alignment: .leading, spacing: 10) {
                 areaHeader("每日推荐", showAll: !group.dailySongs.isEmpty) {
                     sheetRoute = .songs(PlaylistRoute(

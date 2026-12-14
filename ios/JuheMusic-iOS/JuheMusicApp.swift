@@ -3,7 +3,7 @@ import SwiftUI
 /// iOS 版标签唯一来源（设置页版本号行与 launch
 /// 探针共读，防 v133 写死 launch v133 漂移）。
 enum AppVersion {
-    static let label = "v135"
+    static let label = "v136"
 }
 
 /// App 入口。
