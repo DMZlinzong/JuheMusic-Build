@@ -3,7 +3,7 @@ import SwiftUI
 /// iOS 版标签唯一来源（设置页版本号行与 launch
 /// 探针共读，防 v133 写死 launch v133 漂移）。
 enum AppVersion {
-    static let label = "v137"
+    static let label = "v138"
 }
 
 /// App 入口。
@@ -120,7 +120,13 @@ struct ContentView: View {
     @State private var selectedTab = 0
 
     var body: some View {
-        VStack(spacing: 0) {
+        // v138：背景全页面应用（用户 12-15 定版）——
+        // 根层垫自定义背景，三标签页+迷你卡+标签栏
+        // 全在同一张图上；浮窗/播放页等独立呈示层
+        // 各自再挂 CustomBackgroundView（同图同效果）。
+        ZStack {
+            CustomBackgroundView()
+            VStack(spacing: 0) {
             ZStack {
                 HomeView(isActiveTab: selectedTab == 0)
                     .opacity(selectedTab == 0 ? 1 : 0)
@@ -170,6 +176,7 @@ struct ContentView: View {
         }
         .animation(.easeInOut(duration: 0.25),
                    value: appNotice.text)
+        }
     }
 
     /// v15：自定义 tab 行浮成系统同款玻璃胶囊（与系统悬浮导航栏同形），贴底可点。

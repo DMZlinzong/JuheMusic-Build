@@ -11,16 +11,7 @@ struct MiniPlayerBar: View {
             // v16：外层 Button 包内层播放/暂停 Button 是 SwiftUI 未定义结构
             //（内层不一定响应），改成整行 onTapGesture 开播放器 + 内层独立 Button。
             HStack(spacing: 10) {
-                AsyncImage(url: song.coverURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().scaledToFill()
-                    default:
-                        Color.secondary.opacity(0.2)
-                    }
-                }
-                .frame(width: 40, height: 40)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+                SongCoverView(song: song, size: 40, cornerRadius: 6)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(song.title)
@@ -208,10 +199,18 @@ struct PlayerView: View {
     /// 封面虚化染色背景：封面图放大虚化 + 暖暗打底 + 黑色渐变压暗，
     /// 无封面时退到暖灰棕纯色（与参考图的整体色调一致）。
     /// v35：尺寸由调用方按视口定框并 clipped，本视图不再自报尺寸。
+    @ObservedObject private var backgroundStore = BackgroundStore.shared
+
     private var backgroundView: some View {
         ZStack {
+            // v138：背景全页面应用——设了自定义背景时
+            // 播放页同图同效果（罩子保白字可读），
+            // 未设回封面虚化染色原样。
+            if backgroundStore.image != nil {
+                CustomBackgroundView()
+            } else {
             Color(red: 0.23, green: 0.19, blue: 0.17)
-            if let coverURL = playback.currentSong?.coverURL {
+            if let coverURL = playback.currentSong?.resolvedCoverURL {
                 AsyncImage(url: coverURL) { phase in
                     if let image = phase.image {
                         image
@@ -227,6 +226,7 @@ struct PlayerView: View {
                 colors: [Color.black.opacity(0.28), Color.black.opacity(0.52)],
                 startPoint: .top, endPoint: .bottom
             )
+            }
         }
     }
 

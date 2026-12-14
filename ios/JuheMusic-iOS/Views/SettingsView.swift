@@ -27,7 +27,9 @@ struct SettingsView: View {
     /// 同口径：位置/大小/模糊/罩子浓度全由用户调、可恢复
     /// 默认；首页与推荐浮窗同图同效果；文字随背景明暗变色）。
     @ObservedObject private var backgroundStore = BackgroundStore.shared
-    @State private var backgroundPickerItem: PhotosPickerItem?
+    /// v138：背景设置独立浮窗开关（用户 12-15 定版：
+    /// 不在设置页里摊五滑杆，点入口开浮窗带预览调）。
+    @State private var showBackgroundSheet = false
 
     var body: some View {
         NavigationStack {
@@ -48,9 +50,13 @@ struct SettingsView: View {
                             updateKugouProbes()
                         }
                     }
+                    .themedRowBackground()
+                    .adaptiveBackgroundText()
                     Text("iOS 版独立计数，从 v1 开始；与安卓手机版的 v6、车机版的 v12 各数各的。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .themedRowBackground()
+                        .adaptiveBackgroundText()
                 }
 
                 Section("音乐账号") {
@@ -93,6 +99,8 @@ struct SettingsView: View {
                                 .buttonStyle(.borderless)
                             }
                         }
+                        .themedRowBackground()
+                        .adaptiveBackgroundText()
                     }
                     // v135：调试探针默认隐藏，点版本号行
                     // 唤出（探针落盘照常）。
@@ -114,51 +122,34 @@ struct SettingsView: View {
                             ? "kg-login 暂无记录" : kugouLoginProbeText)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .themedRowBackground()
+                            .adaptiveBackgroundText()
                     }
                 }
 
-                // v137：背景图设置。滑杆真值表：
-                // | 状态 | 显示 |
-                // | 未选图 | 只显「选择背景图」+ 说明 |
-                // | 已选图 | 更换/五滑杆/恢复默认全显，调参即时生效 |
-                // | 恢复默认 | 删图+参数回默认，首页/浮窗回系统底色 |
+                // v138：背景图只留一行入口，点开独立
+                // 浮窗（预览示意图+选图+五滑杆+恢复默认），
+                // 不再在设置页里摊开显示。
                 Section("背景图") {
-                    PhotosPicker(
-                        selection: $backgroundPickerItem,
-                        matching: .images
-                    ) {
-                        Text(backgroundStore.image == nil
-                            ? "选择背景图" : "更换背景图")
-                    }
-                    if backgroundStore.image == nil {
-                        Text("选一张图作首页与推荐页背景，位置、大小、模糊、罩子浓度都可调，文字会随背景明暗自动变色。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        backgroundSlider(
-                            "横向位置",
-                            value: $backgroundStore.offsetX,
-                            range: -200...200)
-                        backgroundSlider(
-                            "纵向位置",
-                            value: $backgroundStore.offsetY,
-                            range: -200...200)
-                        backgroundSlider(
-                            "大小",
-                            value: $backgroundStore.scale,
-                            range: 1...3)
-                        backgroundSlider(
-                            "模糊",
-                            value: $backgroundStore.blur,
-                            range: 0...30)
-                        backgroundSlider(
-                            "罩子浓度",
-                            value: $backgroundStore.overlay,
-                            range: 0...0.9)
-                        Button("恢复默认背景", role: .destructive) {
-                            backgroundStore.reset()
+                    Button {
+                        showBackgroundSheet = true
+                    } label: {
+                        HStack {
+                            Text("背景图")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text(backgroundStore.image == nil
+                                ? "未设置" : "已设置")
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .themedRowBackground()
+                    .adaptiveBackgroundText()
                 }
 
                 Section("播放缓存") {
@@ -168,28 +159,28 @@ struct SettingsView: View {
                         Text(cacheSizeText)
                             .foregroundStyle(.secondary)
                     }
+                    .themedRowBackground()
+                    .adaptiveBackgroundText()
                     Button("清除播放缓存") {
                         clearCache()
                     }
+                    .themedRowBackground()
                     if cacheCleared {
                         Text("已清除")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .themedRowBackground()
+                            .adaptiveBackgroundText()
                     }
                 }
 
             }
             .navigationTitle("设置")
-            .onChange(of: backgroundPickerItem) { item in
-                guard let item else { return }
-                Task {
-                    if let data = try? await item
-                        .loadTransferable(type: Data.self) {
-                        backgroundStore.setImage(data: data)
-                    }
-                    backgroundPickerItem = nil
-                }
-            }
+            // v138：背景全页面应用——设置页同背景，
+            // List 自带底色隐藏、行底半透明（见
+            // themedRowBackground），文字随背景变色。
+            .scrollContentBackground(.hidden)
+            .background { CustomBackgroundView() }
             .task {
                 updateCacheSize()
                 updateKugouProbes()
@@ -231,6 +222,9 @@ struct SettingsView: View {
                     pendingLogout = nil
                 }
             }
+            .sheet(isPresented: $showBackgroundSheet) {
+                BackgroundSettingsSheet()
+            }
             .sheet(isPresented: $showLoginSheet, onDismiss: {
                 loginService.cancel()
                 updateKugouProbes()
@@ -238,18 +232,6 @@ struct SettingsView: View {
                 QRLoginView(loginService: loginService)
                     .onAppear { loginService.startLogin(source: loginSource) }
             }
-        }
-    }
-
-    private func backgroundSlider(
-        _ title: String,
-        value: Binding<Double>,
-        range: ClosedRange<Double>
-    ) -> some View {
-        HStack {
-            Text(title)
-                .frame(width: 72, alignment: .leading)
-            Slider(value: value, in: range)
         }
     }
 
@@ -452,6 +434,16 @@ final class BackgroundStore: ObservableObject {
         let raw = Double(luminanceGrid[row * gridSize + col])
         return raw * (1 - overlay)
     }
+
+    /// v138：预览示意图示例文字的明暗档——按图中心
+    /// 亮度乘罩子衰减判定（与 AdaptiveBackgroundText
+    /// 同阈值），无图回 nil（系统默认色）。
+    var previewTextScheme: ColorScheme? {
+        guard image != nil, !luminanceGrid.isEmpty else { return nil }
+        let center = luminanceGrid[(gridSize / 2) * gridSize + gridSize / 2]
+        let luminance = Double(center) * (1 - overlay)
+        return luminance < 0.55 ? .dark : .light
+    }
 }
 
 /// v137：自定义背景视图——首页与推荐浮窗共用同一
@@ -459,6 +451,10 @@ final class BackgroundStore: ObservableObject {
 /// 回系统底色，界面与此前一致。
 struct CustomBackgroundView: View {
     @ObservedObject private var store = BackgroundStore.shared
+    /// v138：预览示意图缩放比（预览框宽/屏宽）——
+    /// 偏移与模糊按此比例缩，预览里看到的位置与
+    /// 全屏一致；全屏使用恒为 1。
+    var previewScale: Double = 1
 
     var body: some View {
         GeometryReader { geo in
@@ -472,8 +468,9 @@ struct CustomBackgroundView: View {
                         // 模糊会透边：按模糊量额外放大盖边，
                         // 采样变换链同步此系数。
                         .scaleEffect(store.scale * (1 + store.blur * 0.01))
-                        .offset(x: store.offsetX, y: store.offsetY)
-                        .blur(radius: store.blur)
+                        .offset(x: store.offsetX * previewScale,
+                                y: store.offsetY * previewScale)
+                        .blur(radius: store.blur * previewScale)
                     Color.black.opacity(store.overlay)
                 }
                 .clipped()
@@ -544,5 +541,159 @@ extension View {
     /// v137：挂在行/卡片/标题上，文字随脚下背景明暗变色。
     func adaptiveBackgroundText() -> some View {
         modifier(AdaptiveBackgroundText())
+    }
+}
+
+
+/// v138：背景设置独立浮窗（用户 12-15 定版）——顶部
+/// 实时预览示意图（手机框比例，背景按当前位置/大小/
+/// 模糊/罩子渲染，叠示例标题与歌曲行看文字变色），
+/// 下方选图+五滑杆+恢复默认，调参预览即时跟随。
+/// 真值表：
+/// | 状态 | 预览 | 控件 |
+/// | 未选图 | 系统底色+示例字 | 只显选图+说明 |
+/// | 已选图 | 图+罩子+示例字变色 | 更换/五滑杆/恢复默认 |
+/// | 恢复默认 | 回系统底色 | 回未选图态 |
+struct BackgroundSettingsSheet: View {
+    @ObservedObject private var store = BackgroundStore.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var pickerItem: PhotosPickerItem?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 20) {
+                    preview
+                    if store.image == nil {
+                        Text("选一张图作全 App 背景，位置、大小、模糊、罩子浓度都可调，文字会随背景明暗自动变色。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    PhotosPicker(
+                        selection: $pickerItem,
+                        matching: .images
+                    ) {
+                        Text(store.image == nil
+                            ? "选择背景图" : "更换背景图")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(Color.secondary.opacity(0.15))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    if store.image != nil {
+                        slider("横向位置", value: $store.offsetX,
+                               range: -200...200)
+                        slider("纵向位置", value: $store.offsetY,
+                               range: -200...200)
+                        slider("大小", value: $store.scale,
+                               range: 1...3)
+                        slider("模糊", value: $store.blur,
+                               range: 0...30)
+                        slider("罩子浓度", value: $store.overlay,
+                               range: 0...0.9)
+                        Button("恢复默认背景", role: .destructive) {
+                            store.reset()
+                        }
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle("背景图")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .onChange(of: pickerItem) { item in
+                guard let item else { return }
+                Task {
+                    if let data = try? await item
+                        .loadTransferable(type: Data.self) {
+                        store.setImage(data: data)
+                    }
+                    pickerItem = nil
+                }
+            }
+        }
+    }
+
+    /// 手机框比例预览：宽 220、高按 19.5:9；背景偏移/
+    /// 模糊按框宽与屏宽比缩放，所见即全屏位置。
+    private var preview: some View {
+        let width: CGFloat = 220
+        let height = width * 19.5 / 9
+        let ratio = Double(width / UIScreen.main.bounds.width)
+        return ZStack {
+            CustomBackgroundView(previewScale: ratio)
+                .frame(width: width, height: height)
+            VStack(alignment: .leading, spacing: 14) {
+                Text("聚合音乐")
+                    .font(.title3)
+                    .fontWeight(.bold)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("示例歌曲")
+                        .font(.subheadline)
+                    Text("示例歌手 · QQ音乐")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("另一首歌")
+                        .font(.subheadline)
+                    Text("另一位歌手 · 酷狗音乐")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            .environment(
+                \.colorScheme,
+                store.previewTextScheme ?? .dark)
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: 28))
+        .overlay {
+            RoundedRectangle(cornerRadius: 28)
+                .stroke(Color.secondary.opacity(0.4), lineWidth: 1)
+        }
+    }
+
+    private func slider(
+        _ title: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>
+    ) -> some View {
+        HStack {
+            Text(title)
+                .frame(width: 72, alignment: .leading)
+            Slider(value: value, in: range)
+        }
+    }
+}
+
+/// v138：List 行底随背景——有自定义背景时行底半透明
+/// 不遮图（安卓口径：卡片全/半透明），无图回系统
+/// 默认行底。挂在 List 的每一行上。
+struct ThemedRowBackground: ViewModifier {
+    @ObservedObject private var store = BackgroundStore.shared
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if store.image == nil {
+            content
+        } else {
+            content.listRowBackground(
+                Color.secondary.opacity(0.12))
+        }
+    }
+}
+
+extension View {
+    func themedRowBackground() -> some View {
+        modifier(ThemedRowBackground())
     }
 }

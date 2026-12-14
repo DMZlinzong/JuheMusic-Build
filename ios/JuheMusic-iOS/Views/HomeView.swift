@@ -1127,6 +1127,8 @@ private struct PlaylistCardsPageView: View {
         }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
+        // v138：背景全页面应用——歌单卡列表页同背景。
+        .background { CustomBackgroundView() }
         .navDestination(item: $route) { route in
             PlaylistDetailView(title: route.title, songs: route.songs)
         }
@@ -1201,16 +1203,7 @@ struct PlaylistDetailView: View {
                             Task { await playback.playQueue(songs, startingAt: pair.offset) }
                         } label: {
                         HStack(spacing: 12) {
-                            AsyncImage(url: song.coverURL) { phase in
-                                switch phase {
-                                case .success(let image):
-                                    image.resizable().scaledToFill()
-                                default:
-                                    Color.secondary.opacity(0.2)
-                                }
-                            }
-                            .frame(width: 52, height: 52)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            SongCoverView(song: song, size: 52, cornerRadius: 8)
 
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(song.title)
@@ -1235,13 +1228,17 @@ struct PlaylistDetailView: View {
                     .listRowBackground(
                         highlightedIndex == pair.offset
                             ? Color.accentColor.opacity(0.22)
-                            : Color.clear
+                            : Color.secondary.opacity(0.12)
                     )
+                    .adaptiveBackgroundText()
                     }
                 }
                 .listStyle(.plain)
+                .scrollContentBackground(.hidden)
             }
         }
+        // v138：背景全页面应用——歌单页同背景。
+        .background { CustomBackgroundView() }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -1281,6 +1278,7 @@ struct PlaylistDetailView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+        .adaptiveBackgroundText()
     }
 
     private func locateCurrent(proxy: ScrollViewProxy) {
@@ -1406,6 +1404,35 @@ struct RecommendationChip: View {
     }
 }
 
+/// v138：统一歌曲封面（行/播放卡共用）。加载走
+/// song.resolvedCoverURL（http 升 https 防 ATS 挡，
+/// 12-15 真机封面全空根因之一）；占位改不透明灰底
+/// + 音符图标，旧半透明占位在自定义背景上几乎
+/// 全透明、看着像封面没加载。
+struct SongCoverView: View {
+    var song: Song
+    var size: CGFloat
+    var cornerRadius: CGFloat
+
+    var body: some View {
+        AsyncImage(url: song.resolvedCoverURL) { phase in
+            switch phase {
+            case .success(let image):
+                image.resizable().scaledToFill()
+            default:
+                ZStack {
+                    Color.secondary.opacity(0.35)
+                    Image(systemName: "music.note")
+                        .font(.system(size: size * 0.4))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+    }
+}
+
 /// 歌曲行（搜索结果 / 队列共用）。
 struct SongRow: View {
     var song: Song
@@ -1415,16 +1442,7 @@ struct SongRow: View {
     var body: some View {
         Button(action: onTap) {
             HStack(spacing: 12) {
-                AsyncImage(url: song.coverURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().scaledToFill()
-                    default:
-                        Color.secondary.opacity(0.2)
-                    }
-                }
-                .frame(width: 48, height: 48)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                SongCoverView(song: song, size: 48, cornerRadius: 8)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(song.title)
@@ -1469,16 +1487,7 @@ struct SearchSongRow: View {
     var body: some View {
         Button(action: onTap) {
             HStack(spacing: 12) {
-                AsyncImage(url: song.coverURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().scaledToFill()
-                    default:
-                        Color.secondary.opacity(0.2)
-                    }
-                }
-                .frame(width: 48, height: 48)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                SongCoverView(song: song, size: 48, cornerRadius: 8)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(song.title)
@@ -1524,16 +1533,7 @@ struct SearchSongColumnRow: View {
     var body: some View {
         Button(action: onTap) {
             HStack(alignment: .top, spacing: 6) {
-                AsyncImage(url: song.coverURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().scaledToFill()
-                    default:
-                        Color.secondary.opacity(0.2)
-                    }
-                }
-                .frame(width: 34, height: 34)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+                SongCoverView(song: song, size: 34, cornerRadius: 6)
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(song.title)
@@ -1582,16 +1582,7 @@ struct FavoriteSongRow: View {
     var body: some View {
         Button(action: onTap) {
             HStack(spacing: 12) {
-                AsyncImage(url: song.coverURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().scaledToFill()
-                    default:
-                        Color.secondary.opacity(0.2)
-                    }
-                }
-                .frame(width: 48, height: 48)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                SongCoverView(song: song, size: 48, cornerRadius: 8)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(song.title)
@@ -1670,16 +1661,7 @@ struct NeteaseCloudView: View {
                             }
                         } label: {
                             HStack(spacing: 12) {
-                                AsyncImage(url: song.coverURL) { phase in
-                                    switch phase {
-                                    case .success(let image):
-                                        image.resizable().scaledToFill()
-                                    default:
-                                        Color.secondary.opacity(0.2)
-                                    }
-                                }
-                                .frame(width: 48, height: 48)
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                SongCoverView(song: song, size: 48, cornerRadius: 8)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(song.title)
                                         .font(.subheadline)
@@ -1702,6 +1684,8 @@ struct NeteaseCloudView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .themedRowBackground()
+                        .adaptiveBackgroundText()
                     }
                     if let failure = cloudStore.failure {
                         Text(failure)
@@ -1710,9 +1694,12 @@ struct NeteaseCloudView: View {
                     }
                 }
                 .listStyle(.plain)
+                .scrollContentBackground(.hidden)
                 .refreshable { await reload() }
             }
         }
+        // v138：背景全页面应用——云盘页同背景。
+        .background { CustomBackgroundView() }
         .navigationTitle("网易云盘")
         .navigationBarTitleDisplayMode(.inline)
         .task {

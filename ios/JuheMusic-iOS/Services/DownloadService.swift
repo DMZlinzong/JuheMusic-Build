@@ -168,7 +168,7 @@ final class DownloadService: ObservableObject {
         // 封面：与音频同名，扩展名按内容定（默认 jpg）。
         if selection.cover {
             do {
-                guard let coverURL = song.coverURL else {
+                guard let coverURL = song.resolvedCoverURL else {
                     throw DownloadError.fileWriteFailed("这首歌没有封面地址")
                 }
                 let destination = Self.downloadsDirectory

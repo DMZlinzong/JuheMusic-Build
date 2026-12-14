@@ -1994,7 +1994,7 @@ final class KugouClient {
             album: albumName.isEmpty ? nil : albumName,
             source: .kugou,
             duration: TimeInterval(KugouJSON.num(item, "Duration")),
-            coverURL: cover.isEmpty ? nil : URL(string: cover)
+            coverURL: Song.normalizedCoverURL(cover) // v138：酷狗 img 多为 http，升 https 防 ATS 挡
         )
         song.kugouAlbumID = albumID.isEmpty ? nil : albumID
         song.kugouAlbumAudioID = albumAudioID.isEmpty ? nil : albumAudioID

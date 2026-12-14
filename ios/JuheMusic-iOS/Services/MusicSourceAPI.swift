@@ -6973,16 +6973,48 @@ private extension Song {
             ?? (dict["duration"] as? TimeInterval).map { $0 / 1000 }
             ?? (dict["dt"] as? TimeInterval).map { $0 / 1000 }
             ?? 0
+        // v138：封面解析加宽（真机实证收藏行封面全空）。
+        // 旧口径只认顶层 cover/albumpic/albummid 与
+        // al.picUrl：QQ 收藏 DissInfo 条目的专辑在嵌套
+        // album{mid,name} 里、顶层无 albummid → coverURL
+        // 恒 nil；网易部分条目 picUrl 在 album 嵌套里。
+        // 现按容器链（track/song/songInfo/顶层）逐层找
+        // 直链键与专辑嵌套，http 直链统一升 https
+        // （ATS 挡明文，见 Song.resolvedCoverURL）。
         var coverURL: URL?
-        if let value = dict["cover"] as? String { coverURL = URL(string: value) }
-        else if let value = dict["albumpic"] as? String { coverURL = URL(string: value) }
-        else if let value = dict["albummid"] as? String, !value.isEmpty {
-            // v21：QQ 歌曲（含 DissInfo 歌单条目）封面按 albummid 拼 y.qq.com
-            // 图片地址（安卓同款 T002R300x300M000 前缀）。
-            coverURL = URL(string: "https://y.qq.com/music/photo_new/T002R300x300M000\(value).jpg")
-        }
-        else if let value = (dict["al"] as? [String: Any])?["picUrl"] as? String {
-            coverURL = URL(string: value)
+        coverSearch: for container in containers {
+            for key in ["cover", "albumpic", "picUrl", "pic_url", "imgurl"] {
+                if let value = container[key] as? String,
+                   let url = Song.normalizedCoverURL(value) {
+                    coverURL = url
+                    break coverSearch
+                }
+            }
+            for albumKey in ["album", "al", "albuminfo"] {
+                guard let albumDict = container[albumKey] as? [String: Any]
+                else { continue }
+                for key in ["picUrl", "cover", "albumpic", "imgurl"] {
+                    if let value = albumDict[key] as? String,
+                       let url = Song.normalizedCoverURL(value) {
+                        coverURL = url
+                        break coverSearch
+                    }
+                }
+                // QQ 专辑 mid 拼 y.qq.com 图（安卓同款
+                // T002R300x300M000 前缀）。
+                for key in ["mid", "albummid", "albumMid", "album_mid"] {
+                    if let value = albumDict[key] as? String, !value.isEmpty {
+                        coverURL = URL(string: "https://y.qq.com/music/photo_new/T002R300x300M000\(value).jpg")
+                        break coverSearch
+                    }
+                }
+            }
+            for key in ["albummid", "albumMid", "album_mid"] {
+                if let value = container[key] as? String, !value.isEmpty {
+                    coverURL = URL(string: "https://y.qq.com/music/photo_new/T002R300x300M000\(value).jpg")
+                    break coverSearch
+                }
+            }
         }
 
         // QQ 的 mediaMid（取播放地址的文件名用；网易没有）。

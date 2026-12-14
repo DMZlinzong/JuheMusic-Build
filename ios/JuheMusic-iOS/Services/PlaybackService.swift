@@ -691,7 +691,7 @@ final class PlaybackService: NSObject, ObservableObject {
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
         ]
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        if let coverURL = song.coverURL {
+        if let coverURL = song.resolvedCoverURL {
             Task {
                 if let (data, _) = try? await URLSession.shared.data(from: coverURL),
                    let image = UIImage(data: data) {

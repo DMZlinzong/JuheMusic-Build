@@ -28,19 +28,29 @@ struct DownloadsView: View {
                     Text("下载保存在“文件”App → 聚合音乐 → JuheMusic 文件夹中，音频、封面、歌词与音频同名。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .themedRowBackground()
+                        .adaptiveBackgroundText()
                 }
                 Section("已下载") {
                     if files.isEmpty {
                         Text("还没有下载的文件")
                             .foregroundStyle(.secondary)
+                            .themedRowBackground()
+                            .adaptiveBackgroundText()
                     } else {
                         ForEach(files) { file in
                             row(for: file)
+                                .themedRowBackground()
+                                .adaptiveBackgroundText()
                         }
                     }
                 }
             }
             .navigationTitle("下载")
+            // v138：背景全页面应用——下载页同背景，
+            // List 底隐藏、行底半透明、文字变色。
+            .scrollContentBackground(.hidden)
+            .background { CustomBackgroundView() }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(role: .destructive) {

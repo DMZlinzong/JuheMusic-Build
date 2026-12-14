@@ -15,6 +15,8 @@ struct QueueView: View {
                     if playback.queue.isEmpty {
                         Text("播放队列是空的")
                             .foregroundStyle(.secondary)
+                            .themedRowBackground()
+                            .adaptiveBackgroundText()
                     } else {
                         ForEach(Array(playback.queue.enumerated()), id: \.element.id) { item in
                             let index = item.offset
@@ -48,12 +50,16 @@ struct QueueView: View {
                             .listRowBackground(
                                 highlightedIndex == index
                                     ? Color.accentColor.opacity(0.22)
-                                    : Color.clear
+                                    : Color.secondary.opacity(0.12)
                             )
+                            .adaptiveBackgroundText()
                         }
                     }
                 }
                 .navigationTitle("播放队列")
+                // v138：背景全页面应用——队列浮窗同背景。
+                .scrollContentBackground(.hidden)
+                .background { CustomBackgroundView() }
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {

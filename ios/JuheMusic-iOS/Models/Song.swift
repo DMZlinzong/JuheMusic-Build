@@ -60,6 +60,32 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
     /// 时长（秒）。未知时为 0。
     var duration: TimeInterval
     var coverURL: URL?
+
+    /// v138：封面实际加载地址。真机实证（12-15 00:20
+    /// 截图）三家封面全不加载：网易 picUrl / QQ
+    /// albumpic / 酷狗 img 上游多回 http:// 明文地址，
+    /// ATS 只放行了 login.user.kugou.com 一域，AsyncImage
+    /// 被系统静默挡下、只剩半透明占位。加载前统一把
+    /// http 升 https（图床均支持 https），不扩大 ATS
+    /// 例外；旧快照里已存的 http 地址也靠这里救回。
+    var resolvedCoverURL: URL? {
+        Self.normalizedCoverURL(coverURL)
+    }
+
+    static func normalizedCoverURL(_ url: URL?) -> URL? {
+        guard let url else { return nil }
+        guard url.scheme?.lowercased() == "http" else { return url }
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        components?.scheme = "https"
+        return components?.url ?? url
+    }
+
+    static func normalizedCoverURL(_ string: String?) -> URL? {
+        guard let string else { return nil }
+        let trimmed = string.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return nil }
+        return normalizedCoverURL(URL(string: trimmed))
+    }
     var isVideo: Bool = false
     var isLocal: Bool = false
     /// QQ 的 mediaMid（搜索结果里的 `media_mid` / `strMediaMid`）。
