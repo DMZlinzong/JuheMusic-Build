@@ -176,7 +176,8 @@ protocol MusicSourceAPI {
     /// v23（工作流 D）：拉一个推荐歌单的全部歌曲（点开推荐歌单时用）。
 
     func playlistSongs(
-        ref: PlaylistRef, qqSession: MusicSession?, neteaseSession: MusicSession?
+        ref: PlaylistRef, qqSession: MusicSession?,
+        neteaseSession: MusicSession?, kugouSession: MusicSession?
         ) async -> [Song]
     /// v35（ITEM I）：收藏 / 取消收藏真写接口——三平台各自调平台
     /// 的收藏写端点并按回执判成败，失败抛错（调用方回滚 + 提示），
@@ -1708,6 +1709,7 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     private enum HomeSlotID: Hashable {
         case qqDaily, neDaily, qqPlaylists, nePlaylists
         case neLibrary, cloud, qqLiked, kgLiked
+        case kgDaily, kgPlaylists
     }
 
     private enum HomeSlotValue {
@@ -1736,6 +1738,8 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         var cloud: [Song]?
         var qqLiked: [Song]?
         var kgLiked: [Song]?
+        var kgDaily: [Song]?
+        var kgPlaylists: [RecommendationItem]?
     }
 
     /// v36（ITEM P2）：槽内取数 + 失败自动重试一次。只重试网络类
@@ -1920,6 +1924,31 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                         id: .kgLiked, value: .songs(r.value),
                         diagnostic: "酷狗 " + r.diagnostic, failed: r.failed)
                 }
+                // v134：酷狗推荐两槽（每日推荐/推荐歌单），
+                // 与网易/QQ 同级并发；失败不占位不报错，
+                // 组装时无内容不建板块（视图层判定）。
+                group.addTask {
+                    let r = await Self.homeAttempt(
+                        { let x = await self.kugouDailySongs(session: kugouSession)
+                          return (x.songs, x.diagnostic) },
+                        isFailed: { songs, diag in
+                            songs.isEmpty && !diag.contains("成功") }
+                    )
+                    return HomeSlotResult(
+                        id: .kgDaily, value: .songs(r.value),
+                        diagnostic: "酷狗 " + r.diagnostic, failed: r.failed)
+                }
+                group.addTask {
+                    let r = await Self.homeAttempt(
+                        { let x = await self.kugouRecommendedPlaylists(session: kugouSession)
+                          return (x.items, x.diagnostic) },
+                        isFailed: { items, diag in
+                            items.isEmpty && !diag.contains("成功") }
+                    )
+                    return HomeSlotResult(
+                        id: .kgPlaylists, value: .items(r.value),
+                        diagnostic: "酷狗 " + r.diagnostic, failed: r.failed)
+                }
             }
             // v57：收藏先行——喜欢相关槽（qqLiked / neLibrary +
             // cloud / kgLiked）齐了就先组装收藏分区回调一次，
@@ -2017,6 +2046,30 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         // v57：云盘 + 三喜欢槽组装走 assembleLikedSection（与
         // 先行回调共用同一份实现）；诊断追加序与旧版一致（云盘
 
+        var kgDailyList: [Song] = []
+        if kugouSession != nil, let r = results[.kgDaily],
+           case .songs(let songs) = r.value {
+            if r.failed, let good = homeLastGood.kgDaily {
+                kgDailyList = good
+                diagnostics.append(r.diagnostic + "（已保留上次数据）")
+            } else {
+                kgDailyList = songs
+                if !r.failed { homeLastGood.kgDaily = songs }
+                diagnostics.append(r.diagnostic)
+            }
+        }
+        var kgPlaylistList: [RecommendationItem] = []
+        if kugouSession != nil, let r = results[.kgPlaylists],
+           case .items(let items) = r.value {
+            if r.failed, let good = homeLastGood.kgPlaylists {
+                kgPlaylistList = good
+                diagnostics.append(r.diagnostic + "（已保留上次数据）")
+            } else {
+                kgPlaylistList = items
+                if !r.failed { homeLastGood.kgPlaylists = items }
+                diagnostics.append(r.diagnostic)
+            }
+        }
         let likedAssembled = assembleLikedSection(
             results: results, qqSession: qqSession,
             neteaseSession: neteaseSession,
@@ -2040,6 +2093,14 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             }
         } else {
             dailyItems.append(Self.loginPlaceholder(source: .netease, area: "每日推荐"))
+        }
+
+        // v134：酷狗每日推荐并入（顺序网易/QQ 后；
+        // 未登录/失败不占位，视图层无内容不建板块）。
+        if kugouSession != nil {
+            dailyItems += kgDailyList.map {
+                RecommendationItem(title: $0.title, subtitle: $0.artist, song: $0, keyword: nil)
+            }
         }
 
         // 推荐歌单
@@ -2072,6 +2133,10 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 song: nil, keyword: nil, playlist: nil,
                 isPlaceholder: true, sourceTag: MusicSource.netease.displayName
             ))
+        }
+
+        if kugouSession != nil {
+            playlistItems += kgPlaylistList
         }
 
         // v28（用户 11-29 11:33）：首页分区只剩三区——每日推荐 /
@@ -2897,6 +2962,46 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 总数——认领错单是设计点名风险，截图可核）与粘性写
     /// 探针。半登录（会话在、无 token）：不发请求、如实报
     /// 「收藏同步需完整登录」，不写成功状态、不假成功。
+    /// v134：酷狗每日推荐包装（诊断口径同网易/QQ）。
+    private func kugouDailySongs(
+        session: MusicSession
+    ) async -> (songs: [Song], diagnostic: String) {
+        do {
+            let songs = try await KugouClient.shared
+                .dailyRecommendSongs(session: session)
+            return (songs, songs.isEmpty
+                ? "每日推荐失败：接口回空"
+                : "每日推荐成功：\(songs.count) 首")
+        } catch {
+            return ([], "每日推荐失败："
+                + String(error.localizedDescription.prefix(60)))
+        }
+    }
+
+    /// v134：酷狗推荐歌单包装。
+    private func kugouRecommendedPlaylists(
+        session: MusicSession
+    ) async -> (items: [RecommendationItem], diagnostic: String) {
+        do {
+            let playlists = try await KugouClient.shared
+                .recommendedPlaylists(session: session)
+            let items = playlists.map { entry in
+                RecommendationItem(
+                    title: entry.title, subtitle: entry.subtitle,
+                    song: nil, keyword: nil,
+                    playlist: PlaylistRef(
+                        source: .kugou, id: entry.id,
+                        title: entry.title))
+            }
+            return (items, items.isEmpty
+                ? "推荐歌单失败：接口回空"
+                : "推荐歌单成功：\(items.count) 个")
+        } catch {
+            return ([], "推荐歌单失败："
+                + String(error.localizedDescription.prefix(60)))
+        }
+    }
+
     private func kugouLikedSongs(
         session: MusicSession
     ) async -> (songs: [Song], diagnostic: String) {
@@ -3702,18 +3807,21 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
     /// 执行点都认 bypassResponseCache，一处绑定三路生效；与
     /// 喜欢槽同口径，歌单详情不再吃本地/远端缓存的旧响应。
     func playlistSongs(
-        ref: PlaylistRef, qqSession: MusicSession?, neteaseSession: MusicSession?
+        ref: PlaylistRef, qqSession: MusicSession?,
+        neteaseSession: MusicSession?, kugouSession: MusicSession?
         ) async -> [Song] {
         await Self.$bypassResponseCache.withValue(true) {
             await playlistSongsImpl(
                 ref: ref, qqSession: qqSession,
-                neteaseSession: neteaseSession
+                neteaseSession: neteaseSession,
+                kugouSession: kugouSession
             )
         }
     }
 
     private func playlistSongsImpl(
-        ref: PlaylistRef, qqSession: MusicSession?, neteaseSession: MusicSession?
+        ref: PlaylistRef, qqSession: MusicSession?,
+        neteaseSession: MusicSession?, kugouSession: MusicSession?
         ) async -> [Song] {
         switch ref.source {
         case .qq:
@@ -3762,9 +3870,12 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
                 id: ref.id, session: neteaseSession
             ) ?? []
         case .kugou:
-            // v83（一期）：酷狗没有 PlaylistRef 来源（推荐面
-            // 未接、用户歌单是三期），仅为穷举完整保留。
-            return []
+            // v134：酷狗推荐歌单点开——global_collection_id
+            // 拉歌（KugouClient.playlistSongs，安卓网关）。
+            guard let kugouSession else { return [] }
+            return (try? await KugouClient.shared.playlistSongs(
+                globalCollectionID: ref.id,
+                session: kugouSession)) ?? []
         }
     }
 

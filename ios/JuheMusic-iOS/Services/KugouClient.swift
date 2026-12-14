@@ -2129,8 +2129,47 @@ final class KugouClient {
                     return (Self.upgradeToHTTPS(url), level)
                 case .restricted(let message, let vip, let login):
                     lastRestricted = (message, vip, login)
+                    // v134 真值表（播放取址安卓重试）：
+                    // | H5 结局 | 安卓重试 | 期望 |
+                    // | 拿到地址 | 否 | 直接播 |
+                    // | 鉴权码 expired | 是，一次 | 成播/败记码 |
+                    // | 登录受限（非会员） | 是，一次 | 同上 |
+                    // | 会员受限 | 否 | 照旧会员提示 |
+                    // | miss/无文案 | 否 | 走移动/Web 老路 |
+                    // 背景：app token（1005）走 H5（1014）
+                    // 被拒回过期（22:12 真机：refresh ok/
+                    // kg-liked ok 同刻播放报过期），与收藏
+                    // 同病；下载同走 resolvePlayURL 一并覆盖。
+                    if login, !vip {
+                        let android = await playViaAndroid(
+                            hash: candidate.hash, song: song,
+                            auth: auth, level: candidate.level)
+                        switch android {
+                        case .url(let url, let level):
+                            return (Self.upgradeToHTTPS(url), level)
+                        case .expired(let code):
+                            sawExpiredCode = code
+                        case .restricted(let m, let v, let l):
+                            lastRestricted = (m, v, l)
+                        case .miss:
+                            break
+                        }
+                    }
                 case .expired(let code):
                     sawExpiredCode = code
+                    let android = await playViaAndroid(
+                        hash: candidate.hash, song: song,
+                        auth: auth, level: candidate.level)
+                    switch android {
+                    case .url(let url, let level):
+                        return (Self.upgradeToHTTPS(url), level)
+                    case .expired(let androidCode):
+                        sawExpiredCode = androidCode
+                    case .restricted(let m, let v, let l):
+                        lastRestricted = (m, v, l)
+                    case .miss:
+                        break
+                    }
                 case .miss:
                     break
                 }
@@ -2293,6 +2332,76 @@ final class KugouClient {
             return .url(playURL, level: level)
         }
         let errMsg = Self.firstText(json, ["error", "msg"])
+        if let kind = Self.restriction(errMsg) {
+            return .restricted(
+                message: errMsg, vip: kind.vip, login: kind.login)
+        }
+        return .miss
+    }
+
+    /// v134：安卓口径取址（KuGouMusicApi song_url.js
+    /// 原样：GET /v5/url + x-router trackercdn，安卓
+    /// 默认参数 appid 1005/clientver 20489 被 dataMap
+    /// clientver=11430 覆盖，key=signKey(hash,mid,
+    /// userid,1005)，安卓签名；page_id/ppage_id 标准版
+    /// 常量）。只在 H5 鉴权失败时同路重试一次。
+    private func playViaAndroid(
+        hash: String, song: Song, auth: KugouAuth, level: String
+    ) async -> PlayOutcome {
+        let fileHash = hash.lowercased()
+        var params = Self.androidDefaultParams(
+            dfid: auth.dfid, mid: auth.mid,
+            token: auth.token, userid: auth.userid)
+        for (key, value) in [
+            "album_id": song.kugouAlbumID ?? "0",
+            "area_code": "1",
+            "hash": fileHash,
+            "ssa_flag": "is_fromtrack",
+            "version": "11430",
+            "page_id": "151369488",
+            "quality": Self.qualityParam(for: level),
+            "album_audio_id": song.kugouAlbumAudioID ?? "0",
+            "behavior": "play",
+            "pid": "2",
+            "cmd": "26",
+            "pidversion": "3001",
+            "IsFreePart": "0",
+            "ppage_id": "463467626,350369493,788954147",
+            "cdnBackup": "1",
+            "module": "",
+            "clientver": "11430",
+        ] { params[key] = value }
+        params["key"] = Self.signKey(
+            hash: fileHash, mid: auth.mid, userid: auth.userid,
+            appid: Self.androidAppID)
+        params["signature"] = Self.androidSignature(params, body: "")
+        guard let url = Self.makeURL(
+            Self.gatewayBase + "/v5/url",
+            query: params.keys.sorted().map { ($0, params[$0] ?? "") })
+        else { return .miss }
+        var headers = Self.androidHeaders(
+            dfid: auth.dfid, mid: auth.mid,
+            userAgent: Self.androidUA,
+            clienttime: params["clienttime"] ?? "")
+        headers["x-router"] = "trackercdn.kugou.com"
+        guard let json = try? await requestJSON(url: url, headers: headers)
+        else {
+            noteRefreshProbe("play android fail code=net")
+            return .miss
+        }
+        if let code = Self.authFailureCode(in: json) {
+            noteRefreshProbe("play android fail code=\(code)")
+            return .expired(code: code)
+        }
+        let playURL = Self.pickPlayUrl(json)
+        if KugouJSON.num(json, "status") == 1, !playURL.isEmpty {
+            noteRefreshProbe("play android ok")
+            return .url(playURL, level: level)
+        }
+        let errMsg = Self.firstText(json, ["error", "msg"])
+        noteRefreshProbe(
+            "play android fail code="
+            + "\(Int(KugouJSON.num(json, "error_code")))")
         if let kind = Self.restriction(errMsg) {
             return .restricted(
                 message: errMsg, vip: kind.vip, login: kind.login)
@@ -2524,7 +2633,9 @@ final class KugouClient {
     /// 并记原始码探针。
     private func androidGatewayRequest(
         path: String, extraParams: [String: String],
-        bodyText: String, auth: KugouAuth
+        bodyText: String, auth: KugouAuth,
+        router: String = "cloudlist.service.kugou.com",
+        method: String = "POST"
     ) async throws -> [String: Any] {
         var params = Self.androidDefaultParams(
             dfid: auth.dfid, mid: auth.mid,
@@ -2541,10 +2652,15 @@ final class KugouClient {
             dfid: auth.dfid, mid: auth.mid,
             userAgent: Self.androidUA,
             clienttime: params["clienttime"] ?? "")
-        headers["x-router"] = "cloudlist.service.kugou.com"
+        headers["x-router"] = router
         headers["Content-Type"] = "application/json"
-        let json = try await requestJSONPost(
-            url: url, headers: headers, body: bodyText)
+        let json: [String: Any]
+        if method == "GET" {
+            json = try await requestJSON(url: url, headers: headers)
+        } else {
+            json = try await requestJSONPost(
+                url: url, headers: headers, body: bodyText)
+        }
         if json["status"] != nil,
            KugouJSON.num(json, "status") == 0 {
             let failure = Self.gatewayFailure(json)
@@ -3101,6 +3217,214 @@ final class KugouClient {
             ? "无" : times.joined(separator: " ")
         return "首条[键:\(keys.joined(separator: ","))]"
             + " 时间[\(timeText)]"
+    }
+
+    // MARK: - 推荐（v134，用户「推荐里面增加酷狗的板块」）
+
+    /// 递归找歌曲数组：响应形状未真机实证（假设边界
+    /// 见 V134-NOTES），按已知键名族下钻，条目能映射
+    /// 成 Song 才认；找不到回空、不造假数据。
+    private func extractSongs(_ node: Any, depth: Int = 0) -> [Song] {
+        guard depth < 5 else { return [] }
+        if let list = node as? [[String: Any]] {
+            let songs = list.compactMap { songFromPlaylistItem($0) }
+            if !songs.isEmpty { return songs }
+            for item in list {
+                let found = extractSongs(item, depth: depth + 1)
+                if !found.isEmpty { return found }
+            }
+            return []
+        }
+        if let dict = node as? [String: Any] {
+            for key in ["song_list", "songlist", "songs", "list",
+                        "info", "data", "items"] {
+                if let child = dict[key] {
+                    let found = extractSongs(child, depth: depth + 1)
+                    if !found.isEmpty { return found }
+                }
+            }
+        }
+        return []
+    }
+
+    /// 酷狗每日推荐（KuGouMusicApi everyday_recommend
+    /// 原样：POST /everyday_song_recommend，安卓签名，
+    /// x-router everydayrec，platform=android；app
+    /// token 安卓网关口径，与 v133 收藏同路）。
+    /// 过期续期一次重试（同 likedSongs 口径）。
+    func dailyRecommendSongs(session: MusicSession) async throws -> [Song] {
+        let auth = Self.auth(for: session)
+        guard auth.playbackReady else {
+            throw KugouError.authRequired("酷狗每日推荐需完整登录")
+        }
+        do {
+            return try await dailyRecommendSongs(auth: auth)
+        } catch KugouError.tokenExpired {
+            guard let refreshed = await refreshTokenOnce(
+                auth: auth, session: session)
+            else {
+                throw KugouError.authRequired(
+                    "酷狗登录已过期，请重新登录酷狗音乐")
+            }
+            return try await dailyRecommendSongs(auth: refreshed)
+        }
+    }
+
+    private func dailyRecommendSongs(auth: KugouAuth) async throws -> [Song] {
+        let json = try await androidGatewayRequest(
+            path: "/everyday_song_recommend",
+            extraParams: ["platform": "android"],
+            bodyText: "", auth: auth,
+            router: "everydayrec.service.kugou.com")
+        let songs = extractSongs(json)
+        noteRefreshProbe("kg-daily count=\(songs.count)")
+        return songs
+    }
+
+    /// 酷狗推荐歌单（KuGouMusicApi top_playlist 原样：
+    /// POST /v2/special_recommend，categoryid=0 推荐，
+    /// x-router specialrec；body 为 dataMap JSON，
+    /// key=signParamsKey(clienttime 秒)）。
+    /// 回 (id=global_collection_id/specialid, 标题, 副题)。
+    func recommendedPlaylists(
+        session: MusicSession
+    ) async throws -> [(id: String, title: String, subtitle: String?)] {
+        let auth = Self.auth(for: session)
+        guard auth.playbackReady else {
+            throw KugouError.authRequired("酷狗推荐歌单需完整登录")
+        }
+        do {
+            return try await recommendedPlaylists(auth: auth)
+        } catch KugouError.tokenExpired {
+            guard let refreshed = await refreshTokenOnce(
+                auth: auth, session: session)
+            else {
+                throw KugouError.authRequired(
+                    "酷狗登录已过期，请重新登录酷狗音乐")
+            }
+            return try await recommendedPlaylists(auth: refreshed)
+        }
+    }
+
+    private func recommendedPlaylists(
+        auth: KugouAuth
+    ) async throws -> [(id: String, title: String, subtitle: String?)] {
+        let now = String(Int64(Date().timeIntervalSince1970))
+        let signKey = Self.md5Hex(
+            String(Self.androidAppID) + Self.androidSalt
+            + Self.androidClientVer + now)
+        let specialRecommend = Self.jsonObject([
+            ("withtag", "1"), ("withsong", "1"), ("sort", "1"),
+            ("ugc", "1"), ("is_selected", "0"),
+            ("withrecommend", "1"), ("area_code", "1"),
+            ("categoryid", "0"),
+        ])
+        let bodyText = Self.jsonObject([
+            ("appid", String(Self.androidAppID)),
+            ("mid", Self.jsonString(auth.mid)),
+            ("clientver", Self.androidClientVer),
+            ("platform", Self.jsonString("android")),
+            ("clienttime", now),
+            ("userid", auth.userid.isEmpty ? "0" : auth.userid),
+            ("module_id", "1"), ("page", "1"), ("pagesize", "30"),
+            ("key", Self.jsonString(signKey)),
+            ("special_recommend", specialRecommend),
+            ("req_multi", "1"), ("retrun_min", "5"),
+            ("return_special_falg", "1"),
+        ])
+        let json = try await androidGatewayRequest(
+            path: "/v2/special_recommend",
+            extraParams: [:], bodyText: bodyText, auth: auth,
+            router: "specialrec.service.kugou.com")
+        var found: [(id: String, title: String, subtitle: String?)] = []
+        func walk(_ node: Any, _ depth: Int) {
+            guard depth < 5, found.count < 40 else { return }
+            if let list = node as? [[String: Any]] {
+                for item in list { walk(item, depth + 1) }
+                return
+            }
+            guard let dict = node as? [String: Any] else { return }
+            let id = Self.firstText(dict, [
+                "global_collection_id", "specialid", "special_id",
+                "id",
+            ])
+            let title = Self.stripHtml(Self.firstText(dict, [
+                "specialname", "special_name", "name", "title",
+            ]))
+            if !id.isEmpty, !title.isEmpty,
+               dict["hash"] == nil, dict["FileHash"] == nil,
+               !found.contains(where: { $0.id == id }) {
+                let count = KugouJSON.num(dict, "songcount")
+                let play = KugouJSON.num(dict, "playcount")
+                let subtitle = count > 0
+                    ? "\(count) 首"
+                    : (play > 0 ? "\(play) 次播放" : nil)
+                found.append((id, title, subtitle))
+            }
+            for key in ["special_list", "list", "info", "data",
+                        "items", "special_recommend"] {
+                if let child = dict[key] { walk(child, depth + 1) }
+            }
+        }
+        walk(json, 0)
+        noteRefreshProbe("kg-playlists count=\(found.count)")
+        return found
+    }
+
+    /// 推荐歌单点开拉歌（KuGouMusicApi
+    /// playlist_track_all 原样：GET
+    /// /pubsongs/v2/get_other_list_file_nofilt，
+    /// global_collection_id 入参，安卓签名）。
+    func playlistSongs(
+        globalCollectionID: String, session: MusicSession
+    ) async throws -> [Song] {
+        let auth = Self.auth(for: session)
+        guard auth.playbackReady else {
+            throw KugouError.authRequired("酷狗歌单需完整登录")
+        }
+        do {
+            return try await playlistSongs(
+                globalCollectionID: globalCollectionID, auth: auth)
+        } catch KugouError.tokenExpired {
+            guard let refreshed = await refreshTokenOnce(
+                auth: auth, session: session)
+            else {
+                throw KugouError.authRequired(
+                    "酷狗登录已过期，请重新登录酷狗音乐")
+            }
+            return try await playlistSongs(
+                globalCollectionID: globalCollectionID, auth: refreshed)
+        }
+    }
+
+    private func playlistSongs(
+        globalCollectionID: String, auth: KugouAuth
+    ) async throws -> [Song] {
+        var collected: [Song] = []
+        var seen = Set<String>()
+        for page in 1...10 {
+            let json = try await androidGatewayRequest(
+                path: "/pubsongs/v2/get_other_list_file_nofilt",
+                extraParams: [
+                    "area_code": "1",
+                    "begin_idx": String((page - 1) * 100),
+                    "plat": "1", "type": "1", "mode": "1",
+                    "personal_switch": "1",
+                    "extend_fields": "abtags,hot_cmt,popularization",
+                    "pagesize": "100",
+                    "global_collection_id": globalCollectionID,
+                ],
+                bodyText: "", auth: auth, method: "GET")
+            let songs = extractSongs(json)
+            var added = 0
+            for song in songs where seen.insert(song.id).inserted {
+                collected.append(song)
+                added += 1
+            }
+            if songs.count < 100 || added == 0 { break }
+        }
+        noteRefreshProbe("kg-playlist-songs count=\(collected.count)")
+        return collected
     }
 
     /// 拉喜欢单全量：认领 → 分页拉全 → 整表反转（服务端

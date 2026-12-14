@@ -270,18 +270,18 @@ struct HomeView: View {
                 .foregroundStyle(Color.accentColor)
                 .disabled(viewModel.totalSearchCount == 0)
             }
-            VStack(spacing: 10) {
-                HStack(alignment: .top, spacing: 10) {
-                    searchGroupColumn(.netease)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    searchGroupColumn(.qq)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(height: searchRowHeight)
+            // v134（用户 2026-12-14 拍板）：三列并排，
+            // 网易/QQ/酷狗各一列（撤销 v113 两排两列，
+            // 那是安卓小屏排法、用户没定过 iOS 这样排）。
+            HStack(alignment: .top, spacing: 8) {
+                searchGroupColumn(.netease)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                searchGroupColumn(.qq)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 searchGroupColumn(.kugou)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .frame(height: searchRowHeight)
             }
+            .frame(height: searchColumnsHeight)
             if !viewModel.isSearching, viewModel.totalSearchCount == 0,
                !viewModel.hasSearchError {
                 Text("没有找到相关歌曲")
@@ -298,11 +298,6 @@ struct HomeView: View {
         min(560, max(360, UIScreen.main.bounds.height * 0.58))
     }
 
-    /// v113：两排均分总高（扣掉排间距 10）。
-    private var searchRowHeight: CGFloat {
-        (searchColumnsHeight - 10) / 2
-    }
-
     /// 搜索分组一格：组头（平台名 + 播放本列 + 展开/收起）+ 状态
     /// （加载/失败/无结果）或格内独立滚动的歌曲列。点行以本格
     /// 当前可见列表为队列、从该首开始播。
@@ -317,12 +312,14 @@ struct HomeView: View {
         let displayed = expanded ? songs : Array(songs.prefix(20))
         let canExpand = songs.count >= 20 || state?.loadedAll == true
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 4) {
+            // v134：三列窄列组头分两行——平台名一行，
+            // 播放本列/展开一行，窄列不溢出不截断按钮。
+            VStack(alignment: .leading, spacing: 2) {
                 Text(source.displayName)
                     .font(.subheadline)
                     .fontWeight(.semibold)
                     .lineLimit(1)
-                Spacer(minLength: 2)
+                HStack(spacing: 6) {
                 Button {
                     Task { await viewModel.playSearchGroup(source, playback: playback) }
                 } label: {
@@ -350,6 +347,7 @@ struct HomeView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(Color.accentColor)
+                }
                 }
             }
             if let expandError = state?.expandErrorText {
@@ -838,7 +836,17 @@ struct RecommendationsSheetView: View {
 
     /// 数据（homeFeed 不产出），不建栏。
     private var groups: [PlatformGroup] {
-        [MusicSource.netease, .qq].map { source in
+        // v134（用户拍板「一个平台一个板块」）：网易→
+        // QQ→酷狗各一板块；酷狗未登录/拉取失败不占位
+        // 不报错——无内容就不建栏，有每日/歌单才出现。
+        var sources: [MusicSource] = [.netease, .qq]
+        let kgHasContent = (dailySection?.items.contains {
+            $0.song?.source == .kugou
+        } ?? false) || (playlistSection?.items.contains {
+            $0.playlist?.source == .kugou
+        } ?? false)
+        if kgHasContent { sources.append(.kugou) }
+        return sources.map { source in
             PlatformGroup(
                 source: source,
                 dailySongs: dailySection?.items

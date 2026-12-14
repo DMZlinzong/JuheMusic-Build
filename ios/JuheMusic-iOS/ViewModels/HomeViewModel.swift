@@ -312,7 +312,8 @@ final class HomeViewModel: ObservableObject {
         let songs = await api.playlistSongs(
             ref: ref,
             qqSession: sessionStore.session(for: .qq),
-            neteaseSession: sessionStore.session(for: .netease)
+            neteaseSession: sessionStore.session(for: .netease),
+            kugouSession: sessionStore.session(for: .kugou)
         )
         if songs.isEmpty {
 
