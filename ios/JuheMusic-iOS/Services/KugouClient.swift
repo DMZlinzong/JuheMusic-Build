@@ -147,6 +147,44 @@ final class KugouClient {
     }
     private static let lastLikedFetchProbeDefaultsKey =
         "juhe.kugou.lastLikedFetchProbe"
+    /// v131：App 短信登录探针（kg-login，设置页第三行）：
+    /// register_dev / sendcode / login 各程结局，只记
+    /// 事件与码、手机号脱敏，绝不记 token/验证码。
+    private(set) var lastLoginProbe: String = "" {
+        didSet {
+            UserDefaults.standard.set(
+                lastLoginProbe,
+                forKey: Self.lastLoginProbeDefaultsKey)
+        }
+    }
+    private static let lastLoginProbeDefaultsKey =
+        "juhe.kugou.lastLoginProbe"
+    /// v131：续期回 20018（token 不被认）粘性标记——
+    /// 设置页酷狗行显「已过期」点按直达短信登录；
+    /// 登录成功/续期成功清掉。
+    private(set) var kugouTokenExpiredFlag: Bool = false {
+        didSet {
+            UserDefaults.standard.set(
+                kugouTokenExpiredFlag,
+                forKey: Self.kugouTokenExpiredDefaultsKey)
+        }
+    }
+    private static let kugouTokenExpiredDefaultsKey =
+        "juhe.kugou.tokenExpiredFlag"
+    /// v131：最近一次续期/短信登录成功时刻（冷启动
+    /// >24h 补刷判定用，持久化跨进程）。
+    private var lastRefreshSuccessAt: Date? {
+        didSet {
+            if let lastRefreshSuccessAt {
+                UserDefaults.standard.set(
+                    lastRefreshSuccessAt.timeIntervalSince1970,
+                    forKey: Self.lastRefreshSuccessDefaultsKey)
+            }
+        }
+    }
+    private static let lastRefreshSuccessDefaultsKey =
+        "juhe.kugou.lastRefreshSuccessAt"
+
     /// v126：续期防环抑制窗（安卓线 30 秒口径）——窗内
     /// 再遇过期不重复续，避免同步多槽连环打续期端点。
     private var lastRefreshAttemptAt: Date?
@@ -168,6 +206,14 @@ final class KugouClient {
             forKey: Self.lastTokenRefreshProbeDefaultsKey) ?? ""
         lastLikedFetchProbe = UserDefaults.standard.string(
             forKey: Self.lastLikedFetchProbeDefaultsKey) ?? ""
+        lastLoginProbe = UserDefaults.standard.string(
+            forKey: Self.lastLoginProbeDefaultsKey) ?? ""
+        kugouTokenExpiredFlag = UserDefaults.standard.bool(
+            forKey: Self.kugouTokenExpiredDefaultsKey)
+        let successStamp = UserDefaults.standard.double(
+            forKey: Self.lastRefreshSuccessDefaultsKey)
+        lastRefreshSuccessAt = successStamp > 0
+            ? Date(timeIntervalSince1970: successStamp) : nil
     }
 
     // MARK: - 常量区（签名细节单点收纳，盐轮换时只改这里，B.4）
@@ -180,6 +226,20 @@ final class KugouClient {
     static let androidSalt = "OIlwieks28dk2k092lksi2UIkp"
     static let webAppID = 1014
     static let androidAppID = 1005
+    /// v131 platform 对齐清单（标准版，KuGouMusicApi
+    /// util/config.json 原样：appid=1005、clientver=
+    /// 20489；11083 只出现在 UA 串
+    /// Android15-1070-11083-… 里，不是 clientver）。
+    /// 登录（send_mobile_code/login_by_verifycode）、
+    /// 续期（login_by_token）、register_dev 三路共用
+    /// 本组；业务收藏网关走 H5 口径（webAppID 1014/
+    /// h5ClientVer 20000）不变——那是另一套已实证
+    /// 通路，不随登录 platform 漂移。
+    static let androidClientVer = "20489"
+    static let androidUA =
+        "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi"
+    /// login_cellphone.js 登录请求专用 UA（原样）。
+    static let loginUA = "Android16-1070-11440-130-0-LOGIN-wifi"
     static let h5SrcAppID = "2919"
     static let h5ClientVer = "20000"
     static let gatewayBase = "https://gateway.kugou.com"
@@ -590,14 +650,17 @@ final class KugouClient {
         return (code, message, false)
     }
 
-    /// AES-256-CBC/PKCS7（CommonCrypto）：key/iv 为 ASCII
-    /// 字节串（32/16 字节），密文十六进制小写进出。
+    /// AES-CBC/PKCS7（CommonCrypto）：key/iv 为 ASCII
+    /// 字节串（key 32 字节 AES-256 或 16 字节
+    /// AES-128——playlistAesEncrypt 口径，iv 16 字节），
+    /// 密文十六进制小写进出。
     private static func aesCBC(
         _ data: Data, key: String, iv: String, encrypt: Bool
     ) -> Data? {
         let keyBytes = [UInt8](key.utf8)
         let ivBytes = [UInt8](iv.utf8)
-        guard keyBytes.count == kCCKeySizeAES256,
+        guard keyBytes.count == kCCKeySizeAES256
+                || keyBytes.count == kCCKeySizeAES128,
               ivBytes.count == kCCBlockSizeAES128 else { return nil }
         var out = [UInt8](repeating: 0, count: data.count + kCCBlockSizeAES128)
         var outLength = 0
@@ -643,12 +706,17 @@ final class KugouClient {
         + "6a8d6b998580bbaa22d73f5790286bb14742e83244e44db6d707ffe162c5c7"
         + "002d45"
 
-    private static func rsaRawEncryptHex(_ plaintext: String) -> String? {
+    /// v131：裸 modPow 本体（块右补零到模长）——
+    /// cryptoRSAEncrypt（pk）与 rsaEncrypt2
+    /// （register_dev 的 p，PKCS#1 v1.5 块）共用。
+    private static func rsaModPowHex(
+        _ messageInput: [UInt8]
+    ) -> String? {
         guard let modulusData = dataFromHex(rsaModulusHex) else {
             return nil
         }
         let modulus = [UInt8](modulusData)
-        var message = [UInt8](plaintext.utf8)
+        var message = messageInput
         guard message.count <= modulus.count else { return nil }
         message += [UInt8](
             repeating: 0, count: modulus.count - message.count)
@@ -738,6 +806,35 @@ final class KugouClient {
         return hexString(Data(padded))
     }
 
+    /// cryptoRSAEncrypt 原样：明文左对齐零填充裸加密。
+    private static func rsaRawEncryptHex(
+        _ plaintext: String
+    ) -> String? {
+        rsaModPowHex([UInt8](plaintext.utf8))
+    }
+
+    /// v131 rsaEncrypt2 原样（util/crypto.js）：
+    /// 标准 PKCS#1 v1.5（00 02 随机非零 PS 00 M）
+    /// 后 modPow，输出定长小写 hex。register_dev
+    /// 的 p 参数专用，与 pk 的裸加密不是一回事。
+    private static func rsaPkcs1EncryptHex(
+        _ plaintext: String
+    ) -> String? {
+        let body = [UInt8](plaintext.utf8)
+        guard body.count <= 128 - 11 else { return nil }
+        var block: [UInt8] = [0x00, 0x02]
+        while block.count < 128 - body.count - 1 {
+            var byte: UInt8 = 0
+            while byte == 0 {
+                byte = UInt8.random(in: 0...255)
+            }
+            block.append(byte)
+        }
+        block.append(0x00)
+        block += body
+        return rsaModPowHex(block)
+    }
+
     /// 静默续期一次（login_by_token，KuGouMusicApi
     /// login_token.js + util/crypto.js + util/request.js
     /// 安卓签名原样复刻，标准版非 lite）：
@@ -749,14 +846,18 @@ final class KugouClient {
     /// 直存 + credential 串内 token 原位替换），回新 auth；
     /// 失败回 nil 并落探针（只记码，不记 token 值）。
     func refreshTokenOnce(
-        auth: KugouAuth, session: MusicSession?
+        auth: KugouAuth, session: MusicSession?,
+        force: Bool = false
     ) async -> KugouAuth? {
         let hasUserid = !auth.userid.isEmpty && auth.userid != "0"
         guard !auth.token.isEmpty, hasUserid else {
             noteRefreshProbe("refresh fail notoken")
             return nil
         }
-        if let last = lastRefreshAttemptAt,
+        // v131：force 只给短信登录成功后验通路用
+        // （冷启动刚续失败 30 秒内登录成功，抑制窗
+        // 不许把验通路吞掉）；日常路 force=false。
+        if !force, let last = lastRefreshAttemptAt,
            Date().timeIntervalSince(last) < 30 {
             noteRefreshProbe("refresh suppressed")
             return nil
@@ -808,7 +909,7 @@ final class KugouClient {
             "mid": auth.mid,
             "uuid": "-",
             "appid": String(Self.androidAppID),
-            "clientver": "20489",
+            "clientver": Self.androidClientVer,
             "clienttime": String(nowSec),
             "token": auth.token,
             "userid": auth.userid,
@@ -819,8 +920,7 @@ final class KugouClient {
         query["signature"] = Self.md5Hex(
             Self.androidSalt + paramsString + bodyText + Self.androidSalt)
         var headers = Self.baseHeaders(auth: auth)
-        headers["User-Agent"] =
-            "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi"
+        headers["User-Agent"] = Self.androidUA
         headers["Content-Type"] = "application/json"
         headers["dfid"] = auth.dfid
         headers["mid"] = auth.mid
@@ -882,6 +982,13 @@ final class KugouClient {
         }
         if let answeredCode {
             noteRefreshProbe("refresh fail code=\(answeredCode)")
+            // v131：20018 = token 不被续期接口认（网页
+            // 收割 token 真机实证），粘性标过期，设置
+            // 页显「已过期」直达短信登录；其他码不标
+            // （可能是临时失败，不误报过期）。
+            if answeredCode == 20018 {
+                kugouTokenExpiredFlag = true
+            }
             return nil
         }
         guard let json else { return nil }
@@ -931,9 +1038,548 @@ final class KugouClient {
             refreshed.userid = newUserid
         }
         refreshed.playbackReady = true
+        lastRefreshSuccessAt = Date()
+        kugouTokenExpiredFlag = false
         // 「refresh ok via <程>」已在兜底链成功处记过。
         return refreshed
     }
+
+    // MARK: - App 短信登录（v131，换登陆方式）
+
+    /// v131 背景：网页收割 token 过期后 login_by_token
+    /// 回 20018 拒续（只认 app token，2026-12-14 真机
+    /// 实证），用户拍板换 App 式登录。规格原样抄
+    /// KuGouMusicApi（MakcRe，module/captcha_sent.js、
+    /// login_cellphone.js、register_dev.js、util/
+    /// helper.js、crypto.js、request.js、config.json）：
+    /// 标准版 appid=1005/clientver=20489（config.json；
+    /// 11083 只在 UA 串），安卓签名盐
+    /// OIlwieks28dk2k092lksi2UIkp（androidSalt 已有），
+    /// t1=0/t2=0/t3="MCwwLDAsMCwwLDAsMCwwLDA="（标准版），
+    /// signParamsKey=MD5(appid+盐+clientver+data)，
+    /// AES 临时 key 派生同续期（md5(tempKey) 前 32/
+    /// 后 16），pk=RSA 裸加密大写 hex，register 的
+    /// p=rsaEncrypt2（PKCS#1 v1.5）。常量无一猜值。
+
+    struct KugouAppLoginResult {
+        var userid: String
+        var token: String
+        var nickname: String
+        var dfid: String
+        var mid: String
+    }
+
+    /// 短信登录失败（带服务端码，UI 按码分文案：
+    /// 20015/20016/20017 等，见 QRLoginView）。
+    struct KugouLoginFailure: Error {
+        var code: Int64
+        var message: String
+    }
+
+    private func noteLoginProbe(_ event: String) {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        let segment = "kg-login "
+            + "\(formatter.string(from: Date())) \(event)"
+        var merged = lastLoginProbe.isEmpty
+            ? segment : lastLoginProbe + " → " + segment
+        while merged.count > 480 {
+            var segments = merged
+                .components(separatedBy: " → ")
+            guard segments.count > 1 else { break }
+            segments.removeFirst()
+            merged = segments.joined(separator: " → ")
+        }
+        lastLoginProbe = merged
+    }
+
+    // 设备身份持久化键（dfid/mid/guid 一次生成永不
+    // 重掷；退出登录清会话槽也不跟着死——同 QQ
+    // encryptUin 保险库口径，设备身份与账号无关）。
+    private static let deviceMidKey = "juhe.kugou.deviceMid"
+    private static let deviceDfidKey = "juhe.kugou.deviceDfid"
+    private static let deviceGuidKey = "juhe.kugou.deviceGuid"
+
+    /// 设备身份真值表（先表后码）：
+    /// | 来源 | dfid | mid |
+    /// | 会话 kugouDfid 非空非"-" | 用会话值 | 会话 kugouMid 优先 |
+    /// | 会话无、持久化有 | 用持久化值 | 持久化 mid |
+    /// | 都无 | register_dev 注册拿 | 新生成 MD5(UUID) 落盘 |
+    /// | 注册失败 | "-"（公开实现默认）继续登录尝试 | 同上 |
+    /// guid（register 指纹 imei/uuid）一次生成落盘。
+    private func deviceIdentity(
+        session: MusicSession?
+    ) async -> (dfid: String, mid: String, guid: String) {
+        let defaults = UserDefaults.standard
+        var guid = defaults.string(forKey: Self.deviceGuidKey) ?? ""
+        if guid.isEmpty {
+            guid = UUID().uuidString
+            defaults.set(guid, forKey: Self.deviceGuidKey)
+        }
+        var mid = session?.kugouMid ?? ""
+        if mid.isEmpty {
+            mid = defaults.string(forKey: Self.deviceMidKey) ?? ""
+        }
+        if mid.isEmpty {
+            mid = Self.md5Hex(UUID().uuidString)
+        }
+        defaults.set(mid, forKey: Self.deviceMidKey)
+        var dfid = session?.kugouDfid ?? ""
+        if dfid == "-" { dfid = "" }
+        if dfid.isEmpty {
+            dfid = defaults.string(forKey: Self.deviceDfidKey) ?? ""
+        }
+        if dfid.isEmpty {
+            dfid = await registerDevice(
+                session: session, mid: mid, guid: guid) ?? "-"
+            if dfid != "-" {
+                defaults.set(dfid, forKey: Self.deviceDfidKey)
+            }
+        } else {
+            defaults.set(dfid, forKey: Self.deviceDfidKey)
+        }
+        return (dfid, mid, guid)
+    }
+
+    /// 安卓签名（signatureAndroidParams 原样）：
+    /// MD5(盐 + 排序 k=v 拼接 + body + 盐)。
+    private static func androidSignature(
+        _ params: [String: String], body: String
+    ) -> String {
+        let paramsString = params.keys.sorted()
+            .map { "\($0)=\(params[$0] ?? "")" }
+            .joined()
+        return md5Hex(androidSalt + paramsString + body + androidSalt)
+    }
+
+    /// request.js 默认参数原样：dfid/mid/uuid="-"/
+    /// appid/clientver/clienttime（秒）；token/userid
+    /// 有才带（调用方决定，短信两路不带旧 token）。
+    private static func androidDefaultParams(
+        dfid: String, mid: String,
+        token: String = "", userid: String = ""
+    ) -> [String: String] {
+        var params: [String: String] = [
+            "dfid": dfid,
+            "mid": mid,
+            "uuid": "-",
+            "appid": String(androidAppID),
+            "clientver": androidClientVer,
+            "clienttime": String(Int64(Date().timeIntervalSince1970)),
+        ]
+        if !token.isEmpty { params["token"] = token }
+        if !userid.isEmpty, userid != "0" {
+            params["userid"] = userid
+        }
+        return params
+    }
+
+    /// request.js 默认头原样（kg-rc/kg-thash/kg-rec/
+    /// kg-rf 内部标识头）+ UA。
+    private static func androidHeaders(
+        dfid: String, mid: String, userAgent: String,
+        clienttime: String
+    ) -> [String: String] {
+        [
+            "dfid": dfid,
+            "mid": mid,
+            "clienttime": clienttime,
+            "kg-rc": "1",
+            "kg-thash": "5d816a0",
+            "kg-rec": "1",
+            "kg-rf": "B9EDA08A64250DEFFBCADDEE00F8F25F",
+            "User-Agent": userAgent,
+        ]
+    }
+
+    /// POST 原始 body 回原始 Data（register_dev 回包
+    /// 是 base64 密文文本，不是 JSON）。
+    private func requestRawPost(
+        url: URL, headers: [String: String], body: String
+    ) async throws -> Data {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+        request.httpMethod = "POST"
+        request.httpBody = body.data(using: .utf8)
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        do {
+            let (data, response) = try await URLSession.shared
+                .data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode) else {
+                let code = (response as? HTTPURLResponse)?
+                    .statusCode ?? -1
+                throw KugouError.network(
+                    "酷狗请求失败（HTTP \(code)）")
+            }
+            return data
+        } catch let error as KugouError {
+            throw error
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            throw KugouError.network(
+                "酷狗请求失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// dfid 注册（register_dev.js 原样，当前公开版
+    /// /risk/v3/r_register_dev；调研简报写的 v2 与
+    /// 现行源码不符，以源码为准）：指纹 dataMap 默认
+    /// 值逐项照抄，playlistAesEncrypt（随机 6 位 key，
+    /// AES-128 key=md5(key)[0:16] iv=md5(key)[16:32]，
+    /// 密文 base64 作 body），p=rsaEncrypt2({aes,uid,
+    /// token})，query part=1/platid=1/p + 默认参数，
+    /// 安卓签名（body 串入签）。回包 base64 解密后
+    /// data.dfid。失败回 nil（dfid="-" 继续，探针记码）。
+    private func registerDevice(
+        session: MusicSession?, mid: String, guid: String
+    ) async -> String? {
+        let auth = Self.auth(for: session)
+        let fingerprint = Self.jsonObject([
+            ("availableRamSize", "4983533568"),
+            ("availableRomSize", "48114719"),
+            ("availableSDSize", "48114717"),
+            ("basebandVer", Self.jsonString("")),
+            ("batteryLevel", "100"),
+            ("batteryStatus", "3"),
+            ("brand", Self.jsonString("Redmi")),
+            ("buildSerial", Self.jsonString("unknown")),
+            ("device", Self.jsonString("marble")),
+            ("imei", Self.jsonString(guid)),
+            ("imsi", Self.jsonString("")),
+            ("manufacturer", Self.jsonString("Xiaomi")),
+            ("uuid", Self.jsonString(guid)),
+            ("accelerometer", "false"),
+            ("accelerometerValue", Self.jsonString("")),
+            ("gravity", "false"),
+            ("gravityValue", Self.jsonString("")),
+            ("gyroscope", "false"),
+            ("gyroscopeValue", Self.jsonString("")),
+            ("light", "false"),
+            ("lightValue", Self.jsonString("")),
+            ("magnetic", "false"),
+            ("magneticValue", Self.jsonString("")),
+            ("orientation", "false"),
+            ("orientationValue", Self.jsonString("")),
+            ("pressure", "false"),
+            ("pressureValue", Self.jsonString("")),
+            ("step_counter", "false"),
+            ("step_counterValue", Self.jsonString("")),
+            ("temperature", "false"),
+            ("temperatureValue", Self.jsonString("")),
+        ])
+        let aesKey = String(
+            (0..<6).map { _ in
+                "abcdefghijklmnopqrstuvwxyz0123456789"
+                    .randomElement() ?? "a"
+            })
+        let keyDigest = Self.md5Hex(aesKey)
+        let encryptKey = String(keyDigest.prefix(16))
+        let encryptIV = String(keyDigest.suffix(16))
+        guard let cipher = Self.aesCBC(
+                Data(fingerprint.utf8),
+                key: encryptKey, iv: encryptIV, encrypt: true),
+              let p = Self.rsaPkcs1EncryptHex(Self.jsonObject([
+                  ("aes", Self.jsonString(aesKey)),
+                  ("uid", String(Int64(auth.userid) ?? 0)),
+                  ("token", Self.jsonString(auth.token)),
+              ])) else {
+            noteLoginProbe("register_dev fail badresp")
+            return nil
+        }
+        let bodyText = cipher.base64EncodedString()
+        var query = Self.androidDefaultParams(
+            dfid: "-", mid: mid,
+            token: auth.token, userid: auth.userid)
+        query["part"] = "1"
+        query["platid"] = "1"
+        query["p"] = p
+        query["signature"] = Self.androidSignature(
+            query, body: bodyText)
+        guard let url = Self.makeURL(
+            "https://userservice.kugou.com"
+                + "/risk/v3/r_register_dev",
+            query: query.keys.sorted()
+                .map { ($0, query[$0] ?? "") }) else {
+            noteLoginProbe("register_dev fail badresp")
+            return nil
+        }
+        var headers = Self.androidHeaders(
+            dfid: "-", mid: mid, userAgent: Self.androidUA,
+            clienttime: query["clienttime"] ?? "")
+        headers["Content-Type"] = "text/plain"
+        do {
+            let raw = try await requestRawPost(
+                url: url, headers: headers, body: bodyText)
+            let text = String(decoding: raw, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let cipherData = Data(base64Encoded: text),
+                  let plain = Self.aesCBC(
+                      cipherData, key: encryptKey,
+                      iv: encryptIV, encrypt: false),
+                  let json = KugouJSON.parse(plain) else {
+                noteLoginProbe("register_dev fail badresp")
+                return nil
+            }
+            let dfid = Self.firstText(
+                KugouJSON.obj(json, "data"), ["dfid"])
+            if KugouJSON.num(json, "status") == 1,
+               !dfid.isEmpty, dfid != "-" {
+                noteLoginProbe("register_dev ok")
+                return dfid
+            }
+            noteLoginProbe(
+                "register_dev fail code="
+                + "\(KugouJSON.num(json, "error_code"))")
+            return nil
+        } catch {
+            noteLoginProbe(
+                "register_dev fail " + Self.shortError(error))
+            return nil
+        }
+    }
+
+    /// 手机号脱敏（login_cellphone.js 原样）：
+    /// 前 2 位 + "*****" + 第 11 位。
+    private static func maskedMobile(_ mobile: String) -> String {
+        guard mobile.count == 11 else { return "*****" }
+        return String(mobile.prefix(2)) + "*****"
+            + String(mobile.suffix(1))
+    }
+
+    /// 短信两路共用传输兜底（同 v130 真值表）：
+    /// 传输错误试下一程；后端答复（status 任意带码）
+    /// 即停。send 原版 baseURL=http://login.user
+    /// .kugou.com，login 原版 https://loginservice
+    /// retry.kugou.com；gateway https + x-router 已由
+    /// v130 续期实证可达 login 服务，列为优先/备选
+    /// 避免明文与 TLS 未知面。探针逐程记 label。
+    private func loginTransportPost(
+        path: String, bodyText: String,
+        query: [String: String], headers: [String: String],
+        endpoints: [(label: String, base: String,
+                     router: String?)],
+        probePrefix: String
+    ) async throws -> [String: Any] {
+        var lastError: Error?
+        for endpoint in endpoints {
+            guard let url = Self.makeURL(
+                endpoint.base + path,
+                query: query.keys.sorted()
+                    .map { ($0, query[$0] ?? "") }) else {
+                continue
+            }
+            var attemptHeaders = headers
+            if let router = endpoint.router {
+                attemptHeaders["x-router"] = router
+            }
+            do {
+                return try await requestJSONPost(
+                    url: url, headers: attemptHeaders,
+                    body: bodyText)
+            } catch {
+                lastError = error
+                noteLoginProbe(
+                    "\(probePrefix) \(endpoint.label) error "
+                    + Self.shortError(error))
+            }
+        }
+        throw lastError ?? KugouError.invalidResponse
+    }
+
+    /// 发短信验证码（captcha_sent.js 原样）：
+    /// body {businessid:5, mobile, plat:3}，安卓签名
+    /// 默认参数。成功 status=1；失败抛带码错误，
+    /// UI 按码分文案（20015 频繁/20016 上限/
+    /// 20017 需验证等以服务端 error_msg 为准兜底）。
+    func sendKugouMobileCode(mobile: String) async throws {
+        let session = SessionStore.shared.session(for: .kugou)
+        let identity = await deviceIdentity(session: session)
+        let bodyText = Self.jsonObject([
+            ("businessid", "5"),
+            ("mobile", Self.jsonString(mobile)),
+            ("plat", "3"),
+        ])
+        var query = Self.androidDefaultParams(
+            dfid: identity.dfid, mid: identity.mid)
+        query["signature"] = Self.androidSignature(
+            query, body: bodyText)
+        var headers = Self.androidHeaders(
+            dfid: identity.dfid, mid: identity.mid,
+            userAgent: Self.androidUA,
+            clienttime: query["clienttime"] ?? "")
+        headers["Content-Type"] = "application/json"
+        let json = try await loginTransportPost(
+            path: "/v7/send_mobile_code", bodyText: bodyText,
+            query: query, headers: headers,
+            endpoints: [
+                ("gw-https", "https://gateway.kugou.com",
+                 "login.user.kugou.com"),
+                ("login-http", "http://login.user.kugou.com",
+                 nil),
+            ],
+            probePrefix: "sendcode")
+        if KugouJSON.num(json, "status") == 1 {
+            noteLoginProbe(
+                "sendcode ok \(Self.maskedMobile(mobile))")
+            return
+        }
+        let code = KugouJSON.num(json, "error_code")
+        noteLoginProbe("sendcode fail code=\(code)")
+        throw KugouLoginFailure(
+            code: code,
+            message: Self.firstText(
+                json, ["error_msg", "error", "msg", "message"]))
+    }
+
+    /// 短信验证码登录（login_cellphone.js 标准版原样）：
+    /// params=AES({mobile,code})、pk=RSA 裸加密大写、
+    /// key=signParamsKey(clienttime_ms)、t1=t2=0、
+    /// t3 常量、mobile 脱敏、plat=1/support_multi=1；
+    /// 头 support-calm=1 + 登录 UA。回包 secu_params
+    /// 用临时 key 解密取 token/userid，或直读 data。
+    func loginKugouByVerifyCode(
+        mobile: String, code: String
+    ) async throws -> KugouAppLoginResult {
+        let session = SessionStore.shared.session(for: .kugou)
+        let identity = await deviceIdentity(session: session)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let plain = Self.jsonObject([
+            ("mobile", Self.jsonString(mobile)),
+            ("code", Self.jsonString(code)),
+        ])
+        let tempKey = String(
+            (0..<16).map { _ in
+                "abcdefghijklmnopqrstuvwxyz0123456789"
+                    .randomElement() ?? "a"
+            })
+        let derivedKey = String(Self.md5Hex(tempKey).prefix(32))
+        let derivedIV = String(derivedKey.suffix(16))
+        guard let paramsData = Self.aesCBC(
+                Data(plain.utf8),
+                key: derivedKey, iv: derivedIV, encrypt: true),
+              let pk = Self.rsaRawEncryptHex(Self.jsonObject([
+                  ("clienttime_ms", String(nowMs)),
+                  ("key", Self.jsonString(tempKey)),
+              ])) else {
+            noteLoginProbe("login fail badresp")
+            throw KugouLoginFailure(code: 0, message: "")
+        }
+        // signParamsKey 原样：MD5(appid+安卓盐+clientver+data)
+        let signKey = Self.md5Hex(
+            String(Self.androidAppID) + Self.androidSalt
+            + Self.androidClientVer + String(nowMs))
+        let bodyText = Self.jsonObject([
+            ("plat", "1"),
+            ("support_multi", "1"),
+            ("t1", "0"),
+            ("t2", "0"),
+            ("clienttime_ms", String(nowMs)),
+            ("mobile", Self.jsonString(
+                Self.maskedMobile(mobile))),
+            ("key", Self.jsonString(signKey)),
+            ("pk", Self.jsonString(pk.uppercased())),
+            ("params", Self.jsonString(
+                Self.hexString(paramsData))),
+            ("t3", Self.jsonString("MCwwLDAsMCwwLDAsMCwwLDA=")),
+        ])
+        var query = Self.androidDefaultParams(
+            dfid: identity.dfid, mid: identity.mid)
+        query["signature"] = Self.androidSignature(
+            query, body: bodyText)
+        var headers = Self.androidHeaders(
+            dfid: identity.dfid, mid: identity.mid,
+            userAgent: Self.loginUA,
+            clienttime: query["clienttime"] ?? "")
+        headers["Content-Type"] = "application/json"
+        headers["support-calm"] = "1"
+        let json = try await loginTransportPost(
+            path: "/v7/login_by_verifycode", bodyText: bodyText,
+            query: query, headers: headers,
+            endpoints: [
+                ("retry-https",
+                 "https://loginserviceretry.kugou.com", nil),
+                ("gw-https", "https://gateway.kugou.com",
+                 "login.user.kugou.com"),
+                ("login-http", "http://login.user.kugou.com",
+                 nil),
+            ],
+            probePrefix: "login")
+        guard KugouJSON.num(json, "status") == 1 else {
+            let failCode = KugouJSON.num(json, "error_code")
+            noteLoginProbe("login fail code=\(failCode)")
+            throw KugouLoginFailure(
+                code: failCode,
+                message: Self.firstText(
+                    json, ["error_msg", "error", "msg", "message"]))
+        }
+        let data = KugouJSON.obj(json, "data")
+        var token = ""
+        var userid = KugouJSON.str(data, "userid")
+        var nickname = Self.firstText(
+            data, ["username", "nickname", "nick_name"])
+        let secuParams = KugouJSON.str(data, "secu_params")
+        if !secuParams.isEmpty,
+           let cipher = Self.dataFromHex(secuParams),
+           let plainData = Self.aesCBC(
+               cipher, key: derivedKey, iv: derivedIV,
+               encrypt: false) {
+            if let parsed = KugouJSON.parse(plainData) {
+                token = Self.firstText(parsed, ["token"])
+                let parsedUserid = KugouJSON.str(parsed, "userid")
+                if !parsedUserid.isEmpty { userid = parsedUserid }
+                if nickname.isEmpty {
+                    nickname = Self.firstText(
+                        parsed, ["username", "nickname"])
+                }
+            } else if let text = String(
+                data: plainData, encoding: .utf8) {
+                token = text.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            }
+        }
+        if token.isEmpty {
+            token = Self.firstText(data, ["token"])
+        }
+        guard !token.isEmpty, !userid.isEmpty, userid != "0" else {
+            noteLoginProbe("login fail badresp")
+            throw KugouLoginFailure(code: 0, message: "")
+        }
+        noteLoginProbe("login ok platform=std")
+        lastRefreshSuccessAt = Date()
+        kugouTokenExpiredFlag = false
+        return KugouAppLoginResult(
+            userid: userid, token: token,
+            nickname: nickname,
+            dfid: identity.dfid, mid: identity.mid)
+    }
+
+    /// 冷启动补刷（v131 续期节奏）：不等过期，距上次
+    /// 续期/登录成功 >24h 且 token 在手时补刷一次。
+    /// 真值表（先表后码）：
+    /// | 会话/token | 过期标记 | 距上次成功 | 期望 |
+    /// | 无/空 | 任意 | 任意 | 不刷 |
+    /// | 有 | 已标 20018 | 任意 | 不刷（等短信重登） |
+    /// | 有 | 未标 | 无记录或 >24h | 补刷一次 |
+    /// | 有 | 未标 | ≤24h | 不刷 |
+    /// 网页旧 token 无成功记录会补刷一次、回 20018
+    /// 标过期——正是设置页「已过期」入口的来源。
+    func refreshKugouIfStaleOnColdStart() async {
+        guard let session = SessionStore.shared
+                .session(for: .kugou),
+              !kugouTokenExpiredFlag else { return }
+        let auth = Self.auth(for: session)
+        guard auth.playbackReady else { return }
+        if let last = lastRefreshSuccessAt,
+           Date().timeIntervalSince(last) <= 24 * 3600 {
+            return
+        }
+        _ = await refreshTokenOnce(auth: auth, session: session)
+    }
+
 
     /// 收割拼串：按优先级序在前拼（空值不收），其余键按名
     /// 排序随后（与 Mineradio 存盘串同法）。

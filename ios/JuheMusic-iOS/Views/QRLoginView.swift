@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 /// v7：登录只走“唤起本机 App 确认”——QQ 是把二维码存相册，再在 QQ 音乐
 /// 的扫一扫里从相册选图确认；手机号+密码登录（v6）与 WKWebView 密码
@@ -25,6 +26,13 @@ struct QRLoginView: View {
     /// v83：酷狗官网登录页（内嵌 www.kugou.com 收割凭证，
     /// 见 KugouWebLoginView）。
     @State private var showKugouWebLogin = false
+    /// v131：酷狗短信登录表单状态。
+    @State private var kugouMobile = ""
+    @State private var kugouCode = ""
+    @State private var kugouCountdown = 0
+    @State private var kugouSending = false
+    @State private var kugouLoggingIn = false
+    @State private var kugouLoginMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -111,44 +119,144 @@ struct QRLoginView: View {
         .padding()
     }
 
-    /// v83：酷狗唯一登录形态——官网登录页入口 + 结果态
-    /// （照 neteaseBody）。startLogin 对酷狗是待命（见
-    /// LoginService），打开本页即 idle。
+    /// v131：酷狗主路改 App 短信验证码登录（网页收割
+    /// token 不能续期，用户拍板换登陆方式）；官网页
+    /// 收割降为备选小字链接保留，防短信路翻车无路可退。
+    /// 错误码文案真值表（服务端 error_msg 有则优先
+    /// 显示，下表只兜底；码义为假设、真机回包定音）：
+    /// | 码 | 文案 |
+    /// | 20015 | 验证码发送太频繁，请稍后再试 |
+    /// | 20016 | 今日验证码次数已达上限 |
+    /// | 20017 | 需要安全验证，请稍后重试或用官方登录页 |
+    /// | 其他 | 服务端原话或「登录失败（码）」 |
     private var kugouBody: some View {
-        VStack(spacing: 20) {
+        VStack(spacing: 16) {
             Text("酷狗音乐登录")
                 .font(.headline)
-            Text("打开酷狗官网登录页，在网页里完成登录，App 自动接上账号。登录态只存本机。收藏同步需要完整登录（拿到播放授权），半登录可以先搜索、播放免费歌曲。")
+            Text("手机号短信验证码登录，登录态可自动续期，不再频繁掉线。登录态只存本机。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            Button("用官方登录页登录") {
-                showKugouWebLogin = true
+            HStack {
+                TextField("手机号", text: $kugouMobile)
+                    .keyboardType(.numberPad)
+                    .textContentType(.telephoneNumber)
+                    .textFieldStyle(.roundedBorder)
+                Button(kugouCountdown > 0
+                    ? "\(kugouCountdown) 秒后重发"
+                    : "获取验证码") {
+                    sendKugouCode()
+                }
+                .buttonStyle(.bordered)
+                .disabled(kugouCountdown > 0 || kugouSending
+                    || kugouMobile.count != 11)
+            }
+            TextField("短信验证码", text: $kugouCode)
+                .keyboardType(.numberPad)
+                .textContentType(.oneTimeCode)
+                .textFieldStyle(.roundedBorder)
+            Button(kugouLoggingIn ? "登录中…" : "登录") {
+                loginKugouSms()
             }
             .buttonStyle(.borderedProminent)
+            .disabled(kugouLoggingIn
+                || kugouMobile.count != 11
+                || kugouCode.count < 4)
+            if let message = kugouLoginMessage {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
             switch loginService.state {
             case .success:
                 Label("登录成功", systemImage: "checkmark.circle.fill")
                     .font(.headline)
                     .foregroundStyle(.green)
-                    .padding(.vertical, 20)
             case .failed(let message):
                 Label(message, systemImage: "exclamationmark.triangle")
                     .font(.subheadline)
                     .multilineTextAlignment(.center)
-                    .padding(.vertical, 20)
             default:
                 EmptyView()
             }
-            if let detail = loginService.statusDetail {
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+            Button("短信登录不行？用官方登录页登录（备选）") {
+                showKugouWebLogin = true
             }
+            .font(.caption)
             Spacer()
         }
         .padding()
+        .onReceive(Timer.publish(
+            every: 1, on: .main, in: .common).autoconnect()
+        ) { _ in
+            if kugouCountdown > 0 { kugouCountdown -= 1 }
+        }
+    }
+
+    private func kugouFailureText(
+        _ error: Error, action: String
+    ) -> String {
+        if let failure = error
+            as? KugouClient.KugouLoginFailure {
+            if !failure.message.isEmpty {
+                return failure.message
+            }
+            switch failure.code {
+            case 20015:
+                return "验证码发送太频繁，请稍后再试"
+            case 20016:
+                return "今日验证码次数已达上限，明天再试"
+            case 20017:
+                return "需要安全验证，请稍后重试，或用下方官方登录页登录"
+            case 0:
+                return "\(action)失败：服务端回包看不懂，已记探针"
+            default:
+                return "\(action)失败（错误码 \(failure.code)）"
+            }
+        }
+        return "\(action)失败：\(error.localizedDescription)"
+    }
+
+    private func sendKugouCode() {
+        kugouSending = true
+        kugouLoginMessage = nil
+        let mobile = kugouMobile
+        Task {
+            do {
+                try await KugouClient.shared
+                    .sendKugouMobileCode(mobile: mobile)
+                kugouCountdown = 60
+                kugouLoginMessage = "验证码已发送，注意查收短信"
+            } catch {
+                kugouLoginMessage = kugouFailureText(
+                    error, action: "发送验证码")
+            }
+            kugouSending = false
+        }
+    }
+
+    private func loginKugouSms() {
+        kugouLoggingIn = true
+        kugouLoginMessage = nil
+        let mobile = kugouMobile
+        let code = kugouCode
+        Task {
+            do {
+                let result = try await KugouClient.shared
+                    .loginKugouByVerifyCode(
+                        mobile: mobile, code: code)
+                let accepted = await loginService
+                    .kugouAcceptAppLogin(result)
+                if !accepted {
+                    kugouLoginMessage = "登录成功但保存失败，请重试"
+                }
+            } catch {
+                kugouLoginMessage = kugouFailureText(
+                    error, action: "登录")
+            }
+            kugouLoggingIn = false
+        }
     }
 
     private var qrBody: some View {

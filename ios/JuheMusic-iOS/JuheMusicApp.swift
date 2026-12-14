@@ -34,6 +34,11 @@ struct JuheMusicApp: App {
                 .environmentObject(downloadService)
                 .task {
                     await playbackService.restoreFromSnapshotIfNeeded()
+                    // v131：酷狗冷启动补刷（距上次续期/
+                    // 登录成功 >24h 且 token 在手才刷，
+                    // 不等过期；判定真值表见 KugouClient）。
+                    await KugouClient.shared
+                        .refreshKugouIfStaleOnColdStart()
                 }
                 .onOpenURL { url in
                     // QQ SDK 一键登录的回调入口（v7 占位，未接通）。

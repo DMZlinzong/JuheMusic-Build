@@ -1639,6 +1639,50 @@ final class LoginService: NSObject, ObservableObject {
         return true
     }
 
+    /// v131：酷狗 App 短信登录落盘（provider=
+    /// "kugouapp"，token 为 app token 可 login_by_token
+    /// 续期）。落盘后立即强制续期一次验通路（探针
+    /// kg-auth 记结果）；验通路失败不回滚登录——
+    /// token 已在手，收藏同步会再走续期重试路。
+    func kugouAcceptAppLogin(
+        _ result: KugouClient.KugouAppLoginResult
+    ) async -> Bool {
+        guard !result.token.isEmpty,
+              !result.userid.isEmpty, result.userid != "0" else {
+            return false
+        }
+        let credential = KugouClient.cookieHeader(from: [
+            "token": result.token,
+            "userid": result.userid,
+            "kg_mid": result.mid,
+            "kg_dfid": result.dfid,
+            "NickName": result.nickname,
+        ])
+        let displayName = result.nickname.isEmpty
+            ? "酷狗用户\(result.userid)" : result.nickname
+        var session = MusicSession(
+            source: .kugou, accountID: result.userid, server: nil,
+            provider: "kugouapp", revision: 0,
+            credential: credential,
+            expiresAt: nil,
+            displayName: displayName)
+        session.kugouToken = result.token
+        session.kugouMid = result.mid
+        session.kugouDfid = result.dfid
+        sessionStore.save(session)
+        await MainActor.run {
+            self.state = .success
+            self.statusDetail = "酷狗短信登录成功（\(displayName)）"
+        }
+        AppNotice.shared.show("酷狗音乐登录成功")
+        // 立即验通路：force 跳过 30 秒抑制窗（冷启动
+        // 刚续失败的场景正是要验的新 token）。
+        let auth = KugouClient.auth(for: session)
+        _ = await KugouClient.shared.refreshTokenOnce(
+            auth: auth, session: session, force: true)
+        return true
+    }
+
     // MARK: - 工具
 
     private func fail(_ message: String) {

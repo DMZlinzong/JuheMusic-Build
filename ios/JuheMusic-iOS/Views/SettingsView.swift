@@ -10,6 +10,8 @@ struct SettingsView: View {
     @State private var cacheSizeText = ""
     @State private var kugouAuthProbeText = ""
     @State private var kugouLikedProbeText = ""
+    @State private var kugouLoginProbeText = ""
+    @State private var kugouExpired = false
     @State private var cacheCleared = false
 
     var body: some View {
@@ -18,7 +20,7 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v130")
+                        Text("iOS 版 v131")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
@@ -38,6 +40,21 @@ struct SettingsView: View {
                                sessionStore.isLoggedIn(source) {
                                 Text(session.displayName ?? session.accountID)
                                     .foregroundStyle(.secondary)
+                                // v131：酷狗已过期（续期回
+                                // 20018）显「已过期」点按直达
+                                // 短信登录页；未过期也留
+                                // 「重新登录」换 app token。
+                                if source == .kugou {
+                                    Button(kugouExpired
+                                        ? "已过期，点此登录"
+                                        : "重新登录") {
+                                        loginSource = .kugou
+                                        showLoginSheet = true
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .foregroundStyle(kugouExpired
+                                        ? .red : .accentColor)
+                                }
                                 Button("退出") {
                                     sessionStore.clear(source)
                                 }
@@ -60,6 +77,12 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                     Text(kugouLikedProbeText.isEmpty
                         ? "kg-liked 暂无记录" : kugouLikedProbeText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    // v131：短信登录探针第三行（只记事件
+                    // 与码、手机号脱敏）。
+                    Text(kugouLoginProbeText.isEmpty
+                        ? "kg-login 暂无记录" : kugouLoginProbeText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -105,6 +128,10 @@ struct SettingsView: View {
             KugouClient.shared.lastTokenRefreshProbe
         kugouLikedProbeText =
             KugouClient.shared.lastLikedFetchProbe
+        kugouLoginProbeText =
+            KugouClient.shared.lastLoginProbe
+        kugouExpired =
+            KugouClient.shared.kugouTokenExpiredFlag
     }
 
     private func updateCacheSize() {
