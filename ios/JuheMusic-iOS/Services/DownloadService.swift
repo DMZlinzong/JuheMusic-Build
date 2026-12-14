@@ -156,8 +156,9 @@ final class DownloadService: ObservableObject {
                 // 下载页据此显示标题/歌手并可点播（只靠文件名
                 // 「歌手 - 歌名」反解是兜底，登记表是正路）。
                 Self.registerDownloadedSong(song)
-                // 播放过的歌下次不用再走网络：同步一份进播放缓存。
-                resolver.storeDownloadedFile(destination, for: song, quality: quality)
+                // v126：下载成功后不再把音频完整复制进播放缓存
+                // （一首下载占两份）。离线播放由 PlaybackCache
+                // .downloadedFile(for:) 直读下载目录，音质不变。
             } catch {
                 await setState(.failed(message: (error as? SourceError)?.displayMessage ?? error.localizedDescription), for: key)
                 throw error

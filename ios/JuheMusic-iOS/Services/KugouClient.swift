@@ -1,3 +1,4 @@
+import CommonCrypto
 import CryptoKit
 import Foundation
 
@@ -32,9 +33,15 @@ enum KugouError: LocalizedError {
     case noPlayURL(String)
     case network(String)
     case invalidResponse
+    /// v126：服务端明确回 token 过期（网关 status=0 +
+    /// error_code=20010，无文案；安卓线活体探针实证）。
+    /// 调用方据此走一次静默续期 + 原请求重试，续不上才
+    /// 转 authRequired 明示重新登录，不静默装正常。
+    case tokenExpired(String)
 
     var errorDescription: String? {
         switch self {
+        case .tokenExpired(let message): return message
         case .authRequired(let message): return message
         case .vipRequired(let message): return message
         case .noPlayURL(let message): return message
@@ -111,6 +118,24 @@ final class KugouClient {
     private static let lastWriteRawProbeDefaultsKey =
         "juhe.kugou.lastWriteRawProbe"
 
+    /// v126：酷狗 token 续期全链探针（kg-auth 口径，只记
+    /// 事件与结果码、绝不记 token 值）：expired / refresh
+    /// ok / refresh fail code=… / notoken / badresp /
+    /// suppressed。落盘粘性同 lastCollectionProbe，续期
+    /// 事件同时写入 lastCollectionProbe 借现有诊断行露出。
+    private(set) var lastTokenRefreshProbe: String = "" {
+        didSet {
+            UserDefaults.standard.set(
+                lastTokenRefreshProbe,
+                forKey: Self.lastTokenRefreshProbeDefaultsKey)
+        }
+    }
+    private static let lastTokenRefreshProbeDefaultsKey =
+        "juhe.kugou.lastTokenRefreshProbe"
+    /// v126：续期防环抑制窗（安卓线 30 秒口径）——窗内
+    /// 再遇过期不重复续，避免同步多槽连环打续期端点。
+    private var lastRefreshAttemptAt: Date?
+
     /// v89（二期）：hash（小写）→ fileid 缓存——喜欢单全量
     /// 拉取与 fileid 扫描时顺手填，删收藏时优先命中（同
     /// Mineradio kugouLikeFileIdByHash）；加/删成功后按
@@ -124,6 +149,8 @@ final class KugouClient {
             forKey: Self.lastUncollectProbeDefaultsKey) ?? ""
         lastWriteRawProbe = UserDefaults.standard.string(
             forKey: Self.lastWriteRawProbeDefaultsKey) ?? ""
+        lastTokenRefreshProbe = UserDefaults.standard.string(
+            forKey: Self.lastTokenRefreshProbeDefaultsKey) ?? ""
     }
 
     // MARK: - 常量区（签名细节单点收纳，盐轮换时只改这里，B.4）
@@ -309,6 +336,333 @@ final class KugouClient {
         auth.loggedIn = hasUserid || auth.loggedIn
         auth.playbackReady = hasUserid && !auth.token.isEmpty
         return auth
+    }
+
+    // MARK: - token 静默续期（v126，login_by_token）
+
+    /// 续期守卫真值表（先表后码，防安卓 v18.40 守卫/判空
+    /// 写反重蹈）：
+    /// | token | userid | 距上次续期 | 期望 |
+    /// | 空 | 任意 | 任意 | 不续（notoken） |
+    /// | 非空 | 空或"0" | 任意 | 不续（notoken） |
+    /// | 非空 | 有效 | <30 秒 | 不续（suppressed 防环） |
+    /// | 非空 | 有效 | 无记录或 ≥30 秒 | 续一次 |
+    /// 续期回包：status=1 且新 token 非空 → 落盘 + 重试；
+    /// status=1 但新 token 空 → badresp 不重试；
+    /// status≠1 → fail code=<error_code> 不重试。
+    private func noteRefreshProbe(_ event: String) {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        let text = "kg-auth \(formatter.string(from: Date())) \(event)"
+        lastTokenRefreshProbe = text
+        lastCollectionProbe = text
+    }
+
+    /// AES-256-CBC/PKCS7（CommonCrypto）：key/iv 为 ASCII
+    /// 字节串（32/16 字节），密文十六进制小写进出。
+    private static func aesCBC(
+        _ data: Data, key: String, iv: String, encrypt: Bool
+    ) -> Data? {
+        let keyBytes = [UInt8](key.utf8)
+        let ivBytes = [UInt8](iv.utf8)
+        guard keyBytes.count == kCCKeySizeAES256,
+              ivBytes.count == kCCBlockSizeAES128 else { return nil }
+        var out = [UInt8](repeating: 0, count: data.count + kCCBlockSizeAES128)
+        var outLength = 0
+        let status = CCCrypt(
+            CCOperation(encrypt ? kCCEncrypt : kCCDecrypt),
+            CCAlgorithm(kCCAlgorithmAES),
+            CCOptions(kCCOptionPKCS7Padding),
+            keyBytes, keyBytes.count, ivBytes,
+            [UInt8](data), data.count,
+            &out, out.count, &outLength)
+        guard status == kCCSuccess else { return nil }
+        return Data(out[..<outLength])
+    }
+
+    private static func hexString(_ data: Data) -> String {
+        data.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func dataFromHex(_ hex: String) -> Data? {
+        let chars = [Character](hex)
+        guard chars.count % 2 == 0 else { return nil }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(chars.count / 2)
+        var index = 0
+        while index < chars.count {
+            guard let byte = UInt8(
+                String(chars[index...index + 1]), radix: 16)
+            else { return nil }
+            bytes.append(byte)
+            index += 2
+        }
+        return Data(bytes)
+    }
+
+    /// RSA 裸 modPow（KuGouMusicApi cryptoRSAEncrypt 原样）：
+    /// 明文左对齐零填充到 128 字节后 m^65537 mod n，
+    /// 输出定长 256 位小写 hex。模数为标准版公钥
+    /// （publicRasKey 的 modulus，e=65537）。
+    private static let rsaModulusHex =
+        "c8006ed03842d2628209bd314984ca5ed6cfe06e30c95f9d4704d9c49791d7a9"
+        + "35ba950ecb0bc8ebf5f5994f0bac927a7eb151b3c1de343303fa539c83136e"
+        + "ccfd7d7e511e2dbce18eaa9f784c9b50d443e75865979e0a5e216e46c68406"
+        + "6a8d6b998580bbaa22d73f5790286bb14742e83244e44db6d707ffe162c5c7"
+        + "002d45"
+
+    private static func rsaRawEncryptHex(_ plaintext: String) -> String? {
+        guard let modulusData = dataFromHex(rsaModulusHex) else {
+            return nil
+        }
+        let modulus = [UInt8](modulusData)
+        var message = [UInt8](plaintext.utf8)
+        guard message.count <= modulus.count else { return nil }
+        message += [UInt8](
+            repeating: 0, count: modulus.count - message.count)
+        // 大整数（大端字节序）modmul：double-and-add，
+        // 不变式 result < modulus，左移/相加后至多减一次。
+        func normalized(_ value: [UInt8]) -> [UInt8] {
+            var out = value
+            while out.count > 1, out.first == 0 { out.removeFirst() }
+            return out
+        }
+        func compare(_ a: [UInt8], _ b: [UInt8]) -> Int {
+            let x = normalized(a)
+            let y = normalized(b)
+            if x.count != y.count { return x.count < y.count ? -1 : 1 }
+            for index in x.indices where x[index] != y[index] {
+                return x[index] < y[index] ? -1 : 1
+            }
+            return 0
+        }
+        func subtract(_ a: [UInt8], _ b: [UInt8]) -> [UInt8] {
+            var out = [UInt8](repeating: 0, count: a.count)
+            var borrow = 0
+            for index in stride(from: a.count - 1, through: 0, by: -1) {
+                let subtrahend = index >= a.count - b.count
+                    ? Int(b[index - (a.count - b.count)]) : 0
+                var value = Int(a[index]) - subtrahend - borrow
+                if value < 0 { value += 256; borrow = 1 } else { borrow = 0 }
+                out[index] = UInt8(value)
+            }
+            return normalized(out)
+        }
+        func add(_ a: [UInt8], _ b: [UInt8]) -> [UInt8] {
+            let count = max(a.count, b.count)
+            var out = [UInt8](repeating: 0, count: count + 1)
+            var carry = 0
+            for offset in 0..<count {
+                let av = offset < a.count
+                    ? Int(a[a.count - 1 - offset]) : 0
+                let bv = offset < b.count
+                    ? Int(b[b.count - 1 - offset]) : 0
+                let sum = av + bv + carry
+                out[count - offset] = UInt8(sum % 256)
+                carry = sum / 256
+            }
+            out[0] = UInt8(carry)
+            return normalized(out)
+        }
+        func shiftLeftOne(_ a: [UInt8]) -> [UInt8] {
+            var out = [UInt8](repeating: 0, count: a.count + 1)
+            var carry: UInt8 = 0
+            for index in stride(from: a.count - 1, through: 0, by: -1) {
+                out[index + 1] = (a[index] << 1) | carry
+                carry = a[index] >> 7
+            }
+            out[0] = carry
+            return normalized(out)
+        }
+        func modMul(_ a: [UInt8], _ b: [UInt8]) -> [UInt8] {
+            var result: [UInt8] = [0]
+            for byte in b {
+                for bit in stride(from: 7, through: 0, by: -1) {
+                    result = shiftLeftOne(result)
+                    if compare(result, modulus) >= 0 {
+                        result = subtract(result, modulus)
+                    }
+                    if (byte >> UInt8(bit)) & 1 == 1 {
+                        result = add(result, a)
+                        if compare(result, modulus) >= 0 {
+                            result = subtract(result, modulus)
+                        }
+                    }
+                }
+            }
+            return result
+        }
+        var result: [UInt8] = [1]
+        let exponent = 65537
+        for bit in stride(from: 16, through: 0, by: -1) {
+            result = modMul(result, result)
+            if (exponent >> bit) & 1 == 1 {
+                result = modMul(result, message)
+            }
+        }
+        let padded = [UInt8](
+            repeating: 0, count: max(0, modulus.count - result.count))
+            + result
+        return hexString(Data(padded))
+    }
+
+    /// 静默续期一次（login_by_token，KuGouMusicApi
+    /// login_token.js + util/crypto.js + util/request.js
+    /// 安卓签名原样复刻，标准版非 lite）：
+    /// p3=AES 固定 key/iv 加密 {clienttime,token}；
+    /// params=随机 tempKey 派生 AES 加密 {}；
+    /// pk=RSA 裸加密 {clienttime_ms,key:tempKey}；
+    /// 查询参数走安卓签名（androidSalt 包夹排序参数+body）。
+    /// 成功：新 token 经 SessionStore 落盘（kugouToken
+    /// 直存 + credential 串内 token 原位替换），回新 auth；
+    /// 失败回 nil 并落探针（只记码，不记 token 值）。
+    func refreshTokenOnce(
+        auth: KugouAuth, session: MusicSession?
+    ) async -> KugouAuth? {
+        let hasUserid = !auth.userid.isEmpty && auth.userid != "0"
+        guard !auth.token.isEmpty, hasUserid else {
+            noteRefreshProbe("refresh fail notoken")
+            return nil
+        }
+        if let last = lastRefreshAttemptAt,
+           Date().timeIntervalSince(last) < 30 {
+            noteRefreshProbe("refresh suppressed")
+            return nil
+        }
+        lastRefreshAttemptAt = Date()
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let nowSec = nowMs / 1000
+        let p3Plain = "{\"clienttime\":\(nowSec),"
+            + "\"token\":\(Self.jsonString(auth.token))}"
+        guard let p3Data = Self.aesCBC(
+                Data(p3Plain.utf8),
+                key: "90b8382a1bb4ccdcf063102053fd75b8",
+                iv: "f063102053fd75b8", encrypt: true)
+        else {
+            noteRefreshProbe("refresh fail badresp")
+            return nil
+        }
+        let tempKey = String(
+            (0..<16).map { _ in
+                "abcdefghijklmnopqrstuvwxyz0123456789"
+                    .randomElement() ?? "a"
+            })
+        let derivedKey = String(Self.md5Hex(tempKey).prefix(32))
+        let derivedIV = String(derivedKey.suffix(16))
+        guard let paramsData = Self.aesCBC(
+                Data("{}".utf8), key: derivedKey, iv: derivedIV,
+                encrypt: true),
+              let pk = Self.rsaRawEncryptHex(
+                "{\"clienttime_ms\":\(nowMs),"
+                    + "\"key\":\(Self.jsonString(tempKey))}")
+        else {
+            noteRefreshProbe("refresh fail badresp")
+            return nil
+        }
+        let bodyText = Self.jsonObject([
+            ("dfid", Self.jsonString(auth.dfid)),
+            ("p3", Self.jsonString(Self.hexString(p3Data))),
+            ("plat", "1"),
+            ("t1", "0"),
+            ("t2", "0"),
+            ("t3", Self.jsonString("MCwwLDAsMCwwLDAsMCwwLDA=")),
+            ("pk", Self.jsonString(pk)),
+            ("params", Self.jsonString(Self.hexString(paramsData))),
+            ("userid", String(Int64(auth.userid) ?? 0)),
+            ("clienttime_ms", String(nowMs)),
+        ])
+        var query: [String: String] = [
+            "dfid": auth.dfid,
+            "mid": auth.mid,
+            "uuid": "-",
+            "appid": String(Self.androidAppID),
+            "clientver": "20489",
+            "clienttime": String(nowSec),
+            "token": auth.token,
+            "userid": auth.userid,
+        ]
+        let paramsString = query.keys.sorted()
+            .map { "\($0)=\(query[$0] ?? "")" }
+            .joined()
+        query["signature"] = Self.md5Hex(
+            Self.androidSalt + paramsString + bodyText + Self.androidSalt)
+        guard let url = Self.makeURL(
+            "https://login.user.kugou.com/v5/login_by_token",
+            query: query.keys.sorted().map { ($0, query[$0] ?? "") })
+        else {
+            noteRefreshProbe("refresh fail badresp")
+            return nil
+        }
+        var headers = Self.baseHeaders(auth: auth)
+        headers["User-Agent"] =
+            "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi"
+        headers["Content-Type"] = "application/json"
+        headers["dfid"] = auth.dfid
+        headers["mid"] = auth.mid
+        headers["clienttime"] = String(nowSec)
+        let json: [String: Any]
+        do {
+            json = try await requestJSONPost(
+                url: url, headers: headers, body: bodyText)
+        } catch {
+            noteRefreshProbe(
+                "refresh error \(Self.shortError(error))")
+            return nil
+        }
+        guard KugouJSON.num(json, "status") == 1 else {
+            let code = KugouJSON.num(json, "error_code")
+            noteRefreshProbe("refresh fail code=\(code)")
+            return nil
+        }
+        let data = KugouJSON.obj(json, "data")
+        var newToken = ""
+        var newUserid = KugouJSON.str(data, "userid")
+        let secuParams = KugouJSON.str(data, "secu_params")
+        if !secuParams.isEmpty,
+           let cipher = Self.dataFromHex(secuParams),
+           let plain = Self.aesCBC(
+               cipher, key: derivedKey, iv: derivedIV,
+               encrypt: false),
+           let text = String(data: plain, encoding: .utf8) {
+            if let parsed = KugouJSON.parse(plain) {
+                newToken = Self.firstText(parsed, ["token"])
+                let parsedUserid = KugouJSON.str(parsed, "userid")
+                if !parsedUserid.isEmpty { newUserid = parsedUserid }
+            } else {
+                newToken = text.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            }
+        }
+        if newToken.isEmpty {
+            newToken = Self.firstText(data, ["token"])
+        }
+        guard !newToken.isEmpty else {
+            noteRefreshProbe("refresh fail badresp")
+            return nil
+        }
+        // 落盘：kugouToken 直存 + credential 串内 token 原位
+        // 替换（安卓 kgReplaceToken 口径），userid 有新值一并换。
+        if var updated = SessionStore.shared.session(for: .kugou)
+            ?? session {
+            updated.kugouToken = newToken
+            var cookie = Self.parseCookieString(
+                updated.credential ?? "")
+            cookie["token"] = newToken
+            if !newUserid.isEmpty, newUserid != "0" {
+                cookie["userid"] = newUserid
+            }
+            updated.credential = Self.cookieHeader(from: cookie)
+            SessionStore.shared.save(updated)
+        }
+        var refreshed = auth
+        refreshed.token = newToken
+        if !newUserid.isEmpty, newUserid != "0" {
+            refreshed.userid = newUserid
+        }
+        refreshed.playbackReady = true
+        noteRefreshProbe("refresh ok")
+        return refreshed
     }
 
     /// 收割拼串：按优先级序在前拼（空值不收），其余键按名
@@ -691,7 +1045,21 @@ final class KugouClient {
     private enum PlayOutcome {
         case url(String, level: String)
         case restricted(message: String, vip: Bool, login: Bool)
+        /// v126：回包带 error_code/errcode=20010（死 token）。
+        case expired
         case miss
+    }
+
+    /// v126：回包是否带过期码 20010（顶层或 data 层，
+    /// error_code / errcode 两名都认）。
+    private static func hasExpiredCode(
+        _ json: [String: Any]
+    ) -> Bool {
+        let data = KugouJSON.obj(json, "data")
+        return [KugouJSON.num(json, "error_code"),
+                KugouJSON.num(json, "errcode"),
+                KugouJSON.num(data, "error_code"),
+                KugouJSON.num(data, "errcode")].contains(20010)
     }
 
     /// 音质链候选（KUGOU_QUALITY_CHAIN 移植）：Res（Hi-Res）
@@ -751,11 +1119,38 @@ final class KugouClient {
         song: Song, quality: AudioQuality, session: MusicSession?
     ) async throws -> (url: String, level: String) {
         let auth = Self.auth(for: session)
+        do {
+            return try await resolvePlayURLAttempt(
+                song: song, quality: quality, auth: auth)
+        } catch KugouError.tokenExpired {
+            // v126：取址遇过期先静默续期一次，成功整路重试
+            // 一次；续不上明示重新登录。游客无 token 不会
+            // 进这里（attempt 只在 playbackReady 时抛过期）。
+            guard let refreshed = await refreshTokenOnce(
+                auth: auth, session: session)
+            else {
+                throw KugouError.authRequired(
+                    "酷狗登录已过期，请重新登录酷狗音乐")
+            }
+            do {
+                return try await resolvePlayURLAttempt(
+                    song: song, quality: quality, auth: refreshed)
+            } catch KugouError.tokenExpired {
+                throw KugouError.authRequired(
+                    "酷狗登录已过期，请重新登录酷狗音乐")
+            }
+        }
+    }
+
+    private func resolvePlayURLAttempt(
+        song: Song, quality: AudioQuality, auth: KugouAuth
+    ) async throws -> (url: String, level: String) {
         let candidates = Self.hashCandidates(song: song, quality: quality)
         guard !candidates.isEmpty else {
             throw KugouError.noPlayURL("缺少酷狗歌曲 hash")
         }
         var lastRestricted: (message: String, vip: Bool, login: Bool)?
+        var sawExpired = false
         for candidate in candidates {
             if auth.playbackReady {
                 let h5 = await playViaH5(
@@ -766,6 +1161,8 @@ final class KugouClient {
                     return (Self.upgradeToHTTPS(url), level)
                 case .restricted(let message, let vip, let login):
                     lastRestricted = (message, vip, login)
+                case .expired:
+                    sawExpired = true
                 case .miss:
                     break
                 }
@@ -777,6 +1174,8 @@ final class KugouClient {
                 return (Self.upgradeToHTTPS(url), level)
             case .restricted(let message, let vip, let login):
                 lastRestricted = (message, vip, login)
+            case .expired:
+                sawExpired = true
             case .miss:
                 break
             }
@@ -787,11 +1186,27 @@ final class KugouClient {
                 return (Self.upgradeToHTTPS(url), level)
             case .restricted(let message, let vip, let login):
                 lastRestricted = (message, vip, login)
+            case .expired:
+                sawExpired = true
             case .miss:
                 break
             }
         }
+        // v126 真值表：带 token 且（见 20010 或登录受限）
+        // → tokenExpired 供上层续期；游客登录受限不续、
+        // 照旧 authRequired；会员受限不续、照旧 vipRequired。
+        if auth.playbackReady, sawExpired {
+            noteRefreshProbe("expired code=20010 path=play")
+            throw KugouError.tokenExpired(
+                "酷狗登录已过期，请重新登录酷狗音乐")
+        }
         if let last = lastRestricted {
+            if auth.playbackReady, last.login, !last.vip {
+                throw KugouError.tokenExpired(
+                    last.message.isEmpty
+                        ? "酷狗登录已过期，请重新登录酷狗音乐"
+                        : last.message)
+            }
             if last.vip {
                 throw KugouError.vipRequired(
                     last.message.isEmpty
@@ -899,6 +1314,7 @@ final class KugouClient {
         headers["x-router"] = "trackercdn.kugou.com"
         guard let json = try? await requestJSON(url: url, headers: headers)
         else { return .miss }
+        if Self.hasExpiredCode(json) { return .expired }
         let playURL = Self.pickPlayUrl(json)
         if KugouJSON.num(json, "status") == 1, !playURL.isEmpty {
             return .url(playURL, level: level)
@@ -934,6 +1350,7 @@ final class KugouClient {
         headers["Referer"] = "https://m.kugou.com/"
         guard let json = try? await requestJSON(url: url, headers: headers)
         else { return .miss }
+        if Self.hasExpiredCode(json) { return .expired }
         let playURL = Self.firstText(json, ["url", "backup_url"])
         if KugouJSON.num(json, "status") == 1, !playURL.isEmpty {
             return .url(
@@ -978,6 +1395,7 @@ final class KugouClient {
         guard let json = try? await requestJSON(
             url: url, headers: Self.baseHeaders(auth: auth))
         else { return .miss }
+        if Self.hasExpiredCode(json) { return .expired }
         let data = json["data"] as? [String: Any]
         let playURL = Self.firstText(data, ["play_url", "play_backup_url"])
         if KugouJSON.num(json, "status") == 1, !playURL.isEmpty {
@@ -1150,6 +1568,15 @@ final class KugouClient {
             url: url, headers: headers, body: bodyText,
             bypassCache: bypassCache)
         if json["status"] != nil, KugouJSON.num(json, "status") == 0 {
+            // v126：死 token 网关回 status=0 + error_code=
+            // 20010 且无文案（安卓线活体探针实证）——单独
+            // 抛 tokenExpired 供上层续期重试，不再报一句
+            // 看不懂的「网关返回失败」装 0 首。
+            if KugouJSON.num(json, "error_code") == 20010 {
+                noteRefreshProbe("expired code=20010 path=\(path)")
+                throw KugouError.tokenExpired(
+                    "酷狗登录已过期，请重新登录酷狗音乐")
+            }
             let message = Self.firstText(json, ["error", "msg", "message"])
             throw KugouError.network(
                 message.isEmpty ? "酷狗网关返回失败" : message)
@@ -1189,6 +1616,15 @@ final class KugouClient {
         let compact = noteWriteReply(
             isAdd: isAdd, httpStatus: httpStatus, rawBody: rawBody)
         if json["status"] != nil, KugouJSON.num(json, "status") == 0 {
+            // v126：死 token 网关回 status=0 + error_code=
+            // 20010 且无文案（安卓线活体探针实证）——单独
+            // 抛 tokenExpired 供上层续期重试，不再报一句
+            // 看不懂的「网关返回失败」装 0 首。
+            if KugouJSON.num(json, "error_code") == 20010 {
+                noteRefreshProbe("expired code=20010 path=\(path)")
+                throw KugouError.tokenExpired(
+                    "酷狗登录已过期，请重新登录酷狗音乐")
+            }
             let message = Self.firstText(json, ["error", "msg", "message"])
             throw KugouError.network(
                 message.isEmpty ? "酷狗网关返回失败" : message)
@@ -1632,6 +2068,30 @@ final class KugouClient {
             throw KugouError.authRequired(
                 "收藏同步需完整登录（缺 token），请重新登录酷狗")
         }
+        do {
+            return try await likedSongs(auth: auth)
+        } catch KugouError.tokenExpired {
+            // v126：过期先静默续期一次，成功以新 auth 重试
+            // 原拉取一次；续不上明示重新登录，不回 0 首装正常。
+            guard let refreshed = await refreshTokenOnce(
+                auth: auth, session: session)
+            else {
+                throw KugouError.authRequired(
+                    "酷狗登录已过期，请重新登录酷狗音乐")
+            }
+            do {
+                return try await likedSongs(auth: refreshed)
+            } catch KugouError.tokenExpired {
+                throw KugouError.authRequired(
+                    "酷狗登录已过期，请重新登录酷狗音乐")
+            }
+        }
+    }
+
+    private func likedSongs(
+        auth: KugouAuth
+    ) async throws -> (songs: [Song], total: Int,
+                       claim: FavoriteListClaim) {
         guard let claim = try await claimFavoriteList(auth: auth)
         else {
             throw KugouError.network("未找到酷狗「我喜欢」歌单")
@@ -1655,9 +2115,28 @@ final class KugouClient {
     func likedFingerprint(session: MusicSession) async -> String? {
         let auth = Self.auth(for: session)
         guard auth.playbackReady else { return nil }
-        guard let claim = try? await claimFavoriteList(auth: auth)
-        else { return nil }
-        return "id\(claim.listId)|c\(claim.total)"
+        do {
+            let claim = try await claimFavoriteList(auth: auth)
+            guard let claim else { return nil }
+            return "id\(claim.listId)|c\(claim.total)"
+        } catch KugouError.tokenExpired {
+            // v126：指纹路遇过期同样续期一次再认领（30 秒
+            // 抑制窗防与全量同步连环续）；续不上回 nil 跳过
+            // 本槽，全量路会明示重新登录。
+            guard let refreshed = await refreshTokenOnce(
+                auth: auth, session: session)
+            else { return nil }
+            let claim: FavoriteListClaim?
+            do {
+                claim = try await claimFavoriteList(auth: refreshed)
+            } catch {
+                return nil
+            }
+            guard let claim else { return nil }
+            return "id\(claim.listId)|c\(claim.total)"
+        } catch {
+            return nil
+        }
     }
 
     /// 在一批条目里按 hash 找 fileid（顺手把扫到的条目全
@@ -1870,6 +2349,32 @@ final class KugouClient {
         song: Song, collected: Bool, session: MusicSession
     ) async throws {
         let auth = Self.auth(for: session)
+        do {
+            try await setCollectedAttempt(
+                song: song, collected: collected, auth: auth)
+        } catch KugouError.tokenExpired {
+            // v126：收藏写遇过期续期一次再整路重试；
+            // 续不上明示重新登录（上层回滚乐观态）。
+            guard let refreshed = await refreshTokenOnce(
+                auth: auth, session: session)
+            else {
+                throw KugouError.authRequired(
+                    "酷狗登录已过期，请重新登录酷狗音乐")
+            }
+            do {
+                try await setCollectedAttempt(
+                    song: song, collected: collected,
+                    auth: refreshed)
+            } catch KugouError.tokenExpired {
+                throw KugouError.authRequired(
+                    "酷狗登录已过期，请重新登录酷狗音乐")
+            }
+        }
+    }
+
+    private func setCollectedAttempt(
+        song: Song, collected: Bool, auth: KugouAuth
+    ) async throws {
         let hash = song.id
             .trimmingCharacters(in: .whitespaces).lowercased()
         guard !hash.isEmpty else {

@@ -26,7 +26,7 @@ struct MiniPlayerBar: View {
                     Text(song.title)
                         .font(.subheadline)
                         .lineLimit(1)
-                    Text(song.artist)
+                    Text("\(song.artist) · \(song.sourceLabel ?? song.source.displayName)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -243,6 +243,14 @@ struct PlayerView: View {
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.65))
                     .lineLimit(1)
+                // v126：平台来源小字（用户 2026-12-07 拍板），
+                // 口径与首页收藏行一致，只会出现网易云/QQ音乐/酷狗。
+                if let song = playback.currentSong {
+                    Text(song.sourceLabel ?? song.source.displayName)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.5))
+                        .lineLimit(1)
+                }
             }
             .padding(.horizontal, 52)
             HStack {

@@ -73,11 +73,6 @@ final class AudioSourceResolver {
         throw SourceError.noURLReturned
     }
 
-    /// 把已下载的音频文件同步一份进播放缓存（供 DownloadService 调用；
-    /// 播放过的歌下次不用再走网络取链接，与安卓 v3“缓存复制”的思路一致）。
-    func storeDownloadedFile(_ fileURL: URL, for song: Song, quality: AudioQuality) {
-        cache.storeDownloadedFile(fileURL, for: song, quality: quality)
-    }
 }
 
 /// 播放缓存：Caches/JuheMusicAudio，按“歌曲 id + 音质”分文件。
@@ -115,12 +110,50 @@ final class PlaybackCache {
         )
     }
 
-    /// 把已下载的音频文件拷一份进缓存（播放过的歌下次不用再走网络取链接，
-    /// 与安卓 v3“缓存复制”的思路一致：下载时复用播放缓存，播放时复用下载文件）。
-    func storeDownloadedFile(_ sourceURL: URL, for song: Song, quality: AudioQuality) {
-        let target = fileURL(for: song, quality: quality)
-        try? FileManager.default.removeItem(at: target)
-        try? FileManager.default.copyItem(at: sourceURL, to: target)
+    /// v126：老版本下载时复制进播放缓存的重复音频，一次性清掉。
+    /// UserDefaults 标记防重复执行；只删缓存目录
+    /// Caches/JuheMusicAudio，不动 Documents 下载目录。
+    /// 清理失败（目录枚举失败）不置位，下次启动重试。
+    func purgeLegacyDuplicatesOnce() {
+        let key = "JuheMusic.PlaybackCache.legacyDownloadDuplicatesPurged.v1"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil
+        ) else { return }
+        for url in urls {
+            try? FileManager.default.removeItem(at: url)
+        }
+        UserDefaults.standard.set(true, forKey: key)
+    }
+
+    /// v126：播放缓存上限 10 MB（用户 2026-12-07 拍板）。
+    static let maxCacheBytes: Int64 = 10 * 1024 * 1024
+
+    /// 超限时按修改时间最旧先删，直到回落上限以内。
+    /// 只动播放缓存目录，不触碰下载目录正式文件。
+    func enforceCacheLimit() {
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
+        )) ?? []
+        var entries: [(url: URL, size: Int64, date: Date)] = urls.map { url in
+            let values = try? url.resourceValues(
+                forKeys: [.fileSizeKey, .contentModificationDateKey]
+            )
+            return (
+                url,
+                Int64(values?.fileSize ?? 0),
+                values?.contentModificationDate ?? .distantPast
+            )
+        }
+        var total = entries.reduce(Int64(0)) { $0 + $1.size }
+        guard total > Self.maxCacheBytes else { return }
+        entries.sort { $0.date < $1.date }
+        for entry in entries where total > Self.maxCacheBytes {
+            if (try? FileManager.default.removeItem(at: entry.url)) != nil {
+                total -= entry.size
+            }
+        }
     }
 
     /// 离线文件：Documents/JuheMusic 下的同名已下载音频（任意后缀）。

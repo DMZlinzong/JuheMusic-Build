@@ -14,6 +14,11 @@ struct JuheMusicApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
+        // v126：首启一次性清老版本下载重复缓存，再执行
+        // 播放缓存 10 MB 上限；都在 resolver 创建之前，
+        // 只动 Caches/JuheMusicAudio，不动下载目录。
+        PlaybackCache.shared.purgeLegacyDuplicatesOnce()
+        PlaybackCache.shared.enforceCacheLimit()
         let api = DefaultMusicSourceAPI()
         let resolver = AudioSourceResolver(api: api)
         _playbackService = StateObject(wrappedValue: PlaybackService(resolver: resolver, api: api))
