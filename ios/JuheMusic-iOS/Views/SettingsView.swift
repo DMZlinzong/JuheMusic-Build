@@ -8,6 +8,8 @@ struct SettingsView: View {
     @State private var showLoginSheet = false
     @State private var loginSource: MusicSource = .qq
     @State private var cacheSizeText = ""
+    @State private var kugouAuthProbeText = ""
+    @State private var kugouLikedProbeText = ""
     @State private var cacheCleared = false
 
     var body: some View {
@@ -16,7 +18,7 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v126")
+                        Text("iOS 版 v127")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
@@ -49,6 +51,17 @@ struct SettingsView: View {
                             }
                         }
                     }
+                    // v127：酷狗续期/收藏探针直显（首页诊断行
+                    // v114 已删渲染，探针改露设置页酷狗行下；
+                    // 只记事件与码，不含 token 值）。
+                    Text(kugouAuthProbeText.isEmpty
+                        ? "kg-auth 暂无记录" : kugouAuthProbeText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(kugouLikedProbeText.isEmpty
+                        ? "kg-liked 暂无记录" : kugouLikedProbeText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 Section("播放缓存") {
@@ -72,8 +85,12 @@ struct SettingsView: View {
             .navigationTitle("设置")
             .task {
                 updateCacheSize()
+                updateKugouProbes()
             }
-            .onAppear { updateCacheSize() }
+            .onAppear {
+                updateCacheSize()
+                updateKugouProbes()
+            }
             .sheet(isPresented: $showLoginSheet, onDismiss: {
                 loginService.cancel()
             }) {
@@ -81,6 +98,13 @@ struct SettingsView: View {
                     .onAppear { loginService.startLogin(source: loginSource) }
             }
         }
+    }
+
+    private func updateKugouProbes() {
+        kugouAuthProbeText =
+            KugouClient.shared.lastTokenRefreshProbe
+        kugouLikedProbeText =
+            KugouClient.shared.lastLikedFetchProbe
     }
 
     private func updateCacheSize() {

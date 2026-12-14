@@ -132,6 +132,21 @@ final class KugouClient {
     }
     private static let lastTokenRefreshProbeDefaultsKey =
         "juhe.kugou.lastTokenRefreshProbe"
+
+    /// v127：最近一次酷狗收藏拉取结果探针（粘性落盘，
+    /// 设置页酷狗行下小字露出）：ok 首数/总数，或 fail
+    /// 阶段与原始错误短文。只记结果与码，不记 token 值。
+    /// v126 探针借首页诊断行露出，但诊断行 v114 已删
+    /// 渲染、用户看不到——v127 改设置页直显。
+    private(set) var lastLikedFetchProbe: String = "" {
+        didSet {
+            UserDefaults.standard.set(
+                lastLikedFetchProbe,
+                forKey: Self.lastLikedFetchProbeDefaultsKey)
+        }
+    }
+    private static let lastLikedFetchProbeDefaultsKey =
+        "juhe.kugou.lastLikedFetchProbe"
     /// v126：续期防环抑制窗（安卓线 30 秒口径）——窗内
     /// 再遇过期不重复续，避免同步多槽连环打续期端点。
     private var lastRefreshAttemptAt: Date?
@@ -151,6 +166,8 @@ final class KugouClient {
             forKey: Self.lastWriteRawProbeDefaultsKey) ?? ""
         lastTokenRefreshProbe = UserDefaults.standard.string(
             forKey: Self.lastTokenRefreshProbeDefaultsKey) ?? ""
+        lastLikedFetchProbe = UserDefaults.standard.string(
+            forKey: Self.lastLikedFetchProbeDefaultsKey) ?? ""
     }
 
     // MARK: - 常量区（签名细节单点收纳，盐轮换时只改这里，B.4）
@@ -350,13 +367,77 @@ final class KugouClient {
     /// 续期回包：status=1 且新 token 非空 → 落盘 + 重试；
     /// status=1 但新 token 空 → badresp 不重试；
     /// status≠1 → fail code=<error_code> 不重试。
+    /// v127：探针改事件链（旧事件不被新事件顶掉）：设置
+    /// 页一行截图要能分清「没触发 / 触发被拒 / 续上但
+    /// 重试仍失败」三支，单事件覆盖看不出顺序。链长
+    /// 超 320 字从头丢最旧段。
     private func noteRefreshProbe(_ event: String) {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "HH:mm:ss"
-        let text = "kg-auth \(formatter.string(from: Date())) \(event)"
-        lastTokenRefreshProbe = text
-        lastCollectionProbe = text
+        let segment =
+            "kg-auth \(formatter.string(from: Date())) \(event)"
+        var chain = lastTokenRefreshProbe.isEmpty
+            ? segment
+            : lastTokenRefreshProbe + " → " + segment
+        while chain.count > 320,
+              let cut = chain.range(of: " → ") {
+            chain = String(chain[cut.upperBound...])
+        }
+        lastTokenRefreshProbe = chain
+        lastCollectionProbe = chain
+    }
+
+    private func noteLikedFetchProbe(_ event: String) {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        lastLikedFetchProbe =
+            "kg-liked \(formatter.string(from: Date())) \(event)"
+    }
+
+    /// v127 鉴权类失败判定真值表（先表后码）：网关
+    /// status=0 时，原始 code 与文案先记探针，再按表
+    /// 决定是否抛 tokenExpired 触发续期+重试一次。
+    /// | code | 文案 | 期望 |
+    /// | 20010（死 token，安卓实证） | 任意 | 鉴权类，续期 |
+    /// | 20028（需验证/dfid 过期，公开实证） | 任意 | 鉴权类，续期 |
+    /// | 其他/无 | 含登录/token/过期/失效/鉴权/授权/验证 | 鉴权类，续期 |
+    /// | 其他/无 | 含会员/付费/vip 且无上行词 | 非鉴权，不续 |
+    /// | 其他/无 | 其他或空 | 非鉴权，不续，原错上抛 |
+    /// 续期失败时上层明示重新登录；非鉴权错误绝不被
+    /// 误报成过期（v126 只认 20010，其他码静默装 0 首
+    /// 且探针无痕，是本版要堵的支）。
+    private static let authFailureCodes: Set<Int> = [20010, 20028]
+
+    private static func gatewayFailure(
+        _ json: [String: Any]
+    ) -> (code: Int, message: String, isAuth: Bool) {
+        let data = KugouJSON.obj(json, "data")
+        let code = [
+            KugouJSON.num(json, "error_code"),
+            KugouJSON.num(json, "errcode"),
+            KugouJSON.num(json, "err_code"),
+            KugouJSON.num(json, "code"),
+            KugouJSON.num(data, "error_code"),
+            KugouJSON.num(data, "errcode"),
+            KugouJSON.num(data, "err_code"),
+            KugouJSON.num(data, "code"),
+        ].first { $0 != 0 } ?? 0
+        var message = firstText(json, ["error", "msg", "message"])
+        if message.isEmpty {
+            message = firstText(data, ["error", "msg", "message"])
+        }
+        if authFailureCodes.contains(code) {
+            return (code, message, true)
+        }
+        let lower = message.lowercased()
+        let authWords = ["登录", "token", "过期", "失效",
+                         "鉴权", "授权", "验证"]
+        if authWords.contains(where: { lower.contains($0) }) {
+            return (code, message, true)
+        }
+        return (code, message, false)
     }
 
     /// AES-256-CBC/PKCS7（CommonCrypto）：key/iv 为 ASCII
@@ -1045,21 +1126,29 @@ final class KugouClient {
     private enum PlayOutcome {
         case url(String, level: String)
         case restricted(message: String, vip: Bool, login: Bool)
-        /// v126：回包带 error_code/errcode=20010（死 token）。
-        case expired
+        /// v127：回包带鉴权类码（20010 死 token /
+        /// 20028 需验证），带原始码进探针。
+        case expired(code: Int)
         case miss
     }
 
-    /// v126：回包是否带过期码 20010（顶层或 data 层，
-    /// error_code / errcode 两名都认）。
-    private static func hasExpiredCode(
-        _ json: [String: Any]
-    ) -> Bool {
+    /// v127：回包带鉴权类码则回原始码（顶层或 data
+    /// 层，error_code/errcode/err_code/code 四名都认；
+    /// 码表同 gatewayFailure 真值表）。
+    private static func authFailureCode(
+        in json: [String: Any]
+    ) -> Int? {
         let data = KugouJSON.obj(json, "data")
-        return [KugouJSON.num(json, "error_code"),
-                KugouJSON.num(json, "errcode"),
-                KugouJSON.num(data, "error_code"),
-                KugouJSON.num(data, "errcode")].contains(20010)
+        return [
+            KugouJSON.num(json, "error_code"),
+            KugouJSON.num(json, "errcode"),
+            KugouJSON.num(json, "err_code"),
+            KugouJSON.num(json, "code"),
+            KugouJSON.num(data, "error_code"),
+            KugouJSON.num(data, "errcode"),
+            KugouJSON.num(data, "err_code"),
+            KugouJSON.num(data, "code"),
+        ].first { authFailureCodes.contains($0) }
     }
 
     /// 音质链候选（KUGOU_QUALITY_CHAIN 移植）：Res（Hi-Res）
@@ -1150,7 +1239,7 @@ final class KugouClient {
             throw KugouError.noPlayURL("缺少酷狗歌曲 hash")
         }
         var lastRestricted: (message: String, vip: Bool, login: Bool)?
-        var sawExpired = false
+        var sawExpiredCode: Int?
         for candidate in candidates {
             if auth.playbackReady {
                 let h5 = await playViaH5(
@@ -1161,8 +1250,8 @@ final class KugouClient {
                     return (Self.upgradeToHTTPS(url), level)
                 case .restricted(let message, let vip, let login):
                     lastRestricted = (message, vip, login)
-                case .expired:
-                    sawExpired = true
+                case .expired(let code):
+                    sawExpiredCode = code
                 case .miss:
                     break
                 }
@@ -1174,8 +1263,8 @@ final class KugouClient {
                 return (Self.upgradeToHTTPS(url), level)
             case .restricted(let message, let vip, let login):
                 lastRestricted = (message, vip, login)
-            case .expired:
-                sawExpired = true
+            case .expired(let code):
+                sawExpiredCode = code
             case .miss:
                 break
             }
@@ -1186,22 +1275,24 @@ final class KugouClient {
                 return (Self.upgradeToHTTPS(url), level)
             case .restricted(let message, let vip, let login):
                 lastRestricted = (message, vip, login)
-            case .expired:
-                sawExpired = true
+            case .expired(let code):
+                sawExpiredCode = code
             case .miss:
                 break
             }
         }
-        // v126 真值表：带 token 且（见 20010 或登录受限）
-        // → tokenExpired 供上层续期；游客登录受限不续、
-        // 照旧 authRequired；会员受限不续、照旧 vipRequired。
-        if auth.playbackReady, sawExpired {
-            noteRefreshProbe("expired code=20010 path=play")
+        // v127 真值表：带 token 且（见鉴权码 20010/20028
+        // 或登录受限文案）→ tokenExpired 供上层续期；
+        // 游客登录受限不续、照旧 authRequired；会员受限
+        // 不续、照旧 vipRequired。触发前探针记原始码。
+        if auth.playbackReady, let code = sawExpiredCode {
+            noteRefreshProbe("expired code=\(code) path=play")
             throw KugouError.tokenExpired(
                 "酷狗登录已过期，请重新登录酷狗音乐")
         }
         if let last = lastRestricted {
             if auth.playbackReady, last.login, !last.vip {
+                noteRefreshProbe("expired login-restricted path=play")
                 throw KugouError.tokenExpired(
                     last.message.isEmpty
                         ? "酷狗登录已过期，请重新登录酷狗音乐"
@@ -1314,7 +1405,9 @@ final class KugouClient {
         headers["x-router"] = "trackercdn.kugou.com"
         guard let json = try? await requestJSON(url: url, headers: headers)
         else { return .miss }
-        if Self.hasExpiredCode(json) { return .expired }
+        if let code = Self.authFailureCode(in: json) {
+            return .expired(code: code)
+        }
         let playURL = Self.pickPlayUrl(json)
         if KugouJSON.num(json, "status") == 1, !playURL.isEmpty {
             return .url(playURL, level: level)
@@ -1350,7 +1443,9 @@ final class KugouClient {
         headers["Referer"] = "https://m.kugou.com/"
         guard let json = try? await requestJSON(url: url, headers: headers)
         else { return .miss }
-        if Self.hasExpiredCode(json) { return .expired }
+        if let code = Self.authFailureCode(in: json) {
+            return .expired(code: code)
+        }
         let playURL = Self.firstText(json, ["url", "backup_url"])
         if KugouJSON.num(json, "status") == 1, !playURL.isEmpty {
             return .url(
@@ -1395,7 +1490,9 @@ final class KugouClient {
         guard let json = try? await requestJSON(
             url: url, headers: Self.baseHeaders(auth: auth))
         else { return .miss }
-        if Self.hasExpiredCode(json) { return .expired }
+        if let code = Self.authFailureCode(in: json) {
+            return .expired(code: code)
+        }
         let data = json["data"] as? [String: Any]
         let playURL = Self.firstText(data, ["play_url", "play_backup_url"])
         if KugouJSON.num(json, "status") == 1, !playURL.isEmpty {
@@ -1568,18 +1665,23 @@ final class KugouClient {
             url: url, headers: headers, body: bodyText,
             bypassCache: bypassCache)
         if json["status"] != nil, KugouJSON.num(json, "status") == 0 {
-            // v126：死 token 网关回 status=0 + error_code=
-            // 20010 且无文案（安卓线活体探针实证）——单独
-            // 抛 tokenExpired 供上层续期重试，不再报一句
-            // 看不懂的「网关返回失败」装 0 首。
-            if KugouJSON.num(json, "error_code") == 20010 {
-                noteRefreshProbe("expired code=20010 path=\(path)")
+            // v127：每次网关失败原始 code 先记探针（真机
+            // 截图定音是哪一支），鉴权类（真值表见
+            // gatewayFailure）抛 tokenExpired 供上层续期
+            // 重试一次；非鉴权原错上抛，不装 0 首。
+            let failure = Self.gatewayFailure(json)
+            let msgPart = failure.message.isEmpty
+                ? "" : " msg=\(String(failure.message.prefix(40)))"
+            noteRefreshProbe(
+                "gateway fail code=\(failure.code) path=\(path)"
+                    + " auth=\(failure.isAuth ? 1 : 0)\(msgPart)")
+            if failure.isAuth {
                 throw KugouError.tokenExpired(
                     "酷狗登录已过期，请重新登录酷狗音乐")
             }
-            let message = Self.firstText(json, ["error", "msg", "message"])
             throw KugouError.network(
-                message.isEmpty ? "酷狗网关返回失败" : message)
+                failure.message.isEmpty
+                    ? "酷狗网关返回失败" : failure.message)
         }
         return json
     }
@@ -1616,18 +1718,23 @@ final class KugouClient {
         let compact = noteWriteReply(
             isAdd: isAdd, httpStatus: httpStatus, rawBody: rawBody)
         if json["status"] != nil, KugouJSON.num(json, "status") == 0 {
-            // v126：死 token 网关回 status=0 + error_code=
-            // 20010 且无文案（安卓线活体探针实证）——单独
-            // 抛 tokenExpired 供上层续期重试，不再报一句
-            // 看不懂的「网关返回失败」装 0 首。
-            if KugouJSON.num(json, "error_code") == 20010 {
-                noteRefreshProbe("expired code=20010 path=\(path)")
+            // v127：每次网关失败原始 code 先记探针（真机
+            // 截图定音是哪一支），鉴权类（真值表见
+            // gatewayFailure）抛 tokenExpired 供上层续期
+            // 重试一次；非鉴权原错上抛，不装 0 首。
+            let failure = Self.gatewayFailure(json)
+            let msgPart = failure.message.isEmpty
+                ? "" : " msg=\(String(failure.message.prefix(40)))"
+            noteRefreshProbe(
+                "gateway fail code=\(failure.code) path=\(path)"
+                    + " auth=\(failure.isAuth ? 1 : 0)\(msgPart)")
+            if failure.isAuth {
                 throw KugouError.tokenExpired(
                     "酷狗登录已过期，请重新登录酷狗音乐")
             }
-            let message = Self.firstText(json, ["error", "msg", "message"])
             throw KugouError.network(
-                message.isEmpty ? "酷狗网关返回失败" : message)
+                failure.message.isEmpty
+                    ? "酷狗网关返回失败" : failure.message)
         }
         return compact
     }
@@ -2065,26 +2172,44 @@ final class KugouClient {
                        claim: FavoriteListClaim) {
         let auth = Self.auth(for: session)
         guard auth.playbackReady else {
+            noteLikedFetchProbe("fail notoken")
             throw KugouError.authRequired(
                 "收藏同步需完整登录（缺 token），请重新登录酷狗")
         }
         do {
-            return try await likedSongs(auth: auth)
+            let result = try await likedSongs(auth: auth)
+            noteLikedFetchProbe(
+                "ok count=\(result.songs.count) total=\(result.total)")
+            return result
         } catch KugouError.tokenExpired {
             // v126：过期先静默续期一次，成功以新 auth 重试
             // 原拉取一次；续不上明示重新登录，不回 0 首装正常。
+            // v127：每支结局记 lastLikedFetchProbe 设置页露出。
             guard let refreshed = await refreshTokenOnce(
                 auth: auth, session: session)
             else {
+                noteLikedFetchProbe("fail refresh")
                 throw KugouError.authRequired(
                     "酷狗登录已过期，请重新登录酷狗音乐")
             }
             do {
-                return try await likedSongs(auth: refreshed)
+                let result = try await likedSongs(auth: refreshed)
+                noteLikedFetchProbe(
+                    "ok after-refresh count=\(result.songs.count)"
+                        + " total=\(result.total)")
+                return result
             } catch KugouError.tokenExpired {
+                noteLikedFetchProbe("fail retry-expired")
                 throw KugouError.authRequired(
                     "酷狗登录已过期，请重新登录酷狗音乐")
+            } catch {
+                noteLikedFetchProbe(
+                    "fail retry \(Self.shortError(error))")
+                throw error
             }
+        } catch {
+            noteLikedFetchProbe("fail \(Self.shortError(error))")
+            throw error
         }
     }
 
