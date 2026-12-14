@@ -1,4 +1,6 @@
 import SwiftUI
+import PhotosUI
+import UIKit
 
 /// 设置页。顶部第一行就是版本号（与安卓手机版一致的规矩：
 /// 版本号行放在设置页顶部，一眼能看到；计数独立：iOS 版从 v1 开始数）。
@@ -21,6 +23,11 @@ struct SettingsView: View {
     /// v135：调试探针默认隐藏（用户要求）；点顶部
     /// 版本号行切换显隐，探针落盘照常、唤出即刷新。
     @State private var showDebugProbes = false
+    /// v137：自定义背景（用户 12-14 23:47 追加，安卓手机版
+    /// 同口径：位置/大小/模糊/罩子浓度全由用户调、可恢复
+    /// 默认；首页与推荐浮窗同图同效果；文字随背景明暗变色）。
+    @ObservedObject private var backgroundStore = BackgroundStore.shared
+    @State private var backgroundPickerItem: PhotosPickerItem?
 
     var body: some View {
         NavigationStack {
@@ -110,6 +117,50 @@ struct SettingsView: View {
                     }
                 }
 
+                // v137：背景图设置。滑杆真值表：
+                // | 状态 | 显示 |
+                // | 未选图 | 只显「选择背景图」+ 说明 |
+                // | 已选图 | 更换/五滑杆/恢复默认全显，调参即时生效 |
+                // | 恢复默认 | 删图+参数回默认，首页/浮窗回系统底色 |
+                Section("背景图") {
+                    PhotosPicker(
+                        selection: $backgroundPickerItem,
+                        matching: .images
+                    ) {
+                        Text(backgroundStore.image == nil
+                            ? "选择背景图" : "更换背景图")
+                    }
+                    if backgroundStore.image == nil {
+                        Text("选一张图作首页与推荐页背景，位置、大小、模糊、罩子浓度都可调，文字会随背景明暗自动变色。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        backgroundSlider(
+                            "横向位置",
+                            value: $backgroundStore.offsetX,
+                            range: -200...200)
+                        backgroundSlider(
+                            "纵向位置",
+                            value: $backgroundStore.offsetY,
+                            range: -200...200)
+                        backgroundSlider(
+                            "大小",
+                            value: $backgroundStore.scale,
+                            range: 1...3)
+                        backgroundSlider(
+                            "模糊",
+                            value: $backgroundStore.blur,
+                            range: 0...30)
+                        backgroundSlider(
+                            "罩子浓度",
+                            value: $backgroundStore.overlay,
+                            range: 0...0.9)
+                        Button("恢复默认背景", role: .destructive) {
+                            backgroundStore.reset()
+                        }
+                    }
+                }
+
                 Section("播放缓存") {
                     HStack {
                         Text("缓存大小")
@@ -129,6 +180,16 @@ struct SettingsView: View {
 
             }
             .navigationTitle("设置")
+            .onChange(of: backgroundPickerItem) { item in
+                guard let item else { return }
+                Task {
+                    if let data = try? await item
+                        .loadTransferable(type: Data.self) {
+                        backgroundStore.setImage(data: data)
+                    }
+                    backgroundPickerItem = nil
+                }
+            }
             .task {
                 updateCacheSize()
                 updateKugouProbes()
@@ -180,6 +241,18 @@ struct SettingsView: View {
         }
     }
 
+    private func backgroundSlider(
+        _ title: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>
+    ) -> some View {
+        HStack {
+            Text(title)
+                .frame(width: 72, alignment: .leading)
+            Slider(value: value, in: range)
+        }
+    }
+
     private func updateKugouProbes() {
         kugouAuthProbeText =
             KugouClient.shared.lastTokenRefreshProbe
@@ -212,5 +285,264 @@ struct SettingsView: View {
         }
         cacheCleared = true
         updateCacheSize()
+    }
+}
+
+/// v137：自定义背景存储（用户 12-14 23:47 追加，安卓
+/// 手机版同口径）。图片存 App 沙盒 Documents、参数存
+/// UserDefaults，冷启动恢复；不上传、不碰账号数据。
+/// 默认罩子 0.45 保文字可读；用户可调 0...0.9。
+final class BackgroundStore: ObservableObject {
+    static let shared = BackgroundStore()
+
+    @Published private(set) var image: UIImage?
+    @Published var offsetX: Double {
+        didSet { defaults.set(offsetX, forKey: Keys.offsetX) }
+    }
+    @Published var offsetY: Double {
+        didSet { defaults.set(offsetY, forKey: Keys.offsetY) }
+    }
+    @Published var scale: Double {
+        didSet { defaults.set(scale, forKey: Keys.scale) }
+    }
+    @Published var blur: Double {
+        didSet { defaults.set(blur, forKey: Keys.blur) }
+    }
+    @Published var overlay: Double {
+        didSet { defaults.set(overlay, forKey: Keys.overlay) }
+    }
+
+    private let defaults = UserDefaults.standard
+    private enum Keys {
+        static let offsetX = "bg.offsetX"
+        static let offsetY = "bg.offsetY"
+        static let scale = "bg.scale"
+        static let blur = "bg.blur"
+        static let overlay = "bg.overlay"
+    }
+    private static let defaultOverlay = 0.45
+
+    /// 明暗采样网格（48×48 亮度 0...1），供文字变色
+    /// 按行采样脚下背景；选图/冷启动时重建。
+    private var luminanceGrid: [Float] = []
+    private let gridSize = 48
+
+    private var imageURL: URL {
+        FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask
+        )[0].appendingPathComponent("custom-background.jpg")
+    }
+
+    private init() {
+        offsetX = defaults.double(forKey: Keys.offsetX)
+        offsetY = defaults.double(forKey: Keys.offsetY)
+        let savedScale = defaults.double(forKey: Keys.scale)
+        scale = savedScale > 0 ? savedScale : 1
+        blur = defaults.double(forKey: Keys.blur)
+        overlay = defaults.object(forKey: Keys.overlay) == nil
+            ? Self.defaultOverlay
+            : defaults.double(forKey: Keys.overlay)
+        if let data = try? Data(contentsOf: imageURL),
+           let loaded = UIImage(data: data) {
+            image = loaded
+            rebuildLuminanceGrid(from: loaded)
+        }
+    }
+
+    /// 选图落盘：长边压到 2048 内再存 JPEG，防原图
+    /// 十几 MB 占沙盒、冷启动解码慢。
+    func setImage(data: Data) {
+        guard let picked = UIImage(data: data) else { return }
+        let maxSide: CGFloat = 2048
+        let longest = max(picked.size.width, picked.size.height)
+        var stored = picked
+        if longest > maxSide {
+            let ratio = maxSide / longest
+            let newSize = CGSize(
+                width: picked.size.width * ratio,
+                height: picked.size.height * ratio)
+            stored = UIGraphicsImageRenderer(size: newSize)
+                .image { _ in
+                    picked.draw(in: CGRect(origin: .zero, size: newSize))
+                }
+        }
+        if let jpeg = stored.jpegData(compressionQuality: 0.85) {
+            try? jpeg.write(to: imageURL, options: .atomic)
+        }
+        image = stored
+        rebuildLuminanceGrid(from: stored)
+    }
+
+    /// 恢复默认：删图 + 参数回默认（罩子回 0.45，
+    /// 其余归零/一倍），文字色随之回系统默认。
+    func reset() {
+        try? FileManager.default.removeItem(at: imageURL)
+        image = nil
+        luminanceGrid = []
+        offsetX = 0
+        offsetY = 0
+        scale = 1
+        blur = 0
+        overlay = Self.defaultOverlay
+    }
+
+    private func rebuildLuminanceGrid(from image: UIImage) {
+        let side = gridSize
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        guard let cgImage = image.cgImage,
+              let context = CGContext(
+                data: &pixels, width: side, height: side,
+                bitsPerComponent: 8, bytesPerRow: side * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            luminanceGrid = []
+            return
+        }
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: side, height: side))
+        // CGContext 原点在左下、行序自下而上，采样时
+        // 按 v 翻转行号对齐屏幕坐标。
+        luminanceGrid = (0..<(side * side)).map { index in
+            let base = index * 4
+            let r = Float(pixels[base]) / 255
+            let g = Float(pixels[base + 1]) / 255
+            let b = Float(pixels[base + 2]) / 255
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+    }
+
+    /// 采样屏幕全局坐标点脚下的背景亮度（已乘罩子
+    /// 衰减）；无图回 nil。变换链与 CustomBackgroundView
+    /// 一致：scaledToFill 铺满 → scaleEffect → offset。
+    /// 模糊不参与（网格本身粗采样近似模糊后明暗）。
+    func luminance(atGlobalPoint point: CGPoint) -> Double? {
+        guard let image, !luminanceGrid.isEmpty else { return nil }
+        let screen = UIScreen.main.bounds.size
+        guard screen.width > 0, screen.height > 0 else { return nil }
+        let center = CGPoint(x: screen.width / 2, y: screen.height / 2)
+        let clamped = CGPoint(
+            x: min(max(point.x, 0), screen.width),
+            y: min(max(point.y, 0), screen.height))
+        let effectiveScale = max(scale, 0.01)
+            * (1 + blur * 0.01)
+        let local = CGPoint(
+            x: (clamped.x - center.x - offsetX) / effectiveScale
+                + center.x,
+            y: (clamped.y - center.y - offsetY) / effectiveScale
+                + center.y)
+        // scaledToFill 显示尺寸与原点（居中裁切）。
+        let imageAspect = image.size.width / max(image.size.height, 1)
+        let screenAspect = screen.width / screen.height
+        var displaySize = screen
+        if imageAspect > screenAspect {
+            displaySize.width = screen.height * imageAspect
+        } else {
+            displaySize.height = screen.width / imageAspect
+        }
+        let origin = CGPoint(
+            x: (screen.width - displaySize.width) / 2,
+            y: (screen.height - displaySize.height) / 2)
+        let u = (local.x - origin.x) / displaySize.width
+        let v = (local.y - origin.y) / displaySize.height
+        let col = min(max(Int(u * Double(gridSize)), 0), gridSize - 1)
+        // 网格行序自下而上：屏幕 v=0（顶部）对应最后一行。
+        let rowFromTop = min(
+            max(Int(v * Double(gridSize)), 0), gridSize - 1)
+        let row = gridSize - 1 - rowFromTop
+        let raw = Double(luminanceGrid[row * gridSize + col])
+        return raw * (1 - overlay)
+    }
+}
+
+/// v137：自定义背景视图——首页与推荐浮窗共用同一
+/// 实例口径（同图、同位置/大小/模糊/罩子）。无图时
+/// 回系统底色，界面与此前一致。
+struct CustomBackgroundView: View {
+    @ObservedObject private var store = BackgroundStore.shared
+
+    var body: some View {
+        GeometryReader { geo in
+            if let image = store.image {
+                ZStack {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width,
+                               height: geo.size.height)
+                        // 模糊会透边：按模糊量额外放大盖边，
+                        // 采样变换链同步此系数。
+                        .scaleEffect(store.scale * (1 + store.blur * 0.01))
+                        .offset(x: store.offsetX, y: store.offsetY)
+                        .blur(radius: store.blur)
+                    Color.black.opacity(store.overlay)
+                }
+                .clipped()
+            } else {
+                Color(.systemBackground)
+            }
+        }
+        .ignoresSafeArea()
+    }
+}
+
+/// v137：文字随背景明暗变色（用户 12-14 23:48 定版，
+/// 安卓同口径）。档位：按行/按区块——本修饰器挂在
+/// 行/卡片/标题上，按其中心点脚下背景亮度切该块
+/// colorScheme（亮底深字、暗底浅字），滑动时中心点
+/// 移动、采样跟随；逐字档 iOS 无现成通道，不做。
+/// 真值表：
+/// | 背景 | 亮度(乘罩后) | 文字 |
+/// | 无图 | — | 系统默认 |
+/// | 暗底 | < 0.50 | 浅字（dark scheme） |
+/// | 亮底 | > 0.60 | 深字（light scheme） |
+/// | 中间带 | 0.50...0.60 | 保持上一档（防滑动闪烁） |
+struct AdaptiveBackgroundText: ViewModifier {
+    @ObservedObject private var store = BackgroundStore.shared
+    @Environment(\.colorScheme) private var systemScheme
+    @State private var scheme: ColorScheme?
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.colorScheme, scheme ?? systemScheme)
+            .background {
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { update(frame: geo.frame(in: .global)) }
+                        .onChange(of: geo.frame(in: .global).midY) { _ in
+                            update(frame: geo.frame(in: .global))
+                        }
+                        .onChange(of: store.overlay) { _ in
+                            update(frame: geo.frame(in: .global))
+                        }
+                        .onChange(of: store.image == nil) { _ in
+                            update(frame: geo.frame(in: .global))
+                        }
+                }
+            }
+    }
+
+    private func update(frame: CGRect) {
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        guard let luminance = store.luminance(atGlobalPoint: center)
+        else {
+            scheme = nil
+            return
+        }
+        if luminance < 0.50 {
+            scheme = .dark
+        } else if luminance > 0.60 {
+            scheme = .light
+        }
+        // 中间带保持上一档；首帧落中间带按 0.55 分界。
+        else if scheme == nil {
+            scheme = luminance < 0.55 ? .dark : .light
+        }
+    }
+}
+
+extension View {
+    /// v137：挂在行/卡片/标题上，文字随脚下背景明暗变色。
+    func adaptiveBackgroundText() -> some View {
+        modifier(AdaptiveBackgroundText())
     }
 }

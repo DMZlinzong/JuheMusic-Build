@@ -183,6 +183,8 @@ struct HomeView: View {
             .refreshable {
                 await viewModel.loadRecommendations(force: true)
             }
+            // v137：自定义背景（与推荐浮窗同图同效果）。
+            .background { CustomBackgroundView() }
         }
     }
 
@@ -221,6 +223,7 @@ struct HomeView: View {
                 .foregroundStyle(Color.accentColor)
             }
         }
+        .adaptiveBackgroundText()
     }
 
     // MARK: - 搜索结果
@@ -420,6 +423,7 @@ struct HomeView: View {
             Text("你的音乐，都在这里")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+                .adaptiveBackgroundText()
             if service.isLoading && service.sections.isEmpty {
                 ProgressView("加载中…")
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -465,6 +469,7 @@ struct HomeView: View {
             HStack {
                 Text(section.title)
                     .font(.headline)
+                    .adaptiveBackgroundText()
                 Spacer()
                 // v22：整区有歌时给「全部 >」入口打开歌单页。
                 let sectionSongs = section.allSongs
@@ -569,6 +574,7 @@ struct HomeView: View {
             }
             .padding(.top, 4)
         }
+        .adaptiveBackgroundText()
     }
 
     /// v65（任务二）：全部喜欢的板块内过滤输入框——样式沿
@@ -875,6 +881,8 @@ struct RecommendationsSheetView: View {
             MiniPlayerBar(showPlayer: $sheetShowPlayer)
                 .padding(.top, 8)
         }
+        // v137：推荐浮窗与首页同背景同效果。
+        .background { CustomBackgroundView() }
         .fullScreenCover(isPresented: $sheetShowPlayer) {
             PlayerView()
         }
@@ -1057,6 +1065,7 @@ struct RecommendationsSheetView: View {
                 .buttonStyle(.plain)
             }
         }
+        .adaptiveBackgroundText()
     }
 
     /// 未登录占位行（与首页既有占位风格一致：次级色文字，点按无动作）。
@@ -1071,6 +1080,7 @@ struct RecommendationsSheetView: View {
                     .foregroundStyle(.secondary)
             }
         }
+        .adaptiveBackgroundText()
     }
 
     private func handlePlaylistTap(_ item: RecommendationItem) {
@@ -1361,6 +1371,8 @@ struct RecommendationCard: View {
             .clipShape(RoundedRectangle(cornerRadius: 12))
         }
         .buttonStyle(.plain)
+        // v137：文字随脚下背景明暗变色（按行采样）。
+        .adaptiveBackgroundText()
     }
 }
 
@@ -1389,6 +1401,8 @@ struct RecommendationChip: View {
             .clipShape(RoundedRectangle(cornerRadius: 16))
         }
         .buttonStyle(.plain)
+        // v137：文字随脚下背景明暗变色（按行采样）。
+        .adaptiveBackgroundText()
     }
 }
 
@@ -1437,6 +1451,8 @@ struct SongRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        // v137：文字随脚下背景明暗变色（按行采样）。
+        .adaptiveBackgroundText()
     }
 }
 
@@ -1491,6 +1507,8 @@ struct SearchSongRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        // v137：文字随脚下背景明暗变色（按行采样）。
+        .adaptiveBackgroundText()
     }
 }
 
@@ -1545,6 +1563,8 @@ struct SearchSongColumnRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        // v137：文字随脚下背景明暗变色（按行采样）。
+        .adaptiveBackgroundText()
     }
 }
 
@@ -1594,6 +1614,8 @@ struct FavoriteSongRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        // v137：文字随脚下背景明暗变色（按行采样）。
+        .adaptiveBackgroundText()
     }
 }
 

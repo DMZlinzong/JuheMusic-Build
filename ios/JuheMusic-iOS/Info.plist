@@ -67,6 +67,8 @@
 		<string>mqqapi</string>
 		<string>mqqOpensdkSSoLogin</string>
 	</array>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>从相册选择一张图片作首页与推荐页背景。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>保存登录二维码到相册，以便在网易云音乐 / QQ 音乐的扫一扫里从相册选图确认登录。</string>
 	<key>CFBundleURLTypes</key>
