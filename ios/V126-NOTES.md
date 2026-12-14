@@ -103,3 +103,17 @@ pow(m,65537,n) 一致；AES 参数与 JS 原义逐项核对。
 - 新增/改动函数调用点逐个核签名（refreshTokenOnce、likedSongs(auth:)、
   setCollectedAttempt、resolvePlayURLAttempt、hasExpiredCode、
   purgeLegacyDuplicatesOnce、enforceCacheLimit）。
+
+## 追加复核（研究子任务三处交叉，2026-12-14）
+- 安卓续期成功路径至今从未实证（v18.14 形状复刻、v18.40 修守卫后用户
+  已重登未验），iOS v126 同级：形状实证、成功待真过期实测。
+- 最大未证点：网页收割 token 调 login_by_token 安卓实机曾回 20018
+  （只认 app token，V1825-NOTES）；iOS 收割 token 能否续未坐实。
+  若回 20018，探针 refresh fail code=20018 一锤定音，只能明示重登。
+- https 调 login 域、clientver=20489（KuGouMusicApi config.json 值；
+  UA 内 11083 为另一口径）、uuid="-"（request.js 固定值）均待实机验。
+- Mineradio 无续期实现，只贡献盐/appid/网关参数形。
+- 构建触发：连接器无 workflows 写权限（改 .github/workflows 403），
+  workflow 的 ios-v126 触发+模拟器截图步未能推送（本地已改）；
+  需在 GitHub Actions 页对 ios-v126 分支手动 Run workflow
+  （workflow_dispatch 既有），或给 Muse GitHub App 开 workflows 权限后补推。
