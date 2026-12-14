@@ -859,7 +859,16 @@ final class KugouClient {
         // 不许把验通路吞掉）；日常路 force=false。
         if !force, let last = lastRefreshAttemptAt,
            Date().timeIntervalSince(last) < 30 {
+            // v133：抑制窗误伤——刚续期成功 30 秒内
+            // 收藏拉取判过期时回 nil 会让 kg-liked
+            // fail refresh（21:35 实证）。窗内若上次
+            // 续期成功，回当前 auth 让调用方重试拉取；
+            // 上次失败才回 nil 防环。
             noteRefreshProbe("refresh suppressed")
+            if let okAt = lastRefreshSuccessAt,
+               Date().timeIntervalSince(okAt) < 30 {
+                return auth
+            }
             return nil
         }
         lastRefreshAttemptAt = Date()
@@ -1329,12 +1338,22 @@ final class KugouClient {
                 url: url, headers: headers, body: bodyText)
             let text = String(decoding: raw, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let cipherData = Data(base64Encoded: text),
-                  let plain = Self.aesCBC(
-                      cipherData, key: encryptKey,
-                      iv: encryptIV, encrypt: false),
-                  let json = KugouJSON.parse(plain) else {
-                noteLoginProbe("register_dev fail badresp")
+            // v133：badresp 带形状（长度/首字符类/
+            // 是否明文 JSON，只记形状不记内容）；
+            // 明文 JSON 回包兜底直读 status/error_code。
+            let shape = "len=\(text.count) head="
+                + (text.first.map { String($0) } ?? "-")
+            var json = KugouJSON.parse(Data(text.utf8))
+            if json == nil,
+               let cipherData = Data(base64Encoded: text),
+               let plain = Self.aesCBC(
+                   cipherData, key: encryptKey,
+                   iv: encryptIV, encrypt: false) {
+                json = KugouJSON.parse(plain)
+            }
+            guard let json else {
+                noteLoginProbe(
+                    "register_dev fail badresp \(shape)")
                 return nil
             }
             let dfid = Self.firstText(
@@ -1536,8 +1555,14 @@ final class KugouClient {
         let data = KugouJSON.obj(json, "data")
         var token = ""
         var userid = KugouJSON.str(data, "userid")
+        // v133：username 是 kgopen 账号名不是昵称
+        // （21:35 真机实证），昵称字段优先、username
+        // 只作兜底；字段键名记探针定音响应形状。
+        noteLoginProbe(
+            "login fields="
+            + data.keys.sorted().joined(separator: ","))
         var nickname = Self.firstText(
-            data, ["username", "nickname", "nick_name"])
+            data, ["nickname", "nick_name", "username"])
         let secuParams = KugouJSON.str(data, "secu_params")
         if !secuParams.isEmpty,
            let cipher = Self.dataFromHex(secuParams),
@@ -1550,7 +1575,7 @@ final class KugouClient {
                 if !parsedUserid.isEmpty { userid = parsedUserid }
                 if nickname.isEmpty {
                     nickname = Self.firstText(
-                        parsed, ["username", "nickname"])
+                        parsed, ["nickname", "username"])
                 }
             } else if let text = String(
                 data: plainData, encoding: .utf8) {
@@ -2492,6 +2517,46 @@ final class KugouClient {
         Int64(raw) != nil ? raw : jsonString(raw)
     }
 
+    /// v133：安卓口径网关请求（KuGouMusicApi 业务路
+    /// 原样：默认参数 appid 1005/clientver 20489 +
+    /// 安卓签名 + kg 头，x-router cloudlist）。只作
+    /// H5 鉴权失败时的一次兜底重试；status=0 抛错
+    /// 并记原始码探针。
+    private func androidGatewayRequest(
+        path: String, extraParams: [String: String],
+        bodyText: String, auth: KugouAuth
+    ) async throws -> [String: Any] {
+        var params = Self.androidDefaultParams(
+            dfid: auth.dfid, mid: auth.mid,
+            token: auth.token, userid: auth.userid)
+        for (key, value) in extraParams { params[key] = value }
+        params["signature"] = Self.androidSignature(
+            params, body: bodyText)
+        guard let url = Self.makeURL(
+            Self.gatewayBase + path,
+            query: params.keys.sorted()
+                .map { ($0, params[$0] ?? "") })
+        else { throw KugouError.invalidResponse }
+        var headers = Self.androidHeaders(
+            dfid: auth.dfid, mid: auth.mid,
+            userAgent: Self.androidUA,
+            clienttime: params["clienttime"] ?? "")
+        headers["x-router"] = "cloudlist.service.kugou.com"
+        headers["Content-Type"] = "application/json"
+        let json = try await requestJSONPost(
+            url: url, headers: headers, body: bodyText)
+        if json["status"] != nil,
+           KugouJSON.num(json, "status") == 0 {
+            let failure = Self.gatewayFailure(json)
+            noteRefreshProbe(
+                "gateway android fail code=\(failure.code)"
+                + " path=\(path)")
+            throw KugouError.tokenExpired(
+                "酷狗登录已过期，请重新登录酷狗音乐")
+        }
+        return json
+    }
+
     /// H5 网关请求（kugouH5GatewayRequest 移植）：公共参数
     /// + 业务参数算 signature（body 串拼尾），全部参数进
     /// URL query、body 以 JSON 文本发；x-router 指
@@ -2531,6 +2596,20 @@ final class KugouClient {
                 "gateway fail code=\(failure.code) path=\(path)"
                     + " auth=\(failure.isAuth ? 1 : 0)\(msgPart)")
             if failure.isAuth {
+                // v133：app token（1005）走 H5 业务网关
+                // （1014）回 20017 的 platform 混用嫌疑
+                // （21:35 login/refresh ok 后 kg-liked
+                // fail refresh 实证）；鉴权失败先以安卓
+                // 口径（1005/20489/安卓签名）同路重试
+                // 一次，成则回数据，败才抛过期续期。
+                if let androidJSON = try? await
+                    androidGatewayRequest(
+                        path: path, extraParams: extraParams,
+                        bodyText: bodyText, auth: auth) {
+                    noteRefreshProbe(
+                        "gateway android ok path=\(path)")
+                    return androidJSON
+                }
                 throw KugouError.tokenExpired(
                     "酷狗登录已过期，请重新登录酷狗音乐")
             }

@@ -31,8 +31,11 @@ struct QRLoginView: View {
     /// 探针永不记全号）——退出重进短信页时 @State
     /// 清空、只输验证码会让登录按钮因手机号空而灰死，
     /// 用户无从判读（21:23 真机实证）。
-    @AppStorage("juhe.kugou.lastMobile")
-    private var kugouMobile = ""
+    /// v133：v132 真机闪退无法打开，diff 内无确切
+    /// 崩溃点；@AppStorage 回退 @State + 手动
+    /// UserDefaults 预填/保存，排除属性包装器嫌疑，
+    /// 跨次预填功能保留。
+    @State private var kugouMobile = ""
     @State private var kugouCode = ""
     @State private var kugouCountdown = 0
     @State private var kugouSending = false
@@ -207,6 +210,11 @@ struct QRLoginView: View {
         }
         .padding()
         .onAppear {
+            if kugouMobile.isEmpty {
+                kugouMobile = UserDefaults.standard
+                    .string(forKey: "juhe.kugou.lastMobile")
+                    ?? ""
+            }
             KugouClient.shared.noteLoginTap(
                 "sms page appear mobileLen="
                 + "\(normalizedKugouMobile.count)")
@@ -282,6 +290,8 @@ struct QRLoginView: View {
         kugouSending = true
         kugouLoginMessage = nil
         let mobile = normalizedKugouMobile
+        UserDefaults.standard.set(
+            mobile, forKey: "juhe.kugou.lastMobile")
         Task {
             do {
                 try await KugouClient.shared

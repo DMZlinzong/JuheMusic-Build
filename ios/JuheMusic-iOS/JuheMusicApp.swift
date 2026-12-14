@@ -33,6 +33,11 @@ struct JuheMusicApp: App {
                 .environmentObject(playbackService)
                 .environmentObject(downloadService)
                 .task {
+                    // v133：启动留痕——v132 真机闪退无
+                    // 确切崩溃点；本行进 kg-login 链，
+                    // 能打开即见 launch v133。
+                    KugouClient.shared
+                        .noteLoginTap("launch v133")
                     await playbackService.restoreFromSnapshotIfNeeded()
                     // v131：酷狗冷启动补刷（距上次续期/
                     // 登录成功 >24h 且 token 在手才刷，

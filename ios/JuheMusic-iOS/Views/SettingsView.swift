@@ -13,6 +13,11 @@ struct SettingsView: View {
     @State private var kugouLoginProbeText = ""
     @State private var kugouExpired = false
     @State private var cacheCleared = false
+    /// v133：退出确认——全仓清会话只有「退出」按钮
+    /// 一处且无确认、紧挨「重新登录」，21:23 用户
+    /// 退出后短信登录会话丢失（login ok/refresh ok
+    /// 后 skip nosession）。退出必须二次确认。
+    @State private var pendingLogout: MusicSource?
 
     var body: some View {
         NavigationStack {
@@ -20,7 +25,7 @@ struct SettingsView: View {
                 // 版本号（顶部第一行，只读）。
                 Section {
                     HStack {
-                        Text("iOS 版 v132")
+                        Text("iOS 版 v133")
                             .font(.headline)
                         Spacer()
                         Text("JuheMusic iOS")
@@ -60,7 +65,7 @@ struct SettingsView: View {
                                         ? .red : .accentColor)
                                 }
                                 Button("退出") {
-                                    sessionStore.clear(source)
+                                    pendingLogout = source
                                 }
                                 .buttonStyle(.borderless)
                             } else {
@@ -126,8 +131,30 @@ struct SettingsView: View {
             // | sheet 关闭 | onDismiss 刷新 |
             // | 会话变更（登录落盘） | onChange 刷新 |
             // | 切回设置标签 | onAppear 刷新 |
-            .onChange(of: sessionStore.sessions) { _ in
-                updateKugouProbes()
+            // v133：v132 真机闪退，移除 onChange(sessions)
+            // 排除 SwiftUI 更新环嫌疑；探针刷新靠
+            // onDismiss + onAppear 两路（登录落盘在
+            // sheet 内完成，关闭即刷新，覆盖原场景）。
+            .confirmationDialog(
+                "退出该账号？退出后需重新登录。",
+                isPresented: Binding(
+                    get: { pendingLogout != nil },
+                    set: { if !$0 { pendingLogout = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button("退出", role: .destructive) {
+                    if let source = pendingLogout {
+                        if source == .kugou {
+                            KugouClient.shared.noteLoginTap(
+                                "session cleared logout-confirm")
+                        }
+                        sessionStore.clear(source)
+                    }
+                    pendingLogout = nil
+                }
+                Button("取消", role: .cancel) {
+                    pendingLogout = nil
+                }
             }
             .sheet(isPresented: $showLoginSheet, onDismiss: {
                 loginService.cancel()
