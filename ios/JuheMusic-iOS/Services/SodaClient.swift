@@ -194,6 +194,11 @@ final class SodaClient {
         var http: Int
         var json: [String: Any]?
         var setCookies: [String]
+        // v142：空 body 与非 JSON 分开记——PC 详情
+        // code=0 究竟是空响应（缺签名/上下文时服务端
+        // 回 HTTP 200 空 body，协议 §7 实证同形）还是
+        // 解析失败，探针要能定音。
+        var bodyLen: Int = 0
     }
 
     private lazy var urlSession: URLSession = {
@@ -247,7 +252,8 @@ final class SodaClient {
         }
         return Resp(
             http: httpResponse?.statusCode ?? 0,
-            json: json, setCookies: setCookies)
+            json: json, setCookies: setCookies,
+            bodyLen: data.count)
     }
 
     /// 16 位以上裸整数加引号防 >2^53 精度丢失（安卓同款）。
@@ -281,6 +287,30 @@ final class SodaClient {
         result["X-Luna-Is-Background-Req"] = "0"
         result["X-Luna-Is-Local-User"] = "0"
         return result
+    }
+
+    /// v142：PC GET 头组（music-lib 口径：3.7 UA +
+    /// x-luna 三头）。v141 真机 PC 歌单详情 code=0
+    /// （空响应形），最简 aid-only query + 旧 UA 被
+    /// 服务端当缺 App 上下文；带全上下文重试。
+    private func pcGetHeaders() -> [String: String] {
+        var result = headers(ua: Self.uaPC)
+        result["X-Luna-Background-Type"] = "foreground"
+        result["X-Luna-Is-Background-Req"] = "0"
+        result["X-Luna-Is-Local-User"] = "1"
+        return result
+    }
+
+    /// v142 逐程探针：endpoint/http/业务码/body 长度/
+    /// 条数，只记形状不记凭证。
+    private func probeResp(
+        _ endpoint: String, _ resp: Resp, count: Int? = nil
+    ) {
+        var event = "\(endpoint) http=\(resp.http) "
+            + "code=\(businessCode(resp.json)) "
+            + "len=\(resp.bodyLen)"
+        if let count { event += " count=\(count)" }
+        noteAuthProbe(event)
     }
 
     /// PC 公共 query 组（3.7.0 版，安卓 pcQuery 同口径）。
@@ -539,6 +569,12 @@ final class SodaClient {
                 ? nil : me.nickname
             SessionStore.shared.save(session)
             clearExpiredFlag()
+            // v142：只记 cookie 名单（不记值），核对
+            // 收割形状是否缺会话键。
+            noteAuthProbe(
+                "cookie names="
+                    + Self.parseCookieString(cookie).keys
+                        .sorted().joined(separator: ","))
             noteLoginProbe("login ok")
             noteAuthProbe("login ok")
             return true
@@ -549,18 +585,78 @@ final class SodaClient {
         }
     }
 
-    private func fetchMyPlaylistsRaw(cookie: String) async throws
-        -> [[String: Any]] {
+    /// v142 双路：路1 me/playlist 最简版（mygo）→
+    /// 失败/空/无我喜欢单时路2 user/playlist + PC
+    /// 公共 query（music-lib）。真值表：
+    /// | 路1 | 路2 | 结果 |
+    /// | 有我喜欢单 | 不走 | 路1 |
+    /// | 抛错/空/无单 | 有单 | 路2 |
+    /// | 抛错 | 抛错 | 抛路2 错（探针双记） |
+    private func fetchMyPlaylistsRaw(
+        cookie: String, userID: String = ""
+    ) async throws -> [[String: Any]] {
+        var firstError: Error?
+        do {
+            let list = try await fetchMyPlaylistsRoute(
+                cookie: cookie, userID: nil)
+            if findLikedPlaylist(list, userID: userID) != nil {
+                return list
+            }
+            noteAuthProbe(
+                "me/playlist ok count=\(list.count) no-liked")
+            if list.isEmpty == false, userID.isEmpty {
+                return list
+            }
+            firstError = SodaFailure(
+                code: 0, message: "汽水音乐未返回我喜欢歌单")
+            if !list.isEmpty {
+                // 路1 有单但无我喜欢，路2 失败时回路1
+                // 至少保歌单列表可用。
+                do {
+                    return try await fetchMyPlaylistsRoute(
+                        cookie: cookie, userID: userID)
+                } catch {
+                    return list
+                }
+            }
+        } catch {
+            firstError = error
+        }
+        guard !userID.isEmpty else {
+            throw firstError ?? SodaFailure(
+                code: 0, message: "汽水音乐歌单同步失败")
+        }
+        return try await fetchMyPlaylistsRoute(
+            cookie: cookie, userID: userID)
+    }
+
+    private func fetchMyPlaylistsRoute(
+        cookie: String, userID: String?
+    ) async throws -> [[String: Any]] {
         var all: [[String: Any]] = []
         var cursor = "0"
+        let endpoint = userID == nil
+            ? "me/playlist" : "user/playlist"
         for _ in 0..<50 {
-            let url = Self.apiBase
-                + "/luna/pc/me/playlist?aid=386088"
-                + "&version_code=30020100&count=50&cursor="
-                + Self.urlEncode(cursor)
+            let url: String
+            let requestHeaders: [String: String]
+            if let userID {
+                url = Self.apiBase
+                    + "/luna/pc/user/playlist?user_id="
+                    + Self.urlEncode(userID)
+                    + "&cursor=" + Self.urlEncode(cursor)
+                    + "&count=100&" + pcQuery()
+                requestHeaders = pcGetHeaders()
+            } else {
+                url = Self.apiBase
+                    + "/luna/pc/me/playlist?aid=386088"
+                    + "&version_code=30020100&count=50&cursor="
+                    + Self.urlEncode(cursor)
+                requestHeaders = headers(ua: Self.uaPCOld)
+            }
             let resp = try await http(
                 method: "GET", url: url,
-                headers: headers(ua: Self.uaPCOld), body: nil,
+                headers: requestHeaders, body: nil,
                 cookie: cookie)
             let json = try requireOk(resp, "歌单同步")
             if let arr = json["playlists"] as? [[String: Any]] {
@@ -573,6 +669,7 @@ final class SodaClient {
                 || next == cursor { break }
             cursor = next
         }
+        noteAuthProbe("\(endpoint) ok count=\(all.count)")
         return all
     }
 
@@ -602,7 +699,7 @@ final class SodaClient {
         await ensureDevice()
         do {
             let playlists = try await fetchMyPlaylistsRaw(
-                cookie: cookie)
+                cookie: cookie, userID: session.accountID)
             guard let liked = findLikedPlaylist(
                     playlists, userID: session.accountID),
                   !Self.idString(liked, "id").isEmpty
@@ -613,8 +710,22 @@ final class SodaClient {
             }
             let playlistID = Self.idString(liked, "id")
             defaults.set(playlistID, forKey: "juhe.sq.likedPlaylistId")
-            var songs = try await fetchPlaylistSongs(
-                playlistID: playlistID, cookie: cookie)
+            var songs: [Song]
+            do {
+                songs = try await fetchPlaylistSongs(
+                    playlistID: playlistID, cookie: cookie)
+            } catch let failure as SodaFailure
+            where failure.code != 1000016 {
+                // v142：详情全程失败时收藏混合流兜底
+                // （collection/mixed 的 track 条目），
+                // 至少把收藏曲同步出来；混合流也失败
+                // 抛原详情错，探针双记。
+                noteAuthProbe(
+                    "liked detail fail code=\(failure.code) "
+                        + "fallback mixed")
+                songs = try await fetchCollectionMixedSongs(
+                    cookie: cookie)
+            }
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             for index in songs.indices {
                 songs[index].favoriteTime = nowMs - Int64(index) * 1000
@@ -649,7 +760,7 @@ final class SodaClient {
         }
         lock.unlock()
         guard let playlists = try? await fetchMyPlaylistsRaw(
-                cookie: cookie),
+                cookie: cookie, userID: session.accountID),
               let liked = findLikedPlaylist(
                 playlists, userID: session.accountID)
         else { return nil }
@@ -665,40 +776,130 @@ final class SodaClient {
         return value
     }
 
-    /// 歌单详情分页拉全：有 cookie 先 PC 私密路，
-    /// 非过期失败兜底公开路（安卓同口径）。
+    /// 歌单详情分页拉全。v142 四程兜底（真机 v141：
+    /// PC 最简版 code=0 空响应形、公开路 1000006
+    /// 缺 App 上下文——协议 §2 错误码表 1000006 即
+    /// 裸调缺上下文）：
+    /// 1 pc-full：PC 详情 + pcQuery + x-luna 头（music-lib）
+    /// 2 pc-min：PC 详情 aid-only + 旧 UA（mygo 原路）
+    /// 3 web-get：PC 详情 cnt/web/pc_web + 浏览器 UA
+    /// 4 public：beta-luna POST + aid 上下文 + x-luna 头
+    /// 真值表：任一程出歌即回；出空列表继续下一程
+    /// （私密单公开路回空不算成功）；1000016 立即抛
+    /// 不兜底；全程失败抛最后一程错，探针逐程记。
     func fetchPlaylistSongs(
         playlistID: String, cookie: String?
     ) async throws -> [Song] {
+        var lastError: Error?
+        var routes: [(String, () async throws -> [Song])] = []
         if let cookie, !cookie.isEmpty {
+            routes.append(("pc-full", {
+                try await self.fetchPlaylistSongsPC(
+                    playlistID: playlistID, cookie: cookie,
+                    fullContext: true)
+            }))
+            routes.append(("pc-min", {
+                try await self.fetchPlaylistSongsPC(
+                    playlistID: playlistID, cookie: cookie,
+                    fullContext: false)
+            }))
+        }
+        routes.append(("web-get", {
+            try await self.fetchPlaylistSongsWeb(
+                playlistID: playlistID, cookie: cookie)
+        }))
+        routes.append(("public", {
+            try await self.fetchPlaylistSongsPublic(
+                playlistID: playlistID, cookie: cookie)
+        }))
+        for (name, route) in routes {
             do {
-                return try await fetchPlaylistSongsPC(
-                    playlistID: playlistID, cookie: cookie)
-            } catch let failure as SodaFailure
-            where failure.code != 1000016 {
+                let songs = try await route()
                 noteAuthProbe(
-                    "playlist pc fail code=\(failure.code) "
-                        + "fallback public")
+                    "playlist \(name) ok count=\(songs.count)")
+                if !songs.isEmpty { return songs }
+                lastError = SodaFailure(
+                    code: 0,
+                    message: "汽水音乐歌单详情为空（\(name)）")
+            } catch let failure as SodaFailure
+            where failure.code == 1000016 {
+                throw failure
+            } catch {
+                lastError = error
+                let code = (error as? SodaFailure)?.code ?? 0
+                noteAuthProbe(
+                    "playlist \(name) fail code=\(code)")
             }
         }
-        return try await fetchPlaylistSongsPublic(
-            playlistID: playlistID, cookie: cookie)
+        throw lastError ?? SodaFailure(
+            code: 0, message: "汽水音乐歌单详情失败")
     }
 
     private func fetchPlaylistSongsPC(
-        playlistID: String, cookie: String
+        playlistID: String, cookie: String, fullContext: Bool
+    ) async throws -> [Song] {
+        var all: [Song] = []
+        var cursor = "0"
+        for _ in 0..<100 {
+            let url: String
+            let requestHeaders: [String: String]
+            if fullContext {
+                url = Self.apiBase
+                    + "/luna/pc/playlist/detail?playlist_id="
+                    + Self.urlEncode(playlistID)
+                    + "&count=100&cursor="
+                    + Self.urlEncode(cursor) + "&" + pcQuery()
+                requestHeaders = pcGetHeaders()
+            } else {
+                url = Self.apiBase
+                    + "/luna/pc/playlist/detail?aid=386088"
+                    + "&playlist_id="
+                    + Self.urlEncode(playlistID)
+                    + "&count=100&cursor="
+                    + Self.urlEncode(cursor)
+                requestHeaders = headers(ua: Self.uaPCOld)
+            }
+            let resp = try await http(
+                method: "GET", url: url,
+                headers: requestHeaders, body: nil,
+                cookie: cookie)
+            if resp.json == nil {
+                probeResp(
+                    fullContext ? "detail/pc-full"
+                        : "detail/pc-min", resp)
+            }
+            let json = try requireOk(resp, "歌单详情")
+            all += Self.parseMediaResources(json)
+            let hasMore = (json["has_more"] as? Bool)
+                ?? (Self.intValue(json["has_more"]) == 1)
+            let next = Self.idString(json, "next_cursor")
+            if !hasMore || next.isEmpty || next == "0"
+                || next == cursor { break }
+            cursor = next
+        }
+        return all
+    }
+
+    /// music-lib GET 公开版：cnt + web/pc_web 上下文。
+    private func fetchPlaylistSongsWeb(
+        playlistID: String, cookie: String?
     ) async throws -> [Song] {
         var all: [Song] = []
         var cursor = "0"
         for _ in 0..<100 {
             let url = Self.apiBase
-                + "/luna/pc/playlist/detail?aid=386088&playlist_id="
+                + "/luna/pc/playlist/detail?playlist_id="
                 + Self.urlEncode(playlistID)
-                + "&count=100&cursor=" + Self.urlEncode(cursor)
+                + "&cursor=" + Self.urlEncode(cursor)
+                + "&cnt=100&aid=386088"
+                + "&device_platform=web&channel=pc_web"
             let resp = try await http(
                 method: "GET", url: url,
-                headers: headers(ua: Self.uaPCOld), body: nil,
-                cookie: cookie)
+                headers: headers(ua: Self.uaBrowser),
+                body: nil, cookie: cookie)
+            if resp.json == nil {
+                probeResp("detail/web-get", resp)
+            }
             let json = try requireOk(resp, "歌单详情")
             all += Self.parseMediaResources(json)
             let hasMore = (json["has_more"] as? Bool)
@@ -719,6 +920,7 @@ final class SodaClient {
         for _ in 0..<100 {
             var body: [String: Any] = [
                 "playlist_id": playlistID, "count": 50,
+                "aid": 386088,
             ]
             if let cursor { body["cursor"] = cursor }
             let data = try JSONSerialization.data(
@@ -726,10 +928,19 @@ final class SodaClient {
             var requestHeaders = headers(ua: Self.uaAndroid)
             requestHeaders["Content-Type"] =
                 "application/json; charset=utf-8"
+            requestHeaders["X-Luna-Background-Type"] =
+                "foreground"
+            requestHeaders["X-Luna-Is-Background-Req"] = "0"
             let resp = try await http(
                 method: "POST",
-                url: Self.betaBase + "/luna/playlist/detail",
-                headers: requestHeaders, body: data, cookie: cookie)
+                url: Self.betaBase
+                    + "/luna/playlist/detail?aid=386088",
+                headers: requestHeaders, body: data,
+                cookie: cookie)
+            if resp.json == nil
+                || businessCode(resp.json) != 0 {
+                probeResp("detail/public", resp)
+            }
             let json = try requireOk(resp, "歌单详情")
             all += Self.parseMediaResources(json)
             let hasMore = (json["has_more"] as? Bool)
@@ -740,6 +951,44 @@ final class SodaClient {
             cursor = next
         }
         return all
+    }
+
+    /// 收藏混合流兜底：mixed_collections 里 track
+    /// 条目（item_type=track 或 media.track）。
+    private func fetchCollectionMixedSongs(
+        cookie: String
+    ) async throws -> [Song] {
+        let resp = try await http(
+            method: "GET",
+            url: Self.apiBase
+                + "/luna/pc/me/collection/mixed?aid=386088&"
+                + pcQuery(),
+            headers: pcGetHeaders(), body: nil, cookie: cookie)
+        let json = try requireOk(resp, "收藏同步")
+        var out: [Song] = []
+        var seen = Set<String>()
+        for item in json["mixed_collections"]
+            as? [[String: Any]] ?? [] {
+            var track = item["track"] as? [String: Any]
+            if track == nil,
+               let media = item["media"] as? [String: Any] {
+                track = media["track"] as? [String: Any]
+            }
+            if track == nil {
+                track = Self.extractTrack(item)
+            }
+            guard let track,
+                  let song = Self.trackToSong(track),
+                  !seen.contains(song.id) else { continue }
+            seen.insert(song.id)
+            out.append(song)
+        }
+        noteAuthProbe("collection/mixed ok count=\(out.count)")
+        if out.isEmpty {
+            throw SodaFailure(
+                code: 0, message: "汽水收藏混合流为空")
+        }
+        return out
     }
 
     func playlistSongs(
@@ -779,6 +1028,11 @@ final class SodaClient {
             url: Self.apiBase + path + "?" + pcQuery(),
             headers: pcPostHeaders(body: data), body: data,
             cookie: cookie)
+        if businessCode(resp.json) != 0 {
+            probeResp(
+                collected ? "collection/add"
+                    : "collection/delete", resp)
+        }
         _ = try requireOk(resp, collected ? "收藏" : "取消收藏")
         noteAuthProbe("like write ok desired=\(collected ? 1 : 0)")
         let present: Bool
