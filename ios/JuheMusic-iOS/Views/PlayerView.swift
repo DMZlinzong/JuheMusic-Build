@@ -23,10 +23,12 @@ struct MiniPlayerBar: View {
                         .lineLimit(1)
                 }
                 Spacer()
-                // v114：播放模式切换（顺序/随机）——与播放
-                // 页控制行同源同状态（PlaybackService.
-                // playMode），图标随当前模式：顺序 arrow.
-                // right、随机 shuffle。
+                // v114/v139：播放模式切换（顺序/随机/单曲
+                // 循环三态轮转）——与播放页控制行同源同
+                // 状态（PlaybackService.playMode），图标
+                // 随当前模式：顺序 arrow.right、随机
+                // shuffle、单曲循环 repeat.1（PlayMode.
+                // iconName 一处定义）。
                 // v115：控制组补齐上一曲 / 下一曲（用户要求
                 // 卡片也要三键）——四钮同排，各 32pt 热区；
                 // 上一曲/下一曲与播放页 transportRow 同口
@@ -36,13 +38,14 @@ struct MiniPlayerBar: View {
                     Button {
                         playback.togglePlayMode()
                     } label: {
-                        Image(systemName: playback.playMode == .shuffle
-                              ? "shuffle" : "arrow.right")
+                        Image(systemName: playback.playMode.iconName)
                             .font(.body)
                             .frame(width: 32, height: 32)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        "播放模式：\(playback.playMode.displayName)")
                     Button {
                         Task { await playback.previous() }
                     } label: {
@@ -92,8 +95,9 @@ struct MiniPlayerBar: View {
 /// 与参考图的差异（数据/功能不存在，不造假、不放假按钮）：
 /// - 演职员（作词/作曲/编曲…）：Song 模型没有这些数据，整块省略；
 /// - 评论/分享：无此功能，省略；
-/// - 播放模式只有顺序/随机两态（v114 新增，见控制行与底部卡片），
-///   单曲循环/列表循环无此状态，省略。
+/// - 播放模式顺序/随机/单曲循环三态（v114 顺序/随机，
+///   v139 加单曲循环，见控制行与底部卡片）；列表循环
+///   无此状态（顺序本身环绕队列），省略。
 /// v35（ITEM I）：爱心已接三平台真收藏写接口（见 header 的爱心钮）。
 /// 宽屏（iPad）内容居中限宽 720pt，背景铺满。
 struct PlayerView: View {
@@ -392,14 +396,16 @@ struct PlayerView: View {
                     .font(.title2)
             }
             Spacer()
-            // v114：播放模式切换（顺序/随机）——与底部
-            // 播放卡片同源同状态（PlaybackService.
-            // playMode / togglePlayMode）。
+            // v114/v139：播放模式切换（顺序/随机/单曲
+            // 循环三态轮转）——与底部播放卡片同源同
+            // 状态（PlaybackService.playMode /
+            // togglePlayMode），图标 PlayMode.iconName。
             Button { playback.togglePlayMode() } label: {
-                Image(systemName: playback.playMode == .shuffle
-                      ? "shuffle" : "arrow.right")
+                Image(systemName: playback.playMode.iconName)
                     .font(.title2)
             }
+            .accessibilityLabel(
+                "播放模式：\(playback.playMode.displayName)")
         }
         .foregroundStyle(.white)
         .buttonStyle(.plain)

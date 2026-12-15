@@ -20,12 +20,48 @@ final class PlaybackDiagnosticCenter {
 
 /// v114：播放模式——顺序 / 随机两态，由 PlaybackService
 /// 统一持有（播放卡片与播放页两处按钮同源同状态），
-/// UserDefaults 持久化，重启保持上次模式。只影响「下一首」
-/// 的选法（自然播完推进 / 失败自动跳歌 / 手动下一曲共用
-/// next() 一条路）；上一曲仍按队列序位。
+/// UserDefaults 持久化，重启保持上次模式。上一曲仍按
+/// 队列序位。
+/// v139：增加单曲循环第三态（用户 2026-12-15 要求），
+/// 按钮三态轮转 顺序 → 随机 → 单曲循环 → 顺序。
+/// 真值表（模式 × 事件 → 动作，逐行核对）：
+///   顺序     × 自然播完 → 队列下一首（环绕）
+///   随机     × 自然播完 → 随机抽一首（避开当前，队列
+///                          只剩一首时即它自己）
+///   单曲循环 × 自然播完 → 重播当前歌（不跳下一首，
+///                          重新取址防地址过期）
+///   顺序     × 手动下一曲/锁屏下一曲 → 队列下一首
+///   随机     × 手动下一曲/锁屏下一曲 → 随机抽一首
+///   单曲循环 × 手动下一曲/锁屏下一曲 → 队列下一首
+///                          （手动切歌照常，不困在本首）
+///   单曲循环 × 播放失败自动跳歌 → 队列下一首（next()
+///                          一条路；播不了的歌不无限重播，
+///                          整圈停调守卫照旧）
+/// 落点：自然播完走 handleTrackEnded()（单曲循环在此
+/// 分流重播）；手动/锁屏/失败跳歌共用 next()，其内
+/// 单曲循环按顺序选下一首。
 enum PlayMode: String {
     case sequential
     case shuffle
+    case repeatOne
+
+    /// 模式按钮图标（迷你卡 / 播放页共用一处定义）。
+    var iconName: String {
+        switch self {
+        case .sequential: return "arrow.right"
+        case .shuffle: return "shuffle"
+        case .repeatOne: return "repeat.1"
+        }
+    }
+
+    /// 模式文案（切换浮窗提示 / 无障碍标签共用）。
+    var displayName: String {
+        switch self {
+        case .sequential: return "顺序播放"
+        case .shuffle: return "随机播放"
+        case .repeatOne: return "单曲循环"
+        }
+    }
 }
 
 /// 播放服务：AVPlayer 封装 + 播放队列 + 续播恢复 + 锁屏/控制中心。
@@ -53,7 +89,8 @@ final class PlaybackService: NSObject, ObservableObject {
     /// 明确失败态（无 item 在播、进度归零、图标为播放态），播放页在标题
     /// 下方显著展示本文案，不再只有底部诊断小字；下一次 play() 开始时清掉。
     @Published private(set) var playbackError: String?
-    /// v114：当前播放模式（顺序/随机）。两处切换按钮
+    /// v114/v139：当前播放模式（顺序/随机/单曲循环）。
+    /// 两处切换按钮
     /// （底部播放卡片、播放页控制行）都读它、都调
     /// togglePlayMode()，天然同源同状态。
     @Published private(set) var playMode: PlayMode = .sequential
@@ -307,15 +344,20 @@ final class PlaybackService: NSObject, ObservableObject {
         }
     }
 
-    /// v114：切换播放模式（顺序 ⇄ 随机）——两处按钮
-    /// （播放卡片、播放页）共用。落盘持久化 + AppNotice
+    /// v114/v139：切换播放模式（顺序 → 随机 → 单曲
+    /// 循环 → 顺序三态轮转）——两处按钮（播放卡片、
+    /// 播放页）共用。落盘持久化（rawValue，冷启动
+    /// loadPlayMode 恢复，含单曲循环）+ AppNotice
     /// 轻提示当前模式。
     func togglePlayMode() {
-        playMode = playMode == .sequential ? .shuffle : .sequential
+        switch playMode {
+        case .sequential: playMode = .shuffle
+        case .shuffle: playMode = .repeatOne
+        case .repeatOne: playMode = .sequential
+        }
         UserDefaults.standard.set(
             playMode.rawValue, forKey: Self.playModeDefaultsKey)
-        AppNotice.shared.show(
-            playMode == .shuffle ? "随机播放" : "顺序播放")
+        AppNotice.shared.show(playMode.displayName)
     }
 
     private static func loadPlayMode() -> PlayMode {
@@ -327,15 +369,34 @@ final class PlaybackService: NSObject, ObservableObject {
         return mode
     }
 
+    /// v139：自然播完的推进（真值表见 PlayMode 注释）。
+    /// 单曲循环在此分流：重播当前歌、不跳下一首——走
+    /// play() 重新取址（旧地址可能已过期）+ 歌词重载，
+    /// currentIndex/currentSong 不动；其余模式走 next()
+    /// 与手动下一曲同选法。手动/锁屏下一曲与失败自动
+    /// 跳歌不经本函数、直走 next()，单曲循环下照常
+    /// 切到队列下一首（播不了也不困在本首无限重播）。
+    private func handleTrackEnded() async {
+        if playMode == .repeatOne, let song = currentSong {
+            persistProgress(force: true)
+            await play(song: song)
+            return
+        }
+        await next()
+    }
+
     func next() async {
         guard !queue.isEmpty else { return }
-        // v114：选「下一首」按当前模式——顺序 = 队列序位
-        // 下一首；随机 = 全队列随机抽一首且避开当前这首
-        //（队列只剩一首时只能是它自己）。自然播完推进、
-        // 失败自动跳歌、手动下一曲都经本函数，一处生效。
+        // v114/v139：选「下一首」按当前模式——顺序 =
+        // 队列序位下一首；随机 = 全队列随机抽一首且
+        // 避开当前这首（队列只剩一首时只能是它自己）；
+        // 单曲循环 = 队列序位下一首（本函数只承接手动/
+        // 锁屏下一曲与失败自动跳歌，自然播完的重播在
+        // handleTrackEnded 分流，不进这里）。真值表见
+        // PlayMode 注释。
         let nextIndex: Int
         switch playMode {
-        case .sequential:
+        case .sequential, .repeatOne:
             nextIndex = (currentIndex + 1) % queue.count
         case .shuffle:
             if queue.count > 1 {
@@ -565,10 +626,19 @@ final class PlaybackService: NSObject, ObservableObject {
         }
         endObservation = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] notification in
             guard let self else { return }
+            // v139：自然播完走 handleTrackEnded（单曲
+            // 循环重播当前歌，其余模式 next() 推进）；
+            // 现任校验与中途失败路同口径——通知 item
+            // 必须是当前 item，旧 item 迟到的播完事件
+            // 不许把用户的新歌推进/重播掉。
+            let endedItem = notification.object as? AVPlayerItem
             Task { @MainActor [weak self] in
-                await self?.next()
+                guard let self,
+                      endedItem === self.player.currentItem
+                else { return }
+                await self.handleTrackEnded()
             }
         }
         // v114：播放中途失败——item 已开播后地址过期/断流
