@@ -840,8 +840,8 @@ final class SodaClient {
     }
 
     /// 收藏全量（全部喜欢汽水列）：定位我喜欢单 →
-    /// 分页拉全。favoriteTime 无真实时间，按列表序
-    /// now-i 秒重打保序（安卓同口径，合并排序用）。
+    /// 分页拉全。favoriteTime 无真实时间留 nil，组装层
+    /// 首次见面打戳（v148，见 applyFirstSeenStamps）。
     func likedSongs(session: MusicSession) async throws
         -> (songs: [Song], total: Int, claimName: String) {
         let cookie = try requireCookie(session, "收藏同步")
@@ -875,10 +875,10 @@ final class SodaClient {
                 songs = try await fetchCollectionMixedSongs(
                     cookie: cookie)
             }
-            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-            for index in songs.indices {
-                songs[index].favoriteTime = nowMs - Int64(index) * 1000
-            }
+            // v148：不再每次同步重打 now-i 伪时间——那会让
+            // 汽水整列永远压在全部喜欢最前、埋住刚收藏的
+            // 其他平台歌（用户 01:40 实证）。无真实时间的
+            // 条目留 nil，组装层首次见面打戳持久化排序。
             let claimName = Self.firstNonEmpty(
                 liked["title"] as? String,
                 liked["public_title"] as? String)
@@ -1790,6 +1790,9 @@ final class SodaClient {
         if cover.isEmpty { cover = imageURL(track["cover"]) }
         let durationMs = normalizeDurationMs(
             int64Value(track["duration"] ?? track["duration_ms"]))
+        // v148：条目若带收藏时间字段取真值（无则 nil，
+        // 组装层首次见面打戳兜底）。
+        let favoriteTime = Song.extractFavoriteTime(from: [track])
         return Song(
             id: id,
             title: firstNonEmpty(
@@ -1800,7 +1803,8 @@ final class SodaClient {
             source: .qishui,
             duration: TimeInterval(durationMs) / 1000,
             coverURL: Song.normalizedCoverURL(
-                cover.isEmpty ? nil : cover))
+                cover.isEmpty ? nil : cover),
+            favoriteTime: favoriteTime == 0 ? nil : favoriteTime)
     }
 
     /// 图片对象拼 URL（只认 https urls，缺 uri 拼接、

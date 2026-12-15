@@ -142,8 +142,11 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
     /// FavoriteTimeKt.favoriteTime 的逐项移植：dicts 按安卓 values 数组
     /// 的顺序（外层包裹在前），每个 dict 内按候选键序找；返回毫秒，0 = 无。
     static func extractFavoriteTime(from dicts: [[String: Any]]) -> Int64 {
-        let keys = ["collect_time", "collect_timestamp", "collected_at",
-                    "added_at", "added_timestamp"]
+        // v148：补酷狗系无下划线真字段 collecttime / addtime
+        // （v92 设备实证）与 add_time，六平台共用同一判读。
+        let keys = ["collect_time", "collecttime", "collect_timestamp",
+                    "collected_at", "added_at", "added_timestamp",
+                    "addtime", "add_time"]
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         for dict in dicts {
             for key in keys {

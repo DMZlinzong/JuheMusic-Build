@@ -3298,25 +3298,27 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         }
     }
 
-    /// v102：首次见面打戳（两处喜欢组装漏斗在四平台列
-    /// 表定稿后、mergeFavoritesByTime 之前调用）：
-    /// - 读戳：无真实 favoriteTime 且已有戳的条目，戳写
-    ///   进返回副本的 favoriteTime，本轮即按（准）真实
-    ///   时间参与合并（治 QQ 估时封顶把最新收藏钉在
-    ///   第 2 首：戳 ≈ 收藏被发现时刻，不再受 maxReal
-    ///   封顶与 v94 并列落败的双重压制）。
-    /// - 打戳：无戳的无时间条目以当前时刻落戳存入，值
-    ///   = now − 列表位次（毫秒偏移，同批保序）；新戳
-    ///   本轮不参与排序（首跑第一轮仍走既有估时口径，
-    ///   自下一次组装起按戳排序、自愈）。
-    /// - 清理：fresh[i] 为真（本轮该平台新鲜成功、非失
-    ///   败回退/carried）且定稿非空时，删该平台不在定
-    ///   稿列表中的戳（取消收藏清戳、再收藏得新戳）；
-    ///   失败/回退轮不清戳。
-    /// - 有真实时间的条目不读戳、不打戳、不受影响。
-    /// 返回（喂合并的副本列， 本轮各平台是否有条目按预
-    /// 存戳排序）。原列表不改（诊断 时戳x/y 仍只数真实
-    /// 时间）。fresh 与 lists 同序同长。
+    /// v148：首次见面打戳（两处喜欢组装漏斗在六平台列
+    /// 表定稿后、mergeFavoritesByTime 之前调用），全部
+    /// 喜欢严格按收藏时间倒序的兜底时间源。真值表：
+    /// - 有真实 favoriteTime → 原样参与排序，不读/不打戳。
+    /// - 无真实时间 + 已有戳 → 戳作收藏时间本轮参与。
+    /// - 无真实时间 + 无戳 + 该平台已建基线（此前同步过）
+    ///   → 新收藏，戳 = now − 位次，本轮立即参与（刚收
+    ///   藏的歌当轮就排到最前，不再等下一轮自愈）。
+    /// - 无真实时间 + 无戳 + 该平台首建基线（首次同步，
+    ///   如 v148 前汽水/咪咕靠伪时间、从未打戳）→ 戳按
+    ///   名次铺进本轮真实时间区间（无真实时间则 now−位次）
+    ///   并本轮参与：整列不假装全是刚收藏压顶，相对序
+    ///   与服务端列表一致，之后新收藏走上一行。
+    /// - fresh 且定稿非空 → 清该平台已不在列的戳（取消
+    ///   收藏清戳、再收藏得新戳）；失败/回退轮不清。
+    /// 基线标记持久化；已有戳的平台视为基线已建（升级
+    /// 兼容）。返回（喂合并的副本列，各平台是否用了戳）。
+    /// 原列表不改（诊断 时戳x/y 只数真实时间）。
+    private static let firstSeenBaselineDefaultsKey =
+        "favorites.firstSeen.baseline.v1"
+
     private static func applyFirstSeenStamps(
         lists: [[Song]], fresh: [Bool]
     ) -> (lists: [[Song]], stampUsed: [Bool]) {
@@ -3326,43 +3328,72 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
         var stamps = UserDefaults.standard.dictionary(
             forKey: firstSeenStampsDefaultsKey)
             as? [String: Double] ?? [:]
+        var baselines = Set(UserDefaults.standard.stringArray(
+            forKey: firstSeenBaselineDefaultsKey) ?? [])
         var changed = false
+        var baselineChanged = false
+        let realTimes = lists.flatMap { $0 }
+            .compactMap { $0.favoriteTime }.filter { $0 > 0 }
+        let maxReal = realTimes.max().map(Double.init)
+        let minReal = realTimes.min().map(Double.init)
         var outLists: [[Song]] = []
         var stampUsed: [Bool] = []
         for (index, list) in lists.enumerated() {
             var stamped = list
             var used = false
+            let prefix = list.first.map {
+                String(firstSeenStampKey(for: $0)
+                    .split(separator: "|").first ?? "")
+            } ?? ""
+            let hasBaseline = prefix.isEmpty
+                || baselines.contains(prefix)
+                || stamps.keys.contains { $0.hasPrefix(prefix + "|") }
+            let untimedCount = list.filter {
+                ($0.favoriteTime ?? 0) <= 0
+            }.count
+            var untimedIndex = 0
             for i in stamped.indices
             where (stamped[i].favoriteTime ?? 0) <= 0 {
-                if let stamp = stamps[
-                    firstSeenStampKey(for: stamped[i])], stamp > 0 {
+                let key = firstSeenStampKey(for: stamped[i])
+                if let stamp = stamps[key], stamp > 0 {
+                    stamped[i].favoriteTime = Int64(stamp)
+                    used = true
+                } else {
+                    let stamp: Double
+                    if hasBaseline {
+                        stamp = nowMs - Double(untimedIndex)
+                    } else if let maxReal, let minReal {
+                        let fraction = untimedCount > 1
+                            ? Double(untimedIndex)
+                                / Double(untimedCount - 1)
+                            : 0
+                        stamp = maxReal
+                            - fraction * (maxReal - minReal)
+                    } else {
+                        stamp = nowMs - Double(untimedIndex)
+                    }
+                    stamps[key] = stamp
+                    changed = true
                     stamped[i].favoriteTime = Int64(stamp)
                     used = true
                 }
+                untimedIndex += 1
             }
-            for (position, song) in list.enumerated()
-            where (song.favoriteTime ?? 0) <= 0 {
-                let key = firstSeenStampKey(for: song)
-                if stamps[key] == nil {
-                    stamps[key] = nowMs - Double(position)
-                    changed = true
-                }
+            if !prefix.isEmpty, !list.isEmpty,
+               index < fresh.count, fresh[index],
+               !baselines.contains(prefix) {
+                baselines.insert(prefix)
+                baselineChanged = true
             }
             if index < fresh.count, fresh[index], !list.isEmpty,
-               let head = list.first {
-                let prefix = String(
-                    firstSeenStampKey(for: head)
-                        .split(separator: "|").first ?? "")
-                    + "|"
-                if prefix != "|" {
-                    let live = Set(
-                        list.map { firstSeenStampKey(for: $0) })
-                    for key in Array(stamps.keys)
-                    where key.hasPrefix(prefix)
-                        && !live.contains(key) {
-                        stamps.removeValue(forKey: key)
-                        changed = true
-                    }
+               !prefix.isEmpty {
+                let live = Set(
+                    list.map { firstSeenStampKey(for: $0) })
+                for key in Array(stamps.keys)
+                where key.hasPrefix(prefix + "|")
+                    && !live.contains(key) {
+                    stamps.removeValue(forKey: key)
+                    changed = true
                 }
             }
             outLists.append(stamped)
@@ -3372,7 +3403,34 @@ final class DefaultMusicSourceAPI: MusicSourceAPI {
             UserDefaults.standard.set(
                 stamps, forKey: firstSeenStampsDefaultsKey)
         }
+        if baselineChanged {
+            UserDefaults.standard.set(
+                Array(baselines),
+                forKey: firstSeenBaselineDefaultsKey)
+        }
         return (outLists, stampUsed)
+    }
+
+    /// v148：App 内乐观收藏/取消的打戳口径——收藏当下
+    /// 戳 = now 落盘，同步回来即使服务端没给收藏时间，
+    /// 也按收藏时刻排最前、不被刷新打乱；取消即清戳，
+    /// 再收藏得新戳。RecommendationsService 补丁路调用。
+    static func recordOptimisticFavorite(
+        _ song: Song, collected: Bool
+    ) {
+        firstSeenStampsLock.lock()
+        defer { firstSeenStampsLock.unlock() }
+        var stamps = UserDefaults.standard.dictionary(
+            forKey: firstSeenStampsDefaultsKey)
+            as? [String: Double] ?? [:]
+        let key = firstSeenStampKey(for: song)
+        if collected {
+            stamps[key] = Date().timeIntervalSince1970 * 1000
+        } else {
+            stamps.removeValue(forKey: key)
+        }
+        UserDefaults.standard.set(
+            stamps, forKey: firstSeenStampsDefaultsKey)
     }
 
     /// v56：四槽收藏指纹——四槽并发各发一次便宜调用，与

@@ -406,12 +406,24 @@ final class RecommendationsService: ObservableObject {
             let presentKeys = Set(
                 patched.filter { $0.sourceLabel == nil }.map(key)
             )
+            // v148：乐观收藏严格置顶——新收藏 favoriteTime
+            // 一律补当前时间（不只 nil 时）并落首次见面戳，
+            // 同步刷新后仍按收藏时刻排最前；本补丁删掉的
+            // 行清戳，再收藏得新戳。真值表：新收藏→头部；
+            // 取消→移除+清戳；已在列未变→顺序不动。
             let now = Int64(Date().timeIntervalSince1970 * 1000)
+            for song in all where song.sourceLabel == nil
+                && !stateKeys.contains(key(song)) {
+                DefaultMusicSourceAPI.recordOptimisticFavorite(
+                    song, collected: false)
+            }
             let additions = likes
                 .filter { !presentKeys.contains(key($0)) }
                 .map { song -> Song in
                     var song = song
-                    if song.favoriteTime == nil { song.favoriteTime = now }
+                    song.favoriteTime = now
+                    DefaultMusicSourceAPI.recordOptimisticFavorite(
+                        song, collected: true)
                     return song
                 }
             patched = additions + patched

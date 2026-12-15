@@ -229,6 +229,10 @@ final class MiguClient {
             coverURL: Song.normalizedCoverURL(cover))
         song.miguContentId = contentID
         song.miguCopyrightId = copyrightID
+        // v148：条目若带收藏时间字段取真值（无则 nil，
+        // 组装层首次见面打戳兜底）。
+        let favoriteTime = Song.extractFavoriteTime(from: [item])
+        if favoriteTime > 0 { song.favoriteTime = favoriteTime }
         return song
     }
 
@@ -609,11 +613,8 @@ final class MiguClient {
                 if added == 0 || items.count < 100 { break }
                 page += 1
             }
-            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-            for index in songs.indices {
-                songs[index].favoriteTime =
-                    nowMs - Int64(index) * 1000
-            }
+            // v148：同汽水，不再重打 now-i 伪时间；无真实
+            // 时间留 nil 走组装层首次见面打戳持久化。
             noteLikedProbe("ok count=\(songs.count)")
             return (songs, songs.count, "我喜欢的音乐")
         } catch {

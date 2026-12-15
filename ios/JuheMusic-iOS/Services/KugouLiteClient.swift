@@ -1188,12 +1188,9 @@ final class KugouLiteClient {
                 if added == 0 || items.count < 300 { break }
                 page += 1
             }
-            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-            for index in songs.indices
-            where songs[index].favoriteTime == nil {
-                songs[index].favoriteTime =
-                    nowMs - Int64(index) * 1000
-            }
+            // v148：无 addtime 的条目不再重打 now-i 伪时间
+            // （同汽水/咪咕，会整列压顶）；留 nil 走组装层
+            // 首次见面打戳持久化。
             let claim = Self.firstText(
                 liked, ["name", "listname", "title"])
             noteLikedProbe("ok count=\(songs.count) claim=\(claim)")
