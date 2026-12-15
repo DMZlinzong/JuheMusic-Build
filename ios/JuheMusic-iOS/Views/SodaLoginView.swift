@@ -14,6 +14,15 @@ import WebKit
 /// App 专用扫码入口，Swift 侧渲染；confirmed 后
 /// 从 httpCookieStore 收割会话 cookie（跟随
 /// redirect_url），SodaClient 校验落盘。
+/// v141：v140 真机探针 sdk-glue none → 扫码通、
+/// 确认步 code=7 被拒。根因是探测的全局名全错、
+/// 从未调用官方入口 window._SdkGlueInit，bdms
+/// 没加载钩住请求、确认步无安全签名。对照
+/// xTreeRoot/mygo-music-soda（MIT，iOS 实测登录
+/// 成功）login-page.js 协议事实重写初始化链：
+/// 动态加载 sdk-glue → _SdkGlueInit(self/bdms)
+/// → 等 bdms.init 就绪 → source_info → ttwid
+/// → 取码/轮询；p_zt/p_bd 读 SDK 运行时版本。
 struct SodaLoginView: View {
     @ObservedObject var loginService: LoginService
     @StateObject private var model = SodaLoginModel()
@@ -61,9 +70,12 @@ struct SodaLoginView: View {
         }
         .padding()
         .background {
+            // v141：全尺寸垫底（不可见不吃触摸），让
+            // source_info 的窗口尺寸与真机一致；1px
+            // 尺寸是指纹异常信号。
             SodaHiddenWebView(model: model)
-                .frame(width: 1, height: 1)
                 .opacity(0.01)
+                .allowsHitTesting(false)
         }
         .onAppear {
             model.onLoginSuccess = {
@@ -325,19 +337,29 @@ final class SodaLoginModel: NSObject, ObservableObject,
         generation: Int, device: String, install: String
     ) -> String {
         """
-        <!DOCTYPE html><html><head><meta charset="utf-8"></head><body>
+        <!DOCTYPE html><html><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        </head><body>
         <script>window.__SODA_CFG={gen:"\(generation)",device:"\(device)",install:"\(install)"};</script>
-        <script src="https://lf-headquarters-speed.yhgfb-cn-static.com/obj/rc-client-security/web/glue/1.0.0.36/sdk-glue.js"></script>
         <script>\(loginJS)</script>
         </body></html>
         """
     }
 
-    /// 官方 SDK 路线登录页逻辑（协议事实重写，安卓
-    /// SodaLoginActivity.LOGIN_JS 同口径）：sdk-glue
-    /// 初始化 → trace/portrait/source_info → ttwid →
-    /// get_qrcode → 3 秒轮询；code=7 退避 15→60 秒、
-    /// 网络异常退避 5→30 秒，退避不重取码。
+    /// 官方 SDK 路线登录页逻辑（协议事实重写，对照
+    /// xTreeRoot/mygo-music-soda login-page.js，MIT；
+    /// 安卓 SODA-PROTOCOL.md §2.2 同口径）。
+    /// v141 真值表（初始化链）：
+    /// - sdk-glue 脚本加载失败/20 秒超时 → 报错停，
+    ///   不取码（无签名确认步必被 code=7 拒）。
+    /// - 加载成功但 _SdkGlueInit 缺失 → 报错停。
+    /// - _SdkGlueInit 后 bdms.init 20 秒未就绪 →
+    ///   报错停；就绪 → source_info → ttwid → 取码。
+    /// - 轮询 code=7 → 退避 15→60 秒不重取码；
+    ///   网络异常 → 退避 5→30 秒；2046 → 提示验证；
+    ///   expired → 提示重新获取；confirmed → 收割。
+    /// 探针只记加载结果/就绪耗时/参数有无，不记
+    /// cookie/token/签名值。
     private static let loginJS = #"""
     (function(){
     var cfg=window.__SODA_CFG, GEN=cfg.gen;
@@ -354,40 +376,23 @@ final class SodaLoginModel: NSObject, ObservableObject,
       return (c=='x'?r:(r&0x3|0x8)).toString(16);});}
     var trace=hex(4);
     var portrait=uuid()+'.login';
-    document.cookie='biz_trace_id='+trace+'; path=/; Secure; SameSite=Lax';
-    var sdkCfg={self:{aid:386088,pageId:24554},
-      bdms:{aid:386088,paths:['/passport']}};
-    var sdkNames=['sdkGlue','SdkGlue','__sdk_glue__','bdms','BDMS','__bdms'];
-    var sdkInit='none';
-    for(var i=0;i<sdkNames.length;i++){
-      var g=window[sdkNames[i]];
-      if(!g)continue;
-      try{
-        if(typeof g.init==='function'){g.init(sdkCfg);sdkInit=sdkNames[i]+'.init';}
-        else if(typeof g==='function'){g(sdkCfg);sdkInit=sdkNames[i]+'()';}
-        else sdkInit=sdkNames[i]+':present';
-      }catch(e){sdkInit=sdkNames[i]+':err';}
-      break;
-    }
-    log('sdk-glue '+sdkInit);
-    function sdkVer(keys){for(var i=0;i<keys.length;i++){
-      var v=window[keys[i]];if(v)return String(v);}return '0';}
-    var pZt=sdkVer(['__p_zt','p_zt','__sdk_zt_version']);
-    var pBd=sdkVer(['__p_bd','p_bd','__bdms_version']);
+    document.cookie='biz_trace_id='+trace+';path=/;Secure;SameSite=Lax';
+    var srcInfo='';
     function sourceInfo(){
-      var info={hardwareConcurrency:navigator.hardwareConcurrency||0,
-        webdriver:!!navigator.webdriver,
-        plugins:(navigator.plugins?navigator.plugins.length:0),
-        innerWidth:window.innerWidth,innerHeight:window.innerHeight,
-        notification:(window.Notification?Notification.permission:'default'),
-        request_host:location.origin,pathname:location.pathname,
-        ts:String(Date.now()).split('').reverse().join('')};
-      var s=JSON.stringify(info),out='';
-      for(var i=0;i<s.length;i++){
-        out+=('0'+(s.charCodeAt(i)^5).toString(16)).slice(-2);}
+      var info={hardwareConcurrency:navigator.hardwareConcurrency,
+        webdriver:navigator.webdriver===true,
+        plugins:(navigator.plugins?navigator.plugins.length:undefined),
+        innerHeight:window.innerHeight,innerWidth:window.innerWidth,
+        outerHeight:window.outerHeight,outerWidth:window.outerWidth,
+        notificationPermission:(window.Notification
+          ?Notification.permission:'none'),
+        request_host:location.host,
+        request_pathname:location.pathname,
+        browser:{t:String(Date.now()).split('').reverse().join('')}};
+      var bytes=new TextEncoder().encode(JSON.stringify(info)),out='';
+      for(var i=0;i<bytes.length;i++)out+=(bytes[i]^5).toString(16);
       return out;
     }
-    var srcInfo=sourceInfo();
     function cookieVal(name){
       var m=document.cookie.match(new RegExp('(^|; )'+name+'=([^;]*)'));
       return m?decodeURIComponent(m[2]):'';
@@ -401,6 +406,10 @@ final class SodaLoginModel: NSObject, ObservableObject,
       if(withBody)h['Content-Type']='application/x-www-form-urlencoded';
       return h;
     }
+    function pZt(){return window.$SECURE_VERSION||'0';}
+    function pBd(){
+      var m=window._sdkGlueVersionMap;
+      return (m&&m.bdmsVersion)||'0';}
     function commonQuery(){
       var q={aid:'386088',passport_jssdk_version:'2.4.13',
         passport_jssdk_type:'normal',is_from_ttaccountsdk:'1',
@@ -409,7 +418,8 @@ final class SodaLoginModel: NSObject, ObservableObject,
         version_code:'3.7.0',device_id:cfg.device,did:cfg.device,
         install_id:cfg.install,iid:cfg.install,biz_trace_id:trace,
         p_js_v:'2.4.13',p_js_t:'pro',p_ver:'1.0.29',
-        p_zt:pZt,p_bd:pBd,request_host:location.origin,
+        p_zt:pZt(),p_bd:pBd(),
+        request_host:encodeURIComponent(location.origin),
         account_sdk_source_info:srcInfo};
       var parts=[];
       for(var k in q)parts.push(encodeURIComponent(k)+'='+encodeURIComponent(q[k]));
@@ -417,13 +427,24 @@ final class SodaLoginModel: NSObject, ObservableObject,
     }
     function errCode(j){
       if(!j)return 0;
-      if(j.error_code)return j.error_code;
       if(j.data&&j.data.error_code)return j.data.error_code;
+      if(j.error_code)return j.error_code;
       if(j.status_code)return j.status_code;
       return 0;
     }
+    function fetchJSON(url,opts){
+      opts=opts||{};
+      opts.credentials='include';
+      opts.redirect='error';
+      if(window.AbortController){
+        var ctl=new AbortController();
+        opts.signal=ctl.signal;
+        setTimeout(function(){ctl.abort();},15000);
+      }
+      return fetch(url,opts).then(function(r){return r.json();});
+    }
     var pollToken='',deadline=Date.now()+210000,confirmedPolls=0;
-    var rateHits=0,netHits=0,extended=0,lastSt='';
+    var rateHits=0,netHits=0,extended=0,lastSt='',shapeLogged=false;
     function backoff(base,cap,n){
       var w=Math.min(cap,base*Math.pow(2,n-1));
       if(extended<240000){var add=Math.min(w,240000-extended);
@@ -432,13 +453,18 @@ final class SodaLoginModel: NSObject, ObservableObject,
     function poll(){
       if(window.__sodaStop)return;
       if(Date.now()>deadline){fail('timeout','');return;}
+      if(!shapeLogged){shapeLogged=true;
+        log('poll shape csrf='+(cookieVal('passport_csrf_token')
+          ||cookieVal('passport_csrf_token_default')?1:0)
+          +' zt='+(pZt()!=='0'?1:0)+' bd='+(pBd()!=='0'?1:0)
+          +' src='+(srcInfo?1:0)
+          +' bdms='+(window.bdms&&typeof window.bdms.init==='function'?1:0));}
       var body='next='+encodeURIComponent('https://api.qishui.com')
         +'&need_logo=false&need_short_url=false&is_new_login=1'
         +'&is_frontier=true&token='+encodeURIComponent(pollToken);
-      fetch('https://api.qishui.com/passport/web/check_qrconnect/?'
-        +commonQuery(),{method:'POST',credentials:'include',
+      fetchJSON('https://api.qishui.com/passport/web/check_qrconnect/?'
+        +commonQuery(),{method:'POST',
         headers:passportHeaders(true),body:body})
-      .then(function(r){return r.json();})
       .then(function(j){
         var code=errCode(j);
         var data=(j&&j.data)||{};
@@ -471,9 +497,8 @@ final class SodaLoginModel: NSObject, ObservableObject,
       var q=commonQuery()
         +'&next='+encodeURIComponent('https://api.qishui.com')
         +'&need_logo=false&need_short_url=false&is_new_login=1';
-      fetch('https://api.qishui.com/passport/web/get_qrcode/?'+q,
-        {method:'GET',credentials:'include',headers:passportHeaders(false)})
-      .then(function(r){return r.json();})
+      fetchJSON('https://api.qishui.com/passport/web/get_qrcode/?'+q,
+        {method:'GET',headers:passportHeaders(false)})
       .then(function(j){
         var code=errCode(j);
         if(code===2046){fail('2046','');return;}
@@ -493,18 +518,15 @@ final class SodaLoginModel: NSObject, ObservableObject,
       var body={aid:386088,service:'api.qishui.com',
         host:'https://api.qishui.com',unionHost:'',union:false,
         needFid:false,fid:'',migrate_priority:0};
-      fetch('https://api.qishui.com/ttwid/check/',{method:'POST',
-        credentials:'include',headers:{'Content-Type':'application/json'},
+      fetchJSON('https://api.qishui.com/ttwid/check/',{method:'POST',
+        headers:{'Content-Type':'application/json'},
         body:JSON.stringify(body)})
-      .then(function(r){return r.json();})
       .then(function(j){
         if(j&&j.status_code>1001){
           body.migrate_info=j.migrate_info;
-          return fetch('https://api.qishui.com/ttwid/register/',
-            {method:'POST',credentials:'include',
-             headers:{'Content-Type':'application/json'},
+          return fetchJSON('https://api.qishui.com/ttwid/register/',
+            {method:'POST',headers:{'Content-Type':'application/json'},
              body:JSON.stringify(body)})
-            .then(function(r){return r.json();})
             .then(function(j2){log('ttwid register code='
               +(j2?j2.status_code:'?'));getQr();});
         }
@@ -513,12 +535,69 @@ final class SodaLoginModel: NSObject, ObservableObject,
       })
       .catch(function(e){log('ttwid net err');getQr();});
     }
-    ttwid();
+    function loadSdk(){
+      var t0=Date.now(),done=false;
+      var script=document.createElement('script');
+      script.charset='utf-8';
+      script.src='https://lf-headquarters-speed.yhgfb-cn-static.com'
+        +'/obj/rc-client-security/web/glue/1.0.0.36/sdk-glue.js';
+      var timer=setTimeout(function(){
+        if(done)return;done=true;
+        log('sdk-glue load timeout');
+        fail('sdk','汽水官方登录组件加载超时，请重新获取');
+      },20000);
+      script.onload=function(){
+        if(done)return;done=true;clearTimeout(timer);
+        log('sdk-glue load ok ms='+(Date.now()-t0)
+          +' init='+(typeof window._SdkGlueInit==='function'?1:0));
+        if(typeof window._SdkGlueInit!=='function'){
+          fail('sdk','汽水官方登录组件初始化失败，请重新获取');
+          return;
+        }
+        try{
+          window._SdkGlueInit({self:{aid:386088,pageId:24554},
+            bdms:{aid:386088,paths:['/passport']}});
+        }catch(e){
+          log('sdk-glue init err');
+          fail('sdk','汽水官方登录组件初始化失败，请重新获取');
+          return;
+        }
+        var wait0=Date.now();
+        (function waitBdms(){
+          if(window.__sodaStop)return;
+          var loading=window._SdkGlueLoadingMap
+            &&window._SdkGlueLoadingMap.bdms;
+          if(window.bdms&&typeof window.bdms.init==='function'
+              &&!loading){
+            srcInfo=sourceInfo();
+            log('sdk-glue ready wait='+(Date.now()-wait0)
+              +'ms zt='+(pZt()!=='0'?1:0)
+              +' bd='+(pBd()!=='0'?1:0));
+            ttwid();
+            return;
+          }
+          if(Date.now()-wait0>20000){
+            log('sdk-glue bdms timeout');
+            fail('sdk','汽水官方登录组件初始化超时，请重新获取');
+            return;
+          }
+          setTimeout(waitBdms,100);
+        })();
+      };
+      script.onerror=function(){
+        if(done)return;done=true;clearTimeout(timer);
+        log('sdk-glue load err');
+        fail('sdk','汽水官方登录组件无法加载，请检查网络后重新获取');
+      };
+      document.head.appendChild(script);
+    }
+    loadSdk();
     })();
     """#
 }
 
-/// 隐藏 WKWebView（1px 保持 attached 让 JS 定时器跑）。
+/// 隐藏 WKWebView（全尺寸垫底、不可见不吃触摸，
+/// JS 定时器照常跑，窗口尺寸与真机一致）。
 private struct SodaHiddenWebView: UIViewRepresentable {
     let model: SodaLoginModel
 
@@ -530,6 +609,9 @@ private struct SodaHiddenWebView: UIViewRepresentable {
         let webView = WKWebView(
             frame: .zero, configuration: configuration)
         webView.navigationDelegate = model
+        webView.isUserInteractionEnabled = false
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
         model.attach(webView: webView)
         return webView
     }
