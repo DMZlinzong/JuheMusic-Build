@@ -858,6 +858,9 @@ struct HomeView: View {
 /// 宽屏（regular：横屏 / iPad）两栏并排，窄屏（竖屏手机）上下堆叠。
 /// v136（用户 12-14 23:38 定版）：三板块堆叠改为顶部三胶囊按钮
 /// 切换，一次只显示选中平台一页（默认网易云），切换不重拉。
+/// v145（用户 12-16 00:51 定版）：选中平台页内改左右两列——
+/// 左推荐歌曲、右推荐歌单，各自独立滚动（原上下堆叠撤销）；
+/// 顶部四按钮（网易云/QQ音乐/酷狗/汽水）切换平台不变。
 /// 查看全部：每日推荐跳该平台整份每日歌曲的歌单页；推荐歌单跳该平台
 /// 全部歌单卡列表页。点歌播放（以该平台每日歌曲为队列）、点歌单卡
 /// 现拉歌曲进歌单页，行为保持。此前 v28 的合并双区渲染（整区直列 +
@@ -998,34 +1001,39 @@ struct RecommendationsSheetView: View {
     private var sheetContent: some View {
         VStack(spacing: 0) {
             platformPicker
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    if viewModel.recommendationsService.isLoading,
-                       dailySection == nil, playlistSection == nil {
-                        ProgressView("加载推荐…")
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.top, 40)
-                    } else if let group = selectedGroup {
-                        if group.dailySongs.isEmpty,
-                           group.playlistItems.isEmpty,
-                           group.dailyPlaceholder == nil,
-                           group.playlistPlaceholder == nil {
-                            Text("暂时没有\(group.source.displayName)推荐内容")
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .center)
-                                .padding(.top, 40)
-                        } else {
-                            groupColumn(group)
-                        }
-                    }
-
-                    if let notice = viewModel.playlistNotice {
-                        Text(notice)
-                            .font(.footnote)
-                            .foregroundStyle(.orange)
-                    }
+            // v145（用户 12-16 00:51 定版）：推荐页改左右两列——
+            // 左列推荐歌曲、右列推荐歌单，两列各自独立滚动，
+            // 不再上下堆叠共用一个 ScrollView。顶部四按钮切换
+            // 平台不变。真值表（数据态 → 页面）：
+            // - 加载中且无数据 → 居中 ProgressView；
+            // - 选中组双列皆空且无占位 → 居中空态文案；
+            // - 只有一列有数据 → 该列出卡、另一列占位/空态，
+            //   两列宽度各半不塌陷；
+            // - 切换平台只换 selectedSource，两列同步换组。
+            if viewModel.recommendationsService.isLoading,
+               dailySection == nil, playlistSection == nil {
+                ProgressView("加载推荐…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let group = selectedGroup {
+                if group.dailySongs.isEmpty,
+                   group.playlistItems.isEmpty,
+                   group.dailyPlaceholder == nil,
+                   group.playlistPlaceholder == nil {
+                    Text("暂时没有\(group.source.displayName)推荐内容")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    groupColumns(group)
                 }
-                .padding()
+            }
+
+            if let notice = viewModel.playlistNotice {
+                Text(notice)
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal)
+                    .padding(.vertical, 6)
             }
         }
             .navigationTitle("推荐")
@@ -1053,54 +1061,98 @@ struct RecommendationsSheetView: View {
             }
     }
 
-    /// v136：选中平台页——每日推荐（预览 4）→ 推荐歌单（预览 4）。
-    /// 平台名由顶部胶囊按钮指示，页内不再重复大标题。
-    private func groupColumn(_ group: PlatformGroup) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 10) {
-                areaHeader("每日推荐", showAll: !group.dailySongs.isEmpty) {
-                    sheetRoute = .songs(PlaylistRoute(
-                        title: "每日推荐 · \(group.source.displayName)",
-                        songs: group.dailySongs
-                    ))
-                }
-                if let placeholder = group.dailyPlaceholder {
-                    placeholderRow(placeholder)
-                }
-                ForEach(
-                    Array(group.dailySongs.prefix(4).enumerated()),
-                    id: \.element.id
-                ) { pair in
-                    RecommendationCard(item: RecommendationItem(
-                        title: pair.element.title,
-                        subtitle: pair.element.artist,
-                        song: pair.element, keyword: nil
-                    )) {
-                        Task {
-                            await playback.playQueue(
-                                group.dailySongs, startingAt: pair.offset
-                            )
+    /// v145（用户 12-16 00:51 定版）：选中平台页左右两列——
+    /// 左列推荐歌曲（每日推荐全量）、右列推荐歌单（全量），
+    /// 各列区头常驻、卡片区各自独立滚动；不再只预览 4 张。
+    /// 「查看全部」入口保留（左跳整份歌曲页、右跳全部歌单卡页）。
+    /// 点歌以该平台每日歌曲为队列播放、点歌单卡现拉进详情，
+    /// 口径与 v136 上下排一致。平台名由顶部胶囊指示不重复。
+    private func groupColumns(_ group: PlatformGroup) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            dailyColumn(group)
+            Divider()
+            playlistColumn(group)
+        }
+        .padding(.horizontal)
+        .padding(.top, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// 左列：推荐歌曲。区头固定、卡片独立滚动。
+    private func dailyColumn(_ group: PlatformGroup) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            areaHeader("推荐歌曲", showAll: !group.dailySongs.isEmpty) {
+                sheetRoute = .songs(PlaylistRoute(
+                    title: "每日推荐 · \(group.source.displayName)",
+                    songs: group.dailySongs
+                ))
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    if let placeholder = group.dailyPlaceholder {
+                        placeholderRow(placeholder)
+                    }
+                    if group.dailySongs.isEmpty,
+                       group.dailyPlaceholder == nil {
+                        Text("暂时没有推荐歌曲")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .adaptiveBackgroundText()
+                    }
+                    ForEach(
+                        Array(group.dailySongs.enumerated()),
+                        id: \.element.id
+                    ) { pair in
+                        RecommendationCard(item: RecommendationItem(
+                            title: pair.element.title,
+                            subtitle: pair.element.artist,
+                            song: pair.element, keyword: nil
+                        )) {
+                            Task {
+                                await playback.playQueue(
+                                    group.dailySongs, startingAt: pair.offset
+                                )
+                            }
                         }
                     }
                 }
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                areaHeader("推荐歌单", showAll: !group.playlistItems.isEmpty) {
-                    sheetRoute = .playlists(
-                        source: group.source,
-                        title: "推荐歌单 · \(group.source.displayName)"
-                    )
-                }
-                if let placeholder = group.playlistPlaceholder {
-                    placeholderRow(placeholder)
-                }
-                ForEach(group.playlistItems.prefix(4)) { item in
-                    RecommendationCard(item: item) {
-                        handlePlaylistTap(item)
-                    }
-                }
+                .padding(.bottom, 12)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    /// 右列：推荐歌单。区头固定、卡片独立滚动。
+    private func playlistColumn(_ group: PlatformGroup) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            areaHeader("推荐歌单", showAll: !group.playlistItems.isEmpty) {
+                sheetRoute = .playlists(
+                    source: group.source,
+                    title: "推荐歌单 · \(group.source.displayName)"
+                )
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    if let placeholder = group.playlistPlaceholder {
+                        placeholderRow(placeholder)
+                    }
+                    if group.playlistItems.isEmpty,
+                       group.playlistPlaceholder == nil {
+                        Text("暂时没有推荐歌单")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .adaptiveBackgroundText()
+                    }
+                    ForEach(group.playlistItems) { item in
+                        RecommendationCard(item: item) {
+                            handlePlaylistTap(item)
+                        }
+                    }
+                }
+                .padding(.bottom, 12)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     /// 区头：「标题 查看全部 ›」（安卓同款文案）；无内容时不给入口。
