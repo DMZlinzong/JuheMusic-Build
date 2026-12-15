@@ -341,6 +341,12 @@ struct HomeView: View {
                 .foregroundStyle(Color.accentColor)
                 .disabled(viewModel.totalSearchCount == 0)
             }
+            // v150（用户追加定版）：严格匹配可播区上移
+            // 到六列上方——搜索框下方先显严格匹配、再
+            // 六列横滑，其余口径不变。真值表：有严格
+            // 命中 → 区头下方先严格区、后六列；无命中
+            // → 严格区整区不占位、直接六列（同 v147）。
+            strictMatchSection
             // v134（用户 2026-12-14 拍板）：三列并排，
             // 网易/QQ/酷狗各一列（撤销 v113 两排两列，
             // 那是安卓小屏排法、用户没定过 iOS 这样排）。
@@ -357,7 +363,6 @@ struct HomeView: View {
                 }
             }
             .frame(height: searchColumnsHeight)
-            strictMatchSection
             if !viewModel.isSearching, viewModel.totalSearchCount == 0,
                !viewModel.hasSearchError {
                 Text("没有找到相关歌曲")
@@ -368,7 +373,8 @@ struct HomeView: View {
         }
     }
 
-    /// v147：严格匹配可播区——搜索页下方按搜索内容
+    /// v147/v150：严格匹配可播区——搜索页六列上方
+    /// （v150 上移）按搜索内容
     /// 严格匹配（歌名归一相等，或关键词同时含歌名+歌手）
     /// 各平台条目，标注免费/会员可播口径，点播走对应
     /// 平台。真值表：无严格命中 → 整区不显示；命中 →
@@ -732,21 +738,27 @@ struct HomeView: View {
                 .buttonStyle(.bordered)
 
                 // v147：第三方平台分类按钮（概念版+咪咕）。
-                // 两种 buttonStyle 是不同类型，三元表达式推不出
-                // 共同类型（v148 构建报 ButtonStyle 无此成员），
-                // 必须分支分别套样式。
+                // v150：buttonStyle 三元两分支异型
+                // （BorderedProminent/Bordered）类型推断
+                // 失败，改 if/else 分支各套样式（同 v148
+                // 修复口径）。真值表：开 → prominent 高亮；
+                // 关 → bordered 普通，动作不变。
                 if favoritesThirdPartyOnly {
                     Button {
                         favoritesThirdPartyOnly.toggle()
                     } label: {
-                        Label("第三方平台", systemImage: "square.grid.2x2")
+                        Label(
+                            "第三方平台",
+                            systemImage: "square.grid.2x2")
                     }
                     .buttonStyle(.borderedProminent)
                 } else {
                     Button {
                         favoritesThirdPartyOnly.toggle()
                     } label: {
-                        Label("第三方平台", systemImage: "square.grid.2x2")
+                        Label(
+                            "第三方平台",
+                            systemImage: "square.grid.2x2")
                     }
                     .buttonStyle(.bordered)
                 }

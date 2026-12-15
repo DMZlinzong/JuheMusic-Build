@@ -75,12 +75,14 @@ final class SodaClient {
     }
 
     /// sq-auth 事件链（同 kg-auth 口径：链长上限、超长
-    /// 丢最旧段，最新段永不丢）。
+    /// 丢最旧段，最新段永不丢）。v150 上限 480→960：
+    /// 搜索三程/播放 luna+seo+cache 每程一段带 keys，
+    /// 480 会把首程挤掉、只剩末程无法定音。
     func noteAuthProbe(_ event: String) {
         let segment = stamp("sq-auth", event)
         var merged = lastAuthProbe.isEmpty
             ? segment : lastAuthProbe + " → " + segment
-        while merged.count > 480 {
+        while merged.count > 960 {
             var segments = merged.components(separatedBy: " → ")
             guard segments.count > 1 else { break }
             segments.removeFirst()
@@ -120,6 +122,13 @@ final class SodaClient {
     }
 
     private func markExpired() {
+        // v149：无存量会话时 guest 路回 1000016 不落过期
+        // 标记（没登录过不报过期、不粘住拦截其他路径）。
+        guard SessionStore.shared.session(for: .qishui) != nil
+        else {
+            noteAuthProbe("guest code=1000016 no-session")
+            return
+        }
         expiredFlag = true
         noteAuthProbe("session expired code=1000016")
     }
@@ -430,9 +439,12 @@ final class SodaClient {
     }
 
     /// v142 逐程探针：endpoint/http/业务码/body 长度/
-    /// 条数，只记形状不记凭证。
+    /// 条数，只记形状不记凭证。v150 加 keys（顶层键名
+    /// 只名不值、封顶防链爆）与 extra（outcome 等），
+    /// 一程一段、段内定音，不再拆多段被链长挤掉。
     private func probeResp(
-        _ endpoint: String, _ resp: Resp, count: Int? = nil
+        _ endpoint: String, _ resp: Resp, count: Int? = nil,
+        keys: Bool = false, extra: String = ""
     ) {
         var event = "\(endpoint) http=\(resp.http) "
             + "code=\(businessCode(resp.json)) "
@@ -441,7 +453,36 @@ final class SodaClient {
             event += " parse=\(resp.parseNote)"
         }
         if let count { event += " count=\(count)" }
+        if keys { event += " keys=" + Self.topKeys(resp.json) }
+        if !extra.isEmpty { event += " " + extra }
         noteAuthProbe(event)
+    }
+
+    /// 顶层键名探针形：无 json（空体/不可解析）记 "-"
+    /// 与 len=0 并读即定音空体；空 dict 记 "empty"；
+    /// 超 10 键截断记 +N。
+    static func topKeys(_ json: [String: Any]?) -> String {
+        guard let json else { return "-" }
+        let sorted = json.keys.sorted()
+        if sorted.isEmpty { return "empty" }
+        let head = sorted.prefix(10).joined(separator: ",")
+        return sorted.count > 10
+            ? head + "+\(sorted.count - 10)" : head
+    }
+
+    /// 错误探针形：业务码原样，网络错记 URLError 码，
+    /// 其余记 NSError 域尾段+码（不记描述文本）。
+    private func probeErrorCode(_ error: Error) -> String {
+        if let failure = error as? SodaFailure {
+            return "\(failure.code)"
+        }
+        if let urlError = error as? URLError {
+            return "url\(urlError.code.rawValue)"
+        }
+        let nsError = error as NSError
+        let domain = nsError.domain
+            .components(separatedBy: ".").last ?? nsError.domain
+        return "\(domain):\(nsError.code)"
     }
 
     /// PC 公共 query 组（3.7.0 版，安卓 pcQuery 同口径）。
@@ -494,6 +535,34 @@ final class SodaClient {
         return 0
     }
 
+    /// v149：显式业务码（无码回 nil）——搜索真空/
+    /// 签到成功判定用，防「无码=0=成功」误判。
+    private func explicitBusinessCode(
+        _ json: [String: Any]?
+    ) -> Int? {
+        guard let json else { return nil }
+        let keys = ["status_code", "error_code",
+                    "err_code", "code"]
+        func codeIn(_ dict: [String: Any]) -> Int? {
+            for key in keys {
+                if let code = Self.intValue(dict[key]) {
+                    return code
+                }
+            }
+            return nil
+        }
+        if let code = codeIn(json) { return code }
+        if let info = json["status_info"] as? [String: Any],
+           let code = codeIn(info) { return code }
+        if let data = json["data"] as? [String: Any] {
+            if let code = codeIn(data) { return code }
+            if let info = data["status_info"]
+                as? [String: Any],
+               let code = codeIn(info) { return code }
+        }
+        return nil
+    }
+
     private func businessMessage(_ json: [String: Any]) -> String {
         if let info = json["status_info"] as? [String: Any] {
             for key in ["status_msg", "message"] {
@@ -520,7 +589,20 @@ final class SodaClient {
         }
         let code = businessCode(json)
         // v143：code 字段形成功码可能是 200。
-        if code == 0 || code == 200 { return json }
+        // v149：HTTP 403/429 带无码 JSON 时 businessCode
+        // 默认 0 会误判成功——先判 HTTP 状态再看业务码。
+        if !(200..<300).contains(resp.http) {
+            throw SodaFailure(
+                code: resp.http,
+                message: "汽水音乐\(what)失败：请求受限"
+                    + "（HTTP \(resp.http)），请稍后再试")
+        }
+        if code == 0 || code == 200 {
+            // v149：任一业务请求成功即自愈过期标记
+            // （误标/已在别处恢复时不粘住）。
+            if expiredFlag { clearExpiredFlag() }
+            return json
+        }
         if code == 1000016 {
             markExpired()
             throw SodaFailure(
@@ -831,10 +913,15 @@ final class SodaClient {
         for item in playlists
         where Self.intValue(item["type"]) == 1 {
             let owner = item["owner"] as? [String: Any]
-            if Self.idString(owner, "id") == userID {
+            let ownerID = Self.idString(owner, "id")
+            if !userID.isEmpty, ownerID == userID {
                 return item
             }
-            if fallback == nil { fallback = item }
+            // v149：owner 存在且不匹配不兜底（防认错
+            // 他人我喜欢单）；owner 缺失才兜底。
+            if ownerID.isEmpty, fallback == nil {
+                fallback = item
+            }
         }
         return fallback
     }
@@ -858,6 +945,11 @@ final class SodaClient {
                     message: "汽水音乐未返回我喜欢歌单，收藏同步失败")
             }
             let playlistID = Self.idString(liked, "id")
+            // v149：我喜欢 0 首是真空不是同步失败。
+            if Self.intValue(liked["count_tracks"]) == 0 {
+                noteLikedProbe("ok count=0 claim=empty")
+                return ([], 0, "我喜欢的音乐")
+            }
             defaults.set(playlistID, forKey: "juhe.sq.likedPlaylistId")
             var songs: [Song]
             do {
@@ -903,6 +995,7 @@ final class SodaClient {
         // 期内回上次指纹，变化最迟 30 秒被探到。
         lock.lock()
         if let cached = fingerprintCache,
+           cached.value.hasSuffix("|\(session.accountID)"),
            Date().timeIntervalSince(cached.at) < 30 {
             lock.unlock()
             return cached.value
@@ -919,6 +1012,7 @@ final class SodaClient {
             count = Self.intValue(resource["track_cnt"]) ?? -1
         }
         let value = "c\(count)|\(Self.idString(liked, "id"))"
+            + "|\(session.accountID)"
         lock.lock()
         fingerprintCache = (value, Date())
         lock.unlock()
@@ -1247,10 +1341,31 @@ final class SodaClient {
         }
         _ = try requireOk(resp, collected ? "收藏" : "取消收藏")
         noteAuthProbe("like write ok desired=\(collected ? 1 : 0)")
-        let present: Bool
+        // v149：复查三拍递增延迟，防服务端传播延迟
+        // 假未确认。
+        var present: Bool?
+        for delayMs in [0, 600, 1200] {
+            if delayMs > 0 {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(delayMs) * 1_000_000)
+            }
+            if let liked = try? await likedSongs(
+                session: session) {
+                let found = liked.songs.contains {
+                    $0.id == song.id
+                }
+                if found == collected {
+                    present = found
+                    break
+                }
+                present = found
+            }
+        }
         do {
-            let liked = try await likedSongs(session: session)
-            present = liked.songs.contains { $0.id == song.id }
+            guard let present else {
+                throw SodaFailure(code: 0, message: "复查失败")
+            }
+            _ = present
         } catch {
             throw SodaFailure(
                 code: 0,
@@ -1263,7 +1378,7 @@ final class SodaClient {
                 message: "汽水收藏未确认：服务端列表尚未更新，"
                     + "稍后自动核对")
         }
-        noteAuthProbe("like confirmed value=\(present ? 1 : 0)")
+        noteAuthProbe("like confirmed value=\(collected ? 1 : 0)")
     }
 
     /// v147：汽水每日签到/领取（登录后每天打开自动领，
@@ -1284,7 +1399,9 @@ final class SodaClient {
         let today = formatter.string(from: Date())
         guard defaults.string(forKey: "juhe.sq.checkinDay")
                 != today else { return }
-        defaults.set(today, forKey: "juhe.sq.checkinDay")
+        // v149：日期门不在尝试前落——网络全失败时当天
+        // 后续冷启动还能再试；有任一候选回了业务响应
+        // （或成功）才记今日已试，防同日反复打候选。
         await ensureDevice()
         let candidates = [
             "/luna/pc/me/checkin", "/luna/pc/me/sign_in",
@@ -1294,6 +1411,7 @@ final class SodaClient {
             "/luna/pc/me/daily/reward",
         ]
         let body = Data("{}".utf8)
+        var sawResponse = false
         for (index, path) in candidates.enumerated() {
             do {
                 let resp = try await http(
@@ -1301,6 +1419,7 @@ final class SodaClient {
                     url: Self.apiBase + path + "?" + pcQuery(),
                     headers: pcPostHeaders(body: body),
                     body: body, cookie: cookie)
+                sawResponse = true
                 let code = businessCode(resp.json)
                 let message = resp.json.map {
                     businessMessage($0)
@@ -1309,14 +1428,27 @@ final class SodaClient {
                     "checkin step=\(index + 1) path=\(path)"
                     + " http=\(resp.http) code=\(code)")
                 if code == 1000016 {
+                    defaults.set(
+                        today, forKey: "juhe.sq.checkinDay")
                     markExpired()
                     return
                 }
+                if code == 7 || code == 2046 {
+                    defaults.set(
+                        today, forKey: "juhe.sq.checkinDay")
+                    noteAuthProbe(
+                        "checkin stop code=\(code)")
+                    return
+                }
                 let lowered = message.lowercased()
-                if code == 0 || lowered.contains("已签")
+                let explicit = explicitBusinessCode(resp.json)
+                if (200..<300).contains(resp.http),
+                   explicit == 0
+                    || lowered.contains("已签")
                     || lowered.contains("已领")
-                    || lowered.contains("已打卡")
-                    || lowered.contains("already") {
+                    || lowered.contains("已打卡") {
+                    defaults.set(
+                        today, forKey: "juhe.sq.checkinDay")
                     defaults.set(
                         today, forKey: "juhe.sq.checkinSuccessDay")
                     noteAuthProbe("checkin success path=\(path)")
@@ -1326,6 +1458,9 @@ final class SodaClient {
                 noteAuthProbe(
                     "checkin step=\(index + 1) path=\(path) error")
             }
+        }
+        if sawResponse {
+            defaults.set(today, forKey: "juhe.sq.checkinDay")
         }
         noteAuthProbe("checkin all candidates failed")
     }
@@ -1361,10 +1496,22 @@ final class SodaClient {
 
     /// v147 汽水搜索多程兜底（真机 v145：Web 免签路
     /// HTTP 200 空体、其余 sq 全 ok——搜索是唯一纯 Web
-    /// 上下文路）。真值表照 detailPage：出歌>0 即回
-    /// （业务码非过期不拦）；json nil/出歌 0 → 下一程；
-    /// 1000016 立即抛。各程探针 search/<route> 记
-    /// http/code/len/keys/count。
+    /// 上下文路）。v150 探针定音：每程一段
+    /// search/<route> http/code/len/parse/count/keys/
+    /// cookie/outcome，三程全留（链长已放宽），不再
+    /// 只剩末程 web-guest。真值表：
+    /// | 程结果 | outcome | 去向 |
+    /// | 出歌>0 | ok | 回歌（业务码非过期不拦） |
+    /// | 1000016 且带 cookie | expired-continue |
+    ///   标过期、记 lastError、下一程 guest |
+    /// | 2xx+显式码0/200+出歌0，非末程 |
+    ///   empty-ok-next | 下一程（防空壳短路兜底） |
+    /// | 同上，末程 | empty-ok-true | 回真空 [] |
+    /// | 空体 len=0/不可解析/业务失败/出歌0 |
+    ///   fail-next | 记 lastError、下一程 |
+    /// | 网络错 | error-next | 记 lastError、下一程 |
+    /// | 取消 | cancel | 立即抛、不换程 |
+    /// 全程失败抛 lastError（末程错或过期错）。
     private func searchPage(
         keyword: String, cursor: Int, session: MusicSession?
     ) async throws -> [Song] {
@@ -1391,49 +1538,68 @@ final class SodaClient {
              headers(ua: Self.uaBrowser), nil),
         ]
         var lastError: Error?
-        for route in routes {
+        for (routeIndex, route) in routes.enumerated() {
+            let hasCookie = route.cookie != nil
             do {
                 let resp = try await http(
                     method: "GET", url: route.url,
                     headers: route.headers, body: nil,
                     cookie: route.cookie)
                 let songs = Self.parseSearchSongs(resp.json)
-                probeResp(
-                    "search/\(route.name)", resp, count: songs.count)
-                if let json = resp.json {
-                    let code = businessCode(json)
-                    if code == 1000016 {
-                        markExpired()
-                        throw SodaFailure(
-                            code: code,
-                            message: "汽水音乐登录已过期，请重新登录")
-                    }
-                    if songs.isEmpty {
-                        noteAuthProbe(
-                            "search/\(route.name) keys="
-                            + json.keys.sorted()
-                                .joined(separator: ","))
-                    }
+                func probe(_ outcome: String) {
+                    probeResp(
+                        "search/\(route.name)", resp,
+                        count: songs.count, keys: true,
+                        extra: "cookie=\(hasCookie ? 1 : 0) "
+                            + "outcome=\(outcome)")
                 }
-                if !songs.isEmpty { return songs }
+                if let json = resp.json,
+                   businessCode(json) == 1000016, hasCookie {
+                    // v149：过期不抛死——标记后继续
+                    // guest 程出歌，全程失败才抛过期。
+                    probe("expired-continue")
+                    markExpired()
+                    lastError = SodaFailure(
+                        code: 1000016,
+                        message: "汽水音乐登录已过期，请重新登录")
+                    continue
+                }
+                if !songs.isEmpty {
+                    probe("ok")
+                    return songs
+                }
                 if resp.json != nil,
-                   businessCode(resp.json) == 0
-                    || businessCode(resp.json) == 200 {
-                    // 服务端明确成功但无结果：真空结果，
-                    // 不再换程空转。
-                    return []
+                   (200..<300).contains(resp.http),
+                   let explicit = explicitBusinessCode(resp.json),
+                   explicit == 0 || explicit == 200 {
+                    // v149：成功空结果只在最后一程才认
+                    // 真空——web 路缺上下文时也回 code=0
+                    // 空壳，提前 return 会短路 pc-app 兜底
+                    // （真机搜索拉起失败同形）。
+                    if routeIndex == routes.count - 1 {
+                        probe("empty-ok-true")
+                        return []
+                    }
+                    probe("empty-ok-next")
+                    continue
                 }
+                probe("fail-next")
                 lastError = SodaFailure(
                     code: businessCode(resp.json),
                     message: "汽水音乐搜索失败（HTTP \(resp.http)"
                         + " len=\(resp.bodyLen)"
                         + " parse=\(resp.parseNote)）")
-            } catch let failure as SodaFailure
-            where failure.code == 1000016 {
-                throw failure
             } catch {
+                if error is CancellationError {
+                    noteAuthProbe(
+                        "search/\(route.name) outcome=cancel")
+                    throw error
+                }
                 lastError = error
-                noteAuthProbe("search/\(route.name) error")
+                noteAuthProbe(
+                    "search/\(route.name) cookie="
+                    + "\(hasCookie ? 1 : 0) outcome=error-next "
+                    + "err=\(probeErrorCode(error))")
             }
         }
         throw lastError ?? SodaFailure(
@@ -1496,8 +1662,11 @@ final class SodaClient {
             headers: pcPostHeaders(body: data), body: data,
             cookie: cookie)
         let json = try requireOk(resp, "每日推荐")
-        let songs = Self.parseMediaResources(json)
-        noteAuthProbe("daily ok count=\(songs.count)")
+        let parsed = Self.parseMediaResourcesWithPath(json)
+        let songs = parsed.songs
+        noteAuthProbe(
+            "daily ok count=\(songs.count) path=\(parsed.path)"
+            + " len=\(resp.bodyLen)")
         return songs
     }
 
@@ -1524,8 +1693,14 @@ final class SodaClient {
             url: Self.apiBase + "/luna/pc/discover?" + pcQuery(),
             headers: pcPostHeaders(body: data), body: data,
             cookie: cookie)
-        let json = try requireOk(resp, "推荐歌单")
-        var out = Self.parseDiscoverBlocks(json)
+        // v149：首路抛错也走 mix 兜底（200 空体同形）。
+        var out: [RecommendedPlaylist] = []
+        do {
+            let json = try requireOk(resp, "推荐歌单")
+            out = Self.parseDiscoverBlocks(json)
+        } catch {
+            noteAuthProbe("reco discover fail fallback mix")
+        }
         if out.isEmpty {
             let mixBody: [String: Any] = [
                 "block_type": "discover_playlist_mix",
@@ -1552,11 +1727,17 @@ final class SodaClient {
         _ json: [String: Any]
     ) -> [RecommendedPlaylist] {
         var out: [RecommendedPlaylist] = []
+        var seen = Set<String>()
         for block in json["blocks"] as? [[String: Any]] ?? []
         where (block["type"] as? String)
             == "discover_playlist_mix" {
-            out += parseDiscoverInner(
+            for item in parseDiscoverInner(
                 block["inner_block"] as? [[String: Any]])
+            where !seen.contains(item.id)
+                && !item.title.isEmpty {
+                seen.insert(item.id)
+                out.append(item)
+            }
         }
         return out
     }
@@ -1602,6 +1783,7 @@ final class SodaClient {
                     }
                 }
                 guard let parsed, !parsed.id.isEmpty,
+                      !parsed.title.isEmpty,
                       !seen.contains(parsed.id) else { continue }
                 seen.insert(parsed.id)
                 out.append(parsed)
@@ -1857,12 +2039,44 @@ final class SodaClient {
         var streams: [StreamInfo] = []
     }
 
-    /// 取流：有 cookie 先 /luna/track，业务失败且非
-    /// 过期/验证时兜底 seo_track；无 cookie 直走 seo。
+    /// 取流：有 cookie 先 /luna/track，失败/无流兜底
+    /// seo_track；无 cookie 直走 seo。v150 真值表
+    /// （purpose=play/lyric 只分探针前缀，逻辑同）：
+    /// | cookie | luna | seo | 结果 |
+    /// | 有 | 有流 | 不走 | luna |
+    /// | 有 | 失败/无流/1000016/网络错 | 有流 | seo |
+    /// | 有 | 2046 安全验证 | 不走 | 抛 2046 |
+    /// | 有 | 失败 | 失败/网络错/无流 | 抛 luna 原错 |
+    /// | 无 | 不走(skip-no-cookie) | 有流 | seo |
+    /// | 无 | 不走 | 无流 | 回空（上层缓存/报错） |
+    /// | 无 | 不走 | 失败/网络错 | 抛 seo 错 |
+    /// | 任一 | 取消 | — | 抛取消、不兜底 |
+    /// 每程一段探针 <purpose>/<route> http/code/len/
+    /// parse/keys/streams/enc/outcome（网络错无 resp
+    /// 记 outcome=error-* err=码）。v150 修断点：旧版
+    /// seo 的 http 在 do 外，网络错直抛掩盖 luna 原错
+    /// 且无探针；luna 取消被吞进 seo 兜底。
     private func fetchPlayback(
-        trackID: String, cookie: String?
+        trackID: String, cookie: String?,
+        purpose: String = "play"
     ) async throws -> TrackPlayback {
+        func probe(
+            _ route: String, _ resp: Resp,
+            _ playback: TrackPlayback?, _ outcome: String,
+            err: String = ""
+        ) {
+            let streams = playback?.streams ?? []
+            let enc = streams.filter { $0.encrypted }.count
+            var extra = "streams=\(streams.count) enc=\(enc) "
+                + "outcome=\(outcome)"
+            if !err.isEmpty { extra += " err=\(err)" }
+            probeResp(
+                "\(purpose)/\(route)", resp, keys: true,
+                extra: extra)
+        }
+        var lunaError: Error?
         if let cookie, !cookie.isEmpty {
+            var lunaResp: Resp?
             do {
                 let resp = try await http(
                     method: "GET",
@@ -1871,60 +2085,156 @@ final class SodaClient {
                         + "&media_type=track&device_platform=web",
                     headers: headers(ua: Self.uaPCOld), body: nil,
                     cookie: cookie)
+                lunaResp = resp
                 let json = try requireOk(resp, "取流")
-                return try await parsePlayback(
-                    json, cookie: cookie)
+                let playback = try await parsePlayback(
+                    json, cookie: cookie, purpose: purpose)
+                if !playback.streams.isEmpty {
+                    probe("luna", resp, playback, "ok")
+                    return playback
+                }
+                probe("luna", resp, playback, "empty-fallback-seo")
+                lunaError = SodaFailure(
+                    code: 0, message: "汽水音乐未返回播放地址")
+            } catch is CancellationError {
+                noteAuthProbe("\(purpose)/luna outcome=cancel")
+                throw CancellationError()
             } catch let failure as SodaFailure
-            where failure.code != 1000016
-                && failure.code != 2046 {
-                noteAuthProbe(
-                    "source luna/track fail code=\(failure.code) "
-                        + "fallback seo")
+            where failure.code == 2046 {
+                if let lunaResp {
+                    probe(
+                        "luna", lunaResp, nil, "throw-2046",
+                        err: "2046")
+                } else {
+                    noteAuthProbe(
+                        "\(purpose)/luna outcome=throw-2046")
+                }
+                throw failure
+            } catch {
+                // v149：网络错误与 1000016 也进 seo 兜底
+                // （免费歌公开路可播、缓存回退在上层）。
+                lunaError = error
+                if let lunaResp {
+                    probe(
+                        "luna", lunaResp, nil,
+                        "fail-fallback-seo",
+                        err: probeErrorCode(error))
+                } else {
+                    noteAuthProbe(
+                        "\(purpose)/luna outcome="
+                        + "error-fallback-seo err="
+                        + probeErrorCode(error))
+                }
             }
+        } else {
+            noteAuthProbe("\(purpose)/luna outcome=skip-no-cookie")
         }
-        let resp = try await http(
-            method: "GET",
-            url: Self.betaBase + "/luna/h5/seo_track?track_id="
-                + Self.urlEncode(trackID)
-                + "&device_platform=web",
-            headers: headers(ua: Self.uaBrowser), body: nil,
-            cookie: cookie)
-        let json = try requireOk(resp, "取流")
-        return try await parsePlayback(json, cookie: cookie)
+        var seoResp: Resp?
+        let seoPlayback: TrackPlayback
+        do {
+            let resp = try await http(
+                method: "GET",
+                url: Self.betaBase + "/luna/h5/seo_track?track_id="
+                    + Self.urlEncode(trackID)
+                    + "&device_platform=web",
+                headers: headers(ua: Self.uaBrowser), body: nil,
+                cookie: cookie)
+            seoResp = resp
+            let json = try requireOk(resp, "取流")
+            seoPlayback = try await parsePlayback(
+                json, cookie: cookie, purpose: purpose)
+            probe(
+                "seo", resp, seoPlayback,
+                seoPlayback.streams.isEmpty ? "empty" : "ok")
+        } catch is CancellationError {
+            noteAuthProbe("\(purpose)/seo outcome=cancel")
+            throw CancellationError()
+        } catch {
+            if let seoResp {
+                probe(
+                    "seo", seoResp, nil, "fail",
+                    err: probeErrorCode(error))
+            } else {
+                noteAuthProbe(
+                    "\(purpose)/seo outcome=error err="
+                    + probeErrorCode(error))
+            }
+            if let lunaError { throw lunaError }
+            throw error
+        }
+        if seoPlayback.streams.isEmpty, let lunaError {
+            throw lunaError
+        }
+        return seoPlayback
     }
 
+    /// 取流响应解析。v150 修断点：旧版只认顶层
+    /// track_player，seo_track/data 内层包裹时
+    /// track/lyric 找得到、player 找不到→有歌无流
+    /// 误判空流。现 wrappers 逐层找 track/lyric/
+    /// track_player/audio_info/video_model/
+    /// url_player_info，任一层命中即用。
     private func parsePlayback(
-        _ json: [String: Any], cookie: String?
+        _ json: [String: Any], cookie: String?,
+        purpose: String = "play"
     ) async throws -> TrackPlayback {
         var playback = TrackPlayback()
-        let seo = json["seo_track"] as? [String: Any]
-        let track = (json["track"] as? [String: Any])
-            ?? (seo?["track"] as? [String: Any])
-            ?? (json["track_info"] as? [String: Any])
+        let data = json["data"] as? [String: Any]
+        let wrappers: [[String: Any]] = [
+            json,
+            json["seo_track"] as? [String: Any],
+            data,
+            data?["seo_track"] as? [String: Any],
+        ].compactMap { $0 }
+        func firstDict(_ keys: [String]) -> [String: Any]? {
+            for wrapper in wrappers {
+                for key in keys {
+                    if let dict = wrapper[key] as? [String: Any] {
+                        return dict
+                    }
+                }
+            }
+            return nil
+        }
+        let track = firstDict(["track", "track_info"])
         if let track {
             playback.trackDurationMs = Self.normalizeDurationMs(
                 Self.int64Value(
                     track["duration"] ?? track["duration_ms"]))
-            if let audioInfo = track["audio_info"]
-                as? [String: Any] {
+            let audioInfo = (track["audio_info"]
+                as? [String: Any]) ?? firstDict(["audio_info"])
+            if let audioInfo {
                 Self.parsePlayInfoList(
                     audioInfo["play_info_list"]
                         as? [[String: Any]],
                     into: &playback)
             }
         }
-        let lyric = (json["lyric"] as? [String: Any])
-            ?? (seo?["lyric"] as? [String: Any])
-        playback.lyricContent = lyric?["content"] as? String
-        if let player = json["track_player"] as? [String: Any] {
+        playback.lyricContent =
+            firstDict(["lyric"])?["content"] as? String
+        let player = firstDict(["track_player"])
+        if let player {
             Self.parseVideoModel(
                 player["video_model"], into: &playback)
-            if playback.streams.isEmpty,
-               let infoURL = player["url_player_info"] as? String,
-               !infoURL.isEmpty {
-                try await fetchPlayerInfo(
+        }
+        if playback.streams.isEmpty {
+            // video_model 也可能直挂 track/包裹层。
+            Self.parseVideoModel(
+                track?["video_model"]
+                    ?? wrappers.lazy
+                        .compactMap { $0["video_model"] }.first,
+                into: &playback)
+        }
+        if playback.streams.isEmpty {
+            let infoURL = (player?["url_player_info"] as? String)
+                ?? wrappers.lazy
+                    .compactMap {
+                        $0["url_player_info"] as? String
+                    }.first
+            if let infoURL, !infoURL.isEmpty {
+                await fetchPlayerInfo(
                     infoURL: infoURL, cookie: cookie,
-                    into: &playback)
+                    purpose: purpose, into: &playback)
             }
         }
         return playback
@@ -2005,7 +2315,12 @@ final class SodaClient {
                 item["PlayAuth"] as? String,
                 item["spade_a"] as? String)
         }
-        if !stream.spade.isEmpty { stream.encrypted = true }
+        // v149：encrypt 字段显式 false 时不因带 spade
+        // 硬解密明文流；无 encrypt 字段才以 spade 推断。
+        let encDict = item["encrypt_info"] as? [String: Any]
+        if encDict?["encrypt"] == nil, !stream.spade.isEmpty {
+            stream.encrypted = true
+        }
         if !stream.url.isEmpty || !stream.backupURL.isEmpty {
             playback.streams.append(stream)
         }
@@ -2041,36 +2356,85 @@ final class SodaClient {
     }
 
     /// url_player_info 二跳：已签名完整 URL 原样 GET。
+    /// v150 修断点：旧版二跳抛错杀整程（luna 明明
+    /// 已回包、二跳网络抖动就整首失败进 seo/报错），
+    /// 且形状不符静默 return 无探针。现二跳失败只记
+    /// <purpose>/player-info 段并回空流，整程去向由
+    /// fetchPlayback 真值表定（luna 空→seo，seo 空→
+    /// luna 原错/缓存）。Result/Data/PlayInfoList
+    /// 大小写变体一并认，keys 探针留形状证据。
     private func fetchPlayerInfo(
         infoURL: String, cookie: String?,
+        purpose: String = "play",
         into playback: inout TrackPlayback
-    ) async throws {
-        let resp = try await http(
-            method: "GET", url: infoURL,
-            headers: headers(ua: Self.uaBrowser), body: nil,
-            cookie: cookie)
-        guard let result = resp.json?["Result"] as? [String: Any],
-              let data = result["Data"] as? [String: Any],
-              let list = data["PlayInfoList"] as? [[String: Any]]
-        else { return }
+    ) async {
+        let resp: Resp
+        do {
+            resp = try await http(
+                method: "GET", url: infoURL,
+                headers: headers(ua: Self.uaBrowser), body: nil,
+                cookie: cookie)
+        } catch {
+            noteAuthProbe(
+                "\(purpose)/player-info outcome=error err="
+                + probeErrorCode(error))
+            return
+        }
+        let result = (resp.json?["Result"] as? [String: Any])
+            ?? (resp.json?["result"] as? [String: Any])
+        let data = (result?["Data"] as? [String: Any])
+            ?? (result?["data"] as? [String: Any])
+            ?? (resp.json?["Data"] as? [String: Any])
+            ?? (resp.json?["data"] as? [String: Any])
+        let list = (data?["PlayInfoList"] as? [[String: Any]])
+            ?? (data?["play_info_list"] as? [[String: Any]])
+            ?? (data?["playInfoList"] as? [[String: Any]])
+        guard let list else {
+            probeResp(
+                "\(purpose)/player-info", resp, keys: true,
+                extra: "outcome=no-list")
+            return
+        }
+        var added = 0
         for item in list {
             var stream = StreamInfo()
-            stream.url = item["MainPlayUrl"] as? String ?? ""
-            stream.backupURL = item["BackupPlayUrl"] as? String ?? ""
-            stream.spade = item["PlayAuth"] as? String ?? ""
+            stream.url = Self.firstNonEmpty(
+                item["MainPlayUrl"] as? String,
+                item["main_play_url"] as? String,
+                item["main_url"] as? String)
+            stream.backupURL = Self.firstNonEmpty(
+                item["BackupPlayUrl"] as? String,
+                item["backup_play_url"] as? String,
+                item["backup_url"] as? String)
+            stream.spade = Self.firstNonEmpty(
+                item["PlayAuth"] as? String,
+                item["play_auth"] as? String,
+                item["spade_a"] as? String)
             stream.encrypted = !stream.spade.isEmpty
-            stream.format = item["Format"] as? String ?? ""
-            stream.quality = item["Quality"] as? String ?? ""
-            stream.bitrate = Self.int64Value(item["Bitrate"])
-            stream.size = Self.int64Value(item["Size"])
-            let duration = Self.doubleValue(item["Duration"])
+            stream.format = Self.firstNonEmpty(
+                item["Format"] as? String,
+                item["format"] as? String)
+            stream.quality = Self.firstNonEmpty(
+                item["Quality"] as? String,
+                item["quality"] as? String)
+            stream.bitrate = Self.int64Value(
+                item["Bitrate"] ?? item["bitrate"])
+            stream.size = Self.int64Value(
+                item["Size"] ?? item["size"])
+            let duration = Self.doubleValue(
+                item["Duration"] ?? item["duration"])
             if duration > 0 {
                 stream.durationMs = Int64(duration * 1000)
             }
             if !stream.url.isEmpty || !stream.backupURL.isEmpty {
                 playback.streams.append(stream)
+                added += 1
             }
         }
+        probeResp(
+            "\(purpose)/player-info", resp, keys: true,
+            extra: "list=\(list.count) streams=\(added) "
+                + "outcome=\(added > 0 ? "ok" : "empty")")
     }
 
     private static func pickStream(
@@ -2104,73 +2468,200 @@ final class SodaClient {
     /// 播放/下载取址：明文回远程 URL；加密整文件下载
     /// 解密进缓存回本地 file（isFromCache，下载侧走
     /// 本地复制分支）。歌词随取流顺带入缓存。
+    /// v150 探针链：play start(cookie/cache) →
+    /// play/luna|seo（fetchPlayback）→ play candidates
+    /// → play/candidate|download|cache → play outcome
+    /// 终局，一眼定音断在哪程。真值表：
+    /// | 取流 | 候选 | 本地缓存 | 结果 |
+    /// | 失败 | — | 有 | 缓存 |
+    /// | 失败 | — | 无 | 抛取流错 |
+    /// | 有流 | 明文整曲 | 不看 | 远程 URL |
+    /// | 有流 | 加密整曲 | 有 | 缓存（免重下） |
+    /// | 有流 | 加密整曲 | 无 | 下载解密→缓存文件 |
+    /// | 有流 | 逐条失败 | 有 | 缓存 |
+    /// | 有流 | 全试听 | 有/无 | 缓存/抛试听 |
+    /// | 无流 | — | 有/无 | 缓存/抛无地址 |
+    /// | 取消 | 任一 | 不看 | 抛取消（不回缓存防误播） |
     func resolvePlayURL(
         song: Song, session: MusicSession?
     ) async throws -> AudioSource {
         await ensureDevice()
-        let playback = try await fetchPlayback(
-            trackID: song.id, cookie: cookie(of: session))
-        if let content = playback.lyricContent,
-           let lrc = Self.lyricToLRC(content) {
-            lock.lock()
-            lyricCache[song.id] = lrc
-            lock.unlock()
-        }
-        guard let stream = Self.pickStream(playback) else {
-            throw SodaFailure(
-                code: 0,
-                message: "汽水音乐未返回播放地址"
-                    + "（可能需要会员或已下架）")
-        }
-        let trackMs = playback.trackDurationMs > 0
-            ? playback.trackDurationMs
-            : Int64(song.duration * 1000)
-        let streamMs = playback.streamDurationMs > 0
-            ? playback.streamDurationMs : stream.durationMs
-        if Self.isPreview(streamMs: streamMs, trackMs: trackMs) {
-            noteAuthProbe(
-                "source preview only streamMs=\(streamMs) "
-                    + "trackMs=\(trackMs)")
-            throw SodaFailure(
-                code: 0,
-                message: "汽水音乐仅返回试听片段"
-                    + "（可能需要会员），无法播放整曲")
-        }
-        if !stream.encrypted {
-            let urlText = stream.url.isEmpty
-                ? stream.backupURL : stream.url
-            guard let url = URL(string: urlText) else {
-                throw SodaFailure(
-                    code: 0, message: "汽水音乐播放地址无效")
+        let cookie = cookie(of: session)
+        // v149：本地解密缓存兜底——取流失败/仅试听/
+        // 会员到期/登录过期时，本地有整曲就播本地，
+        // 不被在线判定挡在门外。v150：hit/miss 都记
+        // play/cache 段（miss 只在终局点记，候选内
+        // hit 检查不刷屏）。
+        func cachedSource(
+            _ why: String, probeMiss: Bool = false
+        ) -> AudioSource? {
+            guard let cached = cachedAudioFile(trackID: song.id)
+            else {
+                if probeMiss {
+                    noteAuthProbe(
+                        "play/cache miss why=\(why)")
+                }
+                return nil
             }
-            let format = Self.normalizeFormat(
-                stream.format, url: urlText)
-            noteAuthProbe("source plain ok format=\(format)")
-            return AudioSource(
-                url: url, md5: nil, format: format,
-                quality: .exhigh, isDolby: false,
-                isFromCache: false, cacheKey: nil)
-        }
-        if let cached = cachedAudioFile(trackID: song.id) {
             let format = cached.pathExtension.lowercased()
-            noteAuthProbe("source cache hit format=\(format)")
+            let size = ((try? FileManager.default
+                .attributesOfItem(atPath: cached.path))?[.size]
+                as? NSNumber)?.int64Value ?? -1
+            noteAuthProbe(
+                "play/cache hit why=\(why) format=\(format) "
+                + "size=\(size)")
             return AudioSource(
                 url: cached, md5: nil, format: format,
                 quality: .exhigh, isDolby: false,
                 isFromCache: true, cacheKey: "sq|\(song.id)")
         }
-        let key = try Self.spadeToKey(stream.spade)
-        let encrypted = try await downloadBytes(stream)
-        let decrypted = try Self.decryptCENC(encrypted, key: key)
-        let file = try writeCacheAudio(
-            trackID: song.id, decrypted: decrypted)
         noteAuthProbe(
-            "source decrypted ok format=\(decrypted.format) "
-                + "size=\(decrypted.bytes.count)")
-        return AudioSource(
-            url: file, md5: nil, format: decrypted.format,
-            quality: .exhigh, isDolby: false,
-            isFromCache: true, cacheKey: "sq|\(song.id)")
+            "play start cookie=\(cookie?.isEmpty == false ? 1 : 0) "
+            + "cache=\(cachedAudioFile(trackID: song.id) != nil ? "hit" : "miss")")
+        let playback: TrackPlayback
+        do {
+            playback = try await fetchPlayback(
+                trackID: song.id, cookie: cookie)
+        } catch is CancellationError {
+            noteAuthProbe("play outcome=cancel")
+            throw CancellationError()
+        } catch {
+            if let cached = cachedSource(
+                "fetch-fail", probeMiss: true) {
+                noteAuthProbe("play outcome=cache-fetch-fail")
+                return cached
+            }
+            noteAuthProbe(
+                "play outcome=throw-fetch err="
+                + probeErrorCode(error))
+            throw error
+        }
+        if let content = playback.lyricContent,
+           let lrc = Self.lyricToLRC(content) {
+            lock.lock()
+            lyricCache[song.id] = lrc
+            lyricMissAt.removeValue(forKey: song.id)
+            lock.unlock()
+        } else {
+            // v149：取流无词即记 miss，免 loadLyrics
+            // 紧接着重复取流一轮。
+            lock.lock()
+            if lyricCache[song.id] == nil {
+                lyricMissAt[song.id] = Date()
+            }
+            lock.unlock()
+        }
+        let trackMs = playback.trackDurationMs > 0
+            ? playback.trackDurationMs
+            : Int64(song.duration * 1000)
+        // v149：候选流逐条试（码率降序），试听流先滤掉；
+        // 任一环节失败换下一条，不再只试最高码率一条。
+        let candidates = playback.streams.sorted {
+            Self.streamScore($0) > Self.streamScore($1)
+        }
+        func isPreviewStream(_ stream: StreamInfo) -> Bool {
+            let streamMs = stream.durationMs > 0
+                ? stream.durationMs
+                : playback.streamDurationMs
+            return Self.isPreview(
+                streamMs: streamMs, trackMs: trackMs)
+        }
+        let previewCount = candidates
+            .filter { isPreviewStream($0) }.count
+        let encCount = candidates
+            .filter { $0.encrypted }.count
+        noteAuthProbe(
+            "play candidates=\(candidates.count) "
+            + "enc=\(encCount) preview=\(previewCount) "
+            + "trackMs=\(trackMs)")
+        var lastError: Error?
+        var sawPreview = false
+        for stream in candidates {
+            if isPreviewStream(stream) {
+                sawPreview = true
+                continue
+            }
+            var stage = stream.encrypted ? "spade" : "plain-url"
+            do {
+                if !stream.encrypted {
+                    let urlText = stream.url.isEmpty
+                        ? stream.backupURL : stream.url
+                    guard let url = URL(string: urlText) else {
+                        throw SodaFailure(
+                            code: 0,
+                            message: "汽水音乐播放地址无效")
+                    }
+                    let format = Self.normalizeFormat(
+                        stream.format, url: urlText)
+                    noteAuthProbe(
+                        "play outcome=plain format=\(format)")
+                    return AudioSource(
+                        url: url, md5: nil, format: format,
+                        quality: .exhigh, isDolby: false,
+                        isFromCache: false, cacheKey: nil)
+                }
+                if let cached = cachedSource("hit") {
+                    noteAuthProbe("play outcome=cache-hit")
+                    return cached
+                }
+                let key = try Self.spadeToKey(stream.spade)
+                stage = "download"
+                let encrypted = try await downloadBytes(stream)
+                stage = "decrypt"
+                let decrypted = try Self.decryptCENC(
+                    encrypted, key: key)
+                stage = "write-cache"
+                let file = try writeCacheAudio(
+                    trackID: song.id, decrypted: decrypted)
+                noteAuthProbe(
+                    "play outcome=decrypted "
+                    + "format=\(decrypted.format) "
+                    + "size=\(decrypted.bytes.count)")
+                return AudioSource(
+                    url: file, md5: nil,
+                    format: decrypted.format,
+                    quality: .exhigh, isDolby: false,
+                    isFromCache: true,
+                    cacheKey: "sq|\(song.id)")
+            } catch is CancellationError {
+                noteAuthProbe(
+                    "play outcome=cancel stage=\(stage)")
+                throw CancellationError()
+            } catch {
+                lastError = error
+                noteAuthProbe(
+                    "play/candidate fail stage=\(stage) "
+                    + "enc=\(stream.encrypted ? 1 : 0) "
+                    + "format=\(stream.format.isEmpty ? "-" : stream.format) "
+                    + "err=\(probeErrorCode(error)) next")
+                continue
+            }
+        }
+        let why = sawPreview && lastError == nil
+            ? "preview"
+            : (candidates.isEmpty ? "no-stream" : "candidate-fail")
+        if let cached = cachedSource(why, probeMiss: true) {
+            noteAuthProbe("play outcome=cache-\(why)")
+            return cached
+        }
+        if sawPreview, lastError == nil {
+            noteAuthProbe("play outcome=throw-preview-only")
+            throw SodaFailure(
+                code: 0,
+                message: "汽水音乐仅返回试听片段"
+                    + "（可能需要会员），无法播放整曲")
+        }
+        if let lastError {
+            noteAuthProbe(
+                "play outcome=throw-candidate err="
+                + probeErrorCode(lastError))
+            throw lastError
+        }
+        noteAuthProbe("play outcome=throw-no-stream")
+        throw SodaFailure(
+            code: 0,
+            message: "汽水音乐未返回播放地址"
+                + "（可能需要会员或已下架）")
     }
 
     private static func normalizeFormat(
@@ -2203,11 +2694,14 @@ final class SodaClient {
         for ext in ["m4a", "flac"] {
             let file = directory.appendingPathComponent(
                 "\(trackID).\(ext)")
+            // v149：坏缓存不永久化——过小文件视为截断/
+            // 坏解密，删掉走重新取流解密。
             if let size = try? FileManager.default.attributesOfItem(
                     atPath: file.path)[.size] as? Int64,
-               size > 0 {
+               size > 32 * 1024 {
                 return file
             }
+            try? FileManager.default.removeItem(at: file)
         }
         return nil
     }
@@ -2222,10 +2716,16 @@ final class SodaClient {
         }
         let file = directory.appendingPathComponent(
             "\(trackID).\(decrypted.format)")
+        // v149：临时文件带 UUID 防同曲并发交错写；
+        // 写新格式删旧格式，免旧 m4a 永远优先命中。
         let temporary = directory.appendingPathComponent(
-            "\(trackID).part")
+            "\(trackID)-\(UUID().uuidString).part")
         try decrypted.bytes.write(to: temporary)
-        try? FileManager.default.removeItem(at: file)
+        for ext in ["m4a", "flac"] {
+            try? FileManager.default.removeItem(
+                at: directory.appendingPathComponent(
+                    "\(trackID).\(ext)"))
+        }
         try FileManager.default.moveItem(at: temporary, to: file)
         pruneCache(directory: directory, keep: file)
         return file
@@ -2259,12 +2759,21 @@ final class SodaClient {
         }
     }
 
+    /// 加密流整文件下载：main→backup 逐个试，每程
+    /// play/download route/http/size 或 err 定音；
+    /// 取消立即抛、不试 backup（v150，旧版吞取消）。
     private func downloadBytes(_ stream: StreamInfo) async throws
         -> Data {
         var lastError: Error?
-        for urlText in [stream.url, stream.backupURL]
-        where !urlText.isEmpty {
-            guard let url = URL(string: urlText) else { continue }
+        let routes = [("main", stream.url),
+                      ("backup", stream.backupURL)]
+        for (route, urlText) in routes where !urlText.isEmpty {
+            guard let url = URL(string: urlText) else {
+                noteAuthProbe(
+                    "play/download route=\(route) "
+                    + "outcome=bad-url")
+                continue
+            }
             var request = URLRequest(url: url)
             request.setValue(
                 Self.uaBrowser, forHTTPHeaderField: "User-Agent")
@@ -2276,7 +2785,7 @@ final class SodaClient {
                     .statusCode ?? 0
                 guard status == 200 else {
                     throw SodaFailure(
-                        code: 0,
+                        code: status,
                         message: "汽水音乐音频下载失败"
                             + "（HTTP \(status)）")
                 }
@@ -2285,11 +2794,21 @@ final class SodaClient {
                         code: 0, message: "汽水音乐音频文件过大")
                 }
                 noteAuthProbe(
-                    "source download ok size=\(data.count)")
+                    "play/download route=\(route) "
+                    + "http=\(status) size=\(data.count) "
+                    + "outcome=ok")
                 return data
+            } catch is CancellationError {
+                noteAuthProbe(
+                    "play/download route=\(route) "
+                    + "outcome=cancel")
+                throw CancellationError()
             } catch {
                 lastError = error
-                noteAuthProbe("source download fail")
+                noteAuthProbe(
+                    "play/download route=\(route) "
+                    + "outcome=fail err="
+                    + probeErrorCode(error))
             }
         }
         throw lastError ?? SodaFailure(
@@ -2312,7 +2831,8 @@ final class SodaClient {
         }
         await ensureDevice()
         let playback = try await fetchPlayback(
-            trackID: song.id, cookie: cookie(of: session))
+            trackID: song.id, cookie: cookie(of: session),
+            purpose: "lyric")
         guard let content = playback.lyricContent,
               let lrc = Self.lyricToLRC(content)
         else {
@@ -2589,6 +3109,13 @@ final class SodaClient {
         guard sampleCount > 0, sampleCount <= 2_000_000 else {
             throw failure("sample 数无效")
         }
+        // v149：表边界校验，截断表抛错不越界崩溃。
+        if uniformSize == 0 {
+            guard stsz.content + 12 + sampleCount * 4
+                    <= stsz.end else {
+                throw failure("sample 表截断")
+            }
+        }
         var sizes: [Int] = []
         sizes.reserveCapacity(sampleCount)
         for index in 0..<sampleCount {
@@ -2605,7 +3132,15 @@ final class SodaClient {
         let sencFlags = Int(u32(data, senc.content) & 0xff_ffff)
         let hasSubsamples = sencFlags & 0x02 != 0
         let sencCount = Int(u32(data, senc.content + 4))
-        let count = min(sampleCount, sencCount)
+        // v149：senc 少于 sample 时剩余保持加密也曾
+        // 报成功入缓存——整表不齐直接抛错换候选流。
+        guard sencCount >= sampleCount else {
+            throw failure("加密表不完整")
+        }
+        guard offsets.count >= sampleCount else {
+            throw failure("sample 偏移表不完整")
+        }
+        let count = sampleCount
         var samples = parseSenc(
             data, senc: senc, count: count, ivSize: ivSize,
             hasSubsamples: hasSubsamples)
@@ -2666,6 +3201,9 @@ final class SodaClient {
                 var position = 0
                 for sub in subsamples {
                     position += sub.clear
+                    guard position <= size else {
+                        throw failure("subsample 越界")
+                    }
                     if sub.encrypted > 0 {
                         guard position + sub.encrypted <= size
                         else { throw failure("subsample 越界") }

@@ -363,10 +363,37 @@ final class KugouLiteClient {
             defaults.set(mid, forKey: "juhe.kgl.mid")
         }
         var dfid = defaults.string(forKey: "juhe.kgl.dfid") ?? ""
-        if dfid.isEmpty {
-            dfid = await registerDevice(mid: mid, guid: guid) ?? "-"
-            if dfid != "-" {
+        if dfid.isEmpty || dfid == "-" {
+            // 会话槽里存过真 dfid 就回收（同标准版口径），
+            // 不因持久化丢失重注册。
+            let sessionDfid = SessionStore.shared
+                .session(for: .kugouLite)?.kugouDfid ?? ""
+            if !sessionDfid.isEmpty, sessionDfid != "-" {
+                dfid = sessionDfid
                 defaults.set(dfid, forKey: "juhe.kgl.dfid")
+            }
+        }
+        if dfid.isEmpty || dfid == "-" {
+            // v150：register 失败退避 10 分钟。此前 dfid
+            // 不落盘导致每次 gateway 请求前都先打一发
+            // register_dev（收藏/搜索/取址全被拖慢且易
+            // 触发风控）；退避期内 dfid="-" 继续。
+            let failAt = defaults.double(
+                forKey: "juhe.kgl.registerFailAt")
+            if Date().timeIntervalSince1970 - failAt >= 600 {
+                dfid = await registerDevice(
+                    mid: mid, guid: guid) ?? "-"
+                if dfid != "-" {
+                    defaults.set(dfid, forKey: "juhe.kgl.dfid")
+                    defaults.removeObject(
+                        forKey: "juhe.kgl.registerFailAt")
+                } else {
+                    defaults.set(
+                        Date().timeIntervalSince1970,
+                        forKey: "juhe.kgl.registerFailAt")
+                }
+            } else {
+                dfid = "-"
             }
         }
         return (dfid, mid, guid)
@@ -410,10 +437,13 @@ final class KugouLiteClient {
         return headers
     }
 
-    private func rawRequest(
+    /// v150：回原始 Data + HTTP 码，不因非 2xx 抛错；
+    /// 取址/register 探针要靠 http 码定音（v148 只记
+    /// fail，404 死在哪一步看不见）。网络层错误仍抛。
+    private func rawRequestFull(
         method: String, url: URL, headers: [String: String],
         body: String?
-    ) async throws -> Data {
+    ) async throws -> (data: Data, http: Int) {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         request.httpMethod = method
@@ -424,21 +454,28 @@ final class KugouLiteClient {
         do {
             let (data, response) = try await URLSession.shared
                 .data(for: request)
-            guard let http = response as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode) else {
-                let code = (response as? HTTPURLResponse)?
-                    .statusCode ?? -1
-                throw KugouLiteError.message(
-                    "酷狗概念版请求失败（HTTP \(code)）")
-            }
-            return data
-        } catch let error as KugouLiteError {
-            throw error
+            let http = (response as? HTTPURLResponse)?
+                .statusCode ?? -1
+            return (data, http)
         } catch {
             if Task.isCancelled { throw CancellationError() }
             throw KugouLiteError.message(
                 "酷狗概念版请求失败：\(error.localizedDescription)")
         }
+    }
+
+    private func rawRequest(
+        method: String, url: URL, headers: [String: String],
+        body: String?
+    ) async throws -> Data {
+        let (data, http) = try await rawRequestFull(
+            method: method, url: url, headers: headers,
+            body: body)
+        guard (200..<300).contains(http) else {
+            throw KugouLiteError.message(
+                "酷狗概念版请求失败（HTTP \(http)）")
+        }
+        return data
     }
 
     /// 网关签名请求：query 默认参数+extra，body 入签。
@@ -535,7 +572,13 @@ final class KugouLiteClient {
             return nil
         }
         let bodyText = cipher.base64EncodedString()
-        var query = Self.defaultParams(dfid: "-", mid: mid)
+        // v150：上游 cookie 口径——已登录时默认参数带
+        // token/userid（此前只进 p 不进 query，与上游
+        // request.js 不符，签名覆盖面也不同）。
+        var query = Self.defaultParams(
+            dfid: "-", mid: mid,
+            token: session?.kugouToken ?? "",
+            userid: session?.accountID ?? "")
         query["part"] = "1"
         query["platid"] = "1"
         query["p"] = p
@@ -549,33 +592,83 @@ final class KugouLiteClient {
             clienttime: query["clienttime"] ?? "")
         headers["Content-Type"] = "text/plain"
         do {
-            let raw = try await rawRequest(
+            let (raw, http) = try await rawRequestFull(
                 method: "POST", url: url, headers: headers,
                 body: bodyText)
+            // v150 真值表（register 回包形状，先表后码）：
+            // | 回包 | 解析路 | 期望 |
+            // | 明文 JSON | 直读 | status/dfid |
+            // | base64 密文文本 | b64 解码后 AES 解 | 同上 |
+            // | 原始密文字节 | 直接 AES 解 | 同上 |
+            // 上游 register_dev.js 用 arraybuffer 收包再
+            // base64 转码解密，只对原始字节成立；此前只
+            // 试前两路，原始字节经 UTF8 转 String 即损坏
+            // → badresp、dfid 恒 "-"（v148 实证），取址
+            // 无 dfid 被服务端要求验证。三路都试，探针
+            // 记 via/http/len/首字节类定音，不记内容。
             let text = String(decoding: raw, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             var json = Self.parseJSON(Data(text.utf8))
+            var via = "json"
             if json == nil,
                let cipherData = Data(base64Encoded: text),
                let plain = Self.aesCBC(
                    cipherData, key: encryptKey,
-                   iv: encryptIV, encrypt: false) {
-                json = Self.parseJSON(plain)
+                   iv: encryptIV, encrypt: false),
+               let parsed = Self.parseJSON(plain) {
+                json = parsed
+                via = "b64"
+            }
+            if json == nil {
+                var start = raw.startIndex
+                var end = raw.endIndex
+                let blanks: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0D]
+                while start < end, blanks.contains(raw[start]) {
+                    start += 1
+                }
+                while end > start, blanks.contains(raw[end - 1]) {
+                    end -= 1
+                }
+                let trimmedRaw = Data(raw[start..<end])
+                if let plain = Self.aesCBC(
+                       trimmedRaw, key: encryptKey,
+                       iv: encryptIV, encrypt: false),
+                   let parsed = Self.parseJSON(plain) {
+                    json = parsed
+                    via = "raw"
+                }
             }
             guard let json else {
+                let headClass: String
+                if let first = raw.first {
+                    if first == 0x7B { headClass = "brace" }
+                    else if (0x30...0x39).contains(first)
+                        || (0x41...0x5A).contains(first)
+                        || (0x61...0x7A).contains(first)
+                        || first == 0x2B || first == 0x2F {
+                        headClass = "b64"
+                    } else { headClass = "bin" }
+                } else { headClass = "empty" }
                 noteLoginProbe(
-                    "register_dev fail badresp len=\(text.count)")
+                    "register_dev fail badresp http=\(http)"
+                    + " len=\(raw.count) head=\(headClass)")
                 return nil
             }
             let dfid = Self.firstText(
                 Self.obj(json, "data"), ["dfid"])
             if Self.num(json, "status") == 1,
                !dfid.isEmpty, dfid != "-" {
-                noteLoginProbe("register_dev ok")
+                noteLoginProbe(
+                    "register_dev ok via=\(via) http=\(http)")
                 return dfid
             }
             noteLoginProbe(
-                "register_dev fail code=\(Self.num(json, "error_code"))")
+                "register_dev fail http=\(http) via=\(via)"
+                + " status=\(Self.num(json, "status"))"
+                + " code=\(Self.num(json, "error_code"))"
+                + " keys="
+                + json.keys.sorted().prefix(8)
+                    .joined(separator: ","))
             return nil
         } catch {
             noteLoginProbe("register_dev fail network")
@@ -1302,11 +1395,118 @@ final class KugouLiteClient {
 
     // MARK: - 取址 / 歌词
 
+    /// v150 取址探针形状：顶层键 + data 键（截断），
+    /// 只记形状不记值/凭证/完整 URL。
+    private static func probeKeys(
+        _ json: [String: Any]
+    ) -> String {
+        let top = json.keys.sorted().prefix(10)
+            .joined(separator: ",")
+        let data = obj(json, "data")
+        if data.isEmpty { return top.isEmpty ? "-" : top }
+        return top + "/data:" + data.keys.sorted().prefix(8)
+            .joined(separator: ",")
+    }
+
+    /// 取址专用 dfid：真 dfid 用真；register 未成
+    /// （"-"）用持久随机 24 位（上游 song_url_auth
+    /// _merge 的 cookie 默认口径），探针标 rand 定音，
+    /// 不冒充已注册。登录 body 此前已同口径。
+    private func effectiveDfid(
+        _ identity: (dfid: String, mid: String, guid: String)
+    ) -> (dfid: String, kind: String) {
+        if !identity.dfid.isEmpty, identity.dfid != "-" {
+            return (identity.dfid, "real")
+        }
+        var fake = defaults.string(
+            forKey: "juhe.kgl.dfidFallback") ?? ""
+        if fake.count != 24 {
+            fake = String((0..<24).map { _ in
+                "abcdefghijklmnopqrstuvwxyz0123456789"
+                    .randomElement() ?? "a"
+            })
+            defaults.set(fake, forKey: "juhe.kgl.dfidFallback")
+        }
+        return (fake, "rand")
+    }
+
+    /// auth 链单步（user_verify / authorization）：
+    /// 安卓签名 GET 网关 + x-router，逐程探针记
+    /// http/status/code/len/keys；非 2xx 或网络错回
+    /// nil 落下一程，不抛（v148 的 404 死在哪一步
+    /// 靠此定音）。上游 baseURL 为 http 网关，ATS
+    /// 只放行 login 域，故仍走 https 网关。
+    private func authStep(
+        label: String, path: String, router: String?,
+        extra: [String: String], clientVer: String,
+        session: MusicSession?,
+        identity: (dfid: String, mid: String, guid: String),
+        dfid: String
+    ) async -> [String: Any]? {
+        var query = Self.defaultParams(
+            dfid: dfid, mid: identity.mid,
+            clientVer: clientVer,
+            token: session?.kugouToken ?? "",
+            userid: session?.accountID ?? "")
+        for (name, value) in extra { query[name] = value }
+        query["signature"] = Self.signature(query, body: "")
+        guard let url = Self.makeURL(
+            Self.gatewayBase + path,
+            query: query.keys.sorted()
+                .map { ($0, query[$0] ?? "") })
+        else {
+            noteAuthProbe("play \(label) fail badurl")
+            return nil
+        }
+        let headers = Self.headers(
+            dfid: dfid, mid: identity.mid,
+            userAgent: Self.androidUA,
+            clienttime: query["clienttime"] ?? "",
+            router: router)
+        do {
+            let (data, http) = try await rawRequestFull(
+                method: "GET", url: url, headers: headers,
+                body: nil)
+            let json = Self.parseJSON(data)
+            noteAuthProbe(
+                "play \(label) http=\(http) status="
+                + "\(json.map { Self.num($0, "status") } ?? -1)"
+                + " code="
+                + "\(json.map { Self.num($0, "error_code") } ?? -1)"
+                + " len=\(data.count) keys="
+                + (json.map { Self.probeKeys($0) } ?? "-"))
+            guard (200..<300).contains(http) else { return nil }
+            return json
+        } catch {
+            noteAuthProbe("play \(label) fail net")
+            return nil
+        }
+    }
+
+    /// tracker 取址单程（auth 路 /tracker/v5/url、
+    /// 旧路 /v5/url），回 url 文本（空=本程无址）。
+    /// v150 对上游 MakcRe/KuGouMusicApi（MIT，
+    /// 795b67b）song_url.js / song_url_auth.js 逐项
+    /// 核对：appid 3116、pid 411、page_id 967177915、
+    /// ppage_id 356753938,823673182,967485191、
+    /// clientver v5=11430/auth=11561、key=MD5(hash+
+    /// lite 盐 185672…+3116+mid+userid) 均与此前
+    /// 一致；两处此前抄错——①上游模块写 notSign
+    /// 但 request.js 只认 notSignature，该字段被
+    /// 忽略，上游实际带安卓 signature 发请求，此前
+    /// 无签名是抄意图不是抄行为，现补签名（覆盖
+    /// 全部参数含 key，body 空）；②auth 路上游无
+    /// x-router 且无 IsFreePart，此前带
+    /// trackercdn 路由，网关按路由分发可能 404，
+    /// 现 auth 首程无路由、失败带路由重试（调用方
+    /// 编排），IsFreePart 只留 v5 路。
     private func trackerURL(
         song: Song, session: MusicSession?,
-        quality: String, auth: String?, openTime: String?
-    ) async throws -> [String: Any] {
-        let identity = await deviceIdentity()
+        quality: String, auth: String?, openTime: String?,
+        router: String?, routeLabel: String,
+        identity: (dfid: String, mid: String, guid: String),
+        dfid: String
+    ) async -> String {
         let userid = session?.accountID ?? "0"
         let hash = song.id.lowercased()
         let key = Self.md5Hex(
@@ -1321,7 +1521,7 @@ final class KugouLiteClient {
             "pidversion": "3001", "version": "11430",
             "page_id": "967177915",
             "ppage_id": "356753938,823673182,967485191",
-            "ssa_flag": "is_fromtrack", "IsFreePart": "0",
+            "ssa_flag": "is_fromtrack",
             "cdnBackup": "1", "module": "", "key": key,
         ]
         let path: String
@@ -1339,29 +1539,147 @@ final class KugouLiteClient {
         } else {
             path = "/v5/url"
             clientVer = "11430"
+            extra["IsFreePart"] = "0"
         }
-        // 取址不带 signature：手工组 query。
         var query = Self.defaultParams(
-            dfid: identity.dfid, mid: identity.mid,
+            dfid: dfid, mid: identity.mid,
             clientVer: clientVer,
             token: session?.kugouToken ?? "",
             userid: session?.accountID ?? "")
         for (name, value) in extra { query[name] = value }
+        query["signature"] = Self.signature(query, body: "")
         guard let url = Self.makeURL(
             Self.gatewayBase + path,
-            query: query.keys.sorted().map { ($0, query[$0] ?? "") })
-        else { throw KugouLiteError.message("酷狗概念版取址地址无效") }
+            query: query.keys.sorted()
+                .map { ($0, query[$0] ?? "") })
+        else {
+            noteAuthProbe(
+                "play route=\(routeLabel) q=\(quality)"
+                + " fail badurl")
+            return ""
+        }
         let headers = Self.headers(
-            dfid: identity.dfid, mid: identity.mid,
+            dfid: dfid, mid: identity.mid,
             userAgent: Self.androidUA,
             clienttime: query["clienttime"] ?? "",
-            router: "trackercdn.kugou.com")
-        let data = try await rawRequest(
-            method: "GET", url: url, headers: headers, body: nil)
-        guard let json = Self.parseJSON(data) else {
-            throw KugouLiteError.message("酷狗概念版取址响应不可解析")
+            router: router)
+        do {
+            let (data, http) = try await rawRequestFull(
+                method: "GET", url: url, headers: headers,
+                body: nil)
+            let json = Self.parseJSON(data)
+            let urlText = json.map { Self.pickPlayURL($0) } ?? ""
+            noteAuthProbe(
+                "play route=\(routeLabel) q=\(quality)"
+                + " http=\(http) status="
+                + "\(json.map { Self.num($0, "status") } ?? -1)"
+                + " code="
+                + "\(json.map { Self.num($0, "error_code") } ?? -1)"
+                + " len=\(data.count) keys="
+                + (json.map { Self.probeKeys($0) } ?? "-")
+                + " url=\(urlText.isEmpty ? 0 : 1)")
+            guard (200..<300).contains(http) else { return "" }
+            return urlText
+        } catch {
+            noteAuthProbe(
+                "play route=\(routeLabel) q=\(quality) fail net")
+            return ""
         }
-        return json
+    }
+
+    /// 标准版口径老路兜底（概念身份全灭时）：
+    /// 移动 getSongInfo（key=MD5(hash+kgcloud)，
+    /// 登录 vip=1/游客 65530）→ Web getdata
+    /// （appid 1014/platid 4）。lite token 可能被
+    /// 拒，免费曲游客口径仍可能出址；逐程探针定音。
+    private func legacyURL(
+        song: Song, session: MusicSession?,
+        identity: (dfid: String, mid: String, guid: String),
+        dfid: String
+    ) async -> String {
+        let hash = song.id.lowercased()
+        let loggedIn = !(session?.kugouToken ?? "").isEmpty
+        var mobileQuery: [(String, String)] = [
+            ("cmd", "playInfo"), ("hash", hash),
+            ("key", Self.md5Hex(hash + "kgcloud")),
+            ("album_id", song.kugouAlbumID ?? "0"),
+            ("pid", "1"), ("forceDown", "0"),
+            ("vip", loggedIn ? "1" : "65530"),
+        ]
+        if let userid = session?.accountID, !userid.isEmpty {
+            mobileQuery.append(("userid", userid))
+        }
+        if let token = session?.kugouToken, !token.isEmpty {
+            mobileQuery.append(("token", token))
+        }
+        if let url = Self.makeURL(
+            "https://m.kugou.com/app/i/getSongInfo.php",
+            query: mobileQuery) {
+            let found = await legacyStep(
+                label: "mobile", url: url,
+                headers: [
+                    "User-Agent": Self.androidUA,
+                    "Referer": "https://m.kugou.com/",
+                ])
+            if !found.isEmpty { return found }
+        }
+        var webQuery: [(String, String)] = [
+            ("r", "play/getdata"), ("hash", hash),
+            ("album_id", song.kugouAlbumID ?? "0"),
+        ]
+        if let albumAudioID = song.kugouAlbumAudioID,
+           !albumAudioID.isEmpty {
+            webQuery.append(("album_audio_id", albumAudioID))
+        }
+        webQuery.append(contentsOf: [
+            ("appid", "1014"), ("platid", "4"),
+            ("mid", identity.mid), ("dfid", dfid),
+            ("userid", session?.accountID ?? "0"),
+            ("token", session?.kugouToken ?? ""),
+        ])
+        if let url = Self.makeURL(
+            "https://wwwapi.kugou.com/yy/index.php",
+            query: webQuery) {
+            return await legacyStep(
+                label: "web", url: url,
+                headers: ["User-Agent": Self.androidUA])
+        }
+        return ""
+    }
+
+    private func legacyStep(
+        label: String, url: URL, headers: [String: String]
+    ) async -> String {
+        do {
+            let (data, http) = try await rawRequestFull(
+                method: "GET", url: url, headers: headers,
+                body: nil)
+            let json = Self.parseJSON(data)
+            var urlText = ""
+            if let json, Self.num(json, "status") == 1 {
+                urlText = Self.pickPlayURL(json)
+                if urlText.isEmpty,
+                   let dataObject = json["data"]
+                       as? [String: Any] {
+                    urlText = Self.firstText(
+                        dataObject,
+                        ["play_url", "play_backup_url"])
+                }
+            }
+            noteAuthProbe(
+                "play route=\(label) http=\(http) status="
+                + "\(json.map { Self.num($0, "status") } ?? -1)"
+                + " code="
+                + "\(json.map { Self.num($0, "error_code") } ?? -1)"
+                + " len=\(data.count) keys="
+                + (json.map { Self.probeKeys($0) } ?? "-")
+                + " url=\(urlText.isEmpty ? 0 : 1)")
+            guard (200..<300).contains(http) else { return "" }
+            return urlText
+        } catch {
+            noteAuthProbe("play route=\(label) fail net")
+            return ""
+        }
     }
 
     private static func pickPlayURL(
@@ -1389,10 +1707,26 @@ final class KugouLiteClient {
             return ""
         }
         let direct = fromDict(json)
-        if !direct.isEmpty { return direct }
-        return fromDict(obj(json, "data"))
+        let picked = direct.isEmpty
+            ? fromDict(obj(json, "data")) : direct
+        return picked
+            .replacingOccurrences(of: "\\/", with: "/")
+            .trimmingCharacters(in: .whitespaces)
     }
 
+    /// v150 取址编排真值表（先表后码）：
+    /// | 程 | 输入状态 | 期望 |
+    /// | auth 对 | 未登录 | 跳过（auth 路需登录态） |
+    /// | auth 对 | verify/authz 带 gz 路由非2xx 或 auth 空 | 无路由重试一次，再空落 v5 |
+    /// | auth tracker | 无 x-router 无址 | 带 trackercdn 路由重试一次 |
+    /// | v5 | 签名版无址 | 落下一音质 |
+    /// | 音质链尽 | 320/128 全无址 | mobile → web 老路各一次 |
+    /// | 任一程 | url 非空 | 立即回，探针记 route/q/dfid 种 |
+    /// | 全灭 | — | 抛未返回播放地址，各程探针已落盘 |
+    /// auth 对与音质无关，只取一次跨音质复用（此前
+    /// 每音质重走 verify+authz）。verify clientver
+    /// 按上游默认 11440（此前误用 11561，11561 只
+    /// 属 authorization 与 auth tracker）。
     func resolvePlayURL(
         song: Song, session: MusicSession?,
         quality: AudioQuality
@@ -1403,77 +1737,100 @@ final class KugouLiteClient {
         case .exhigh, .auto, .dolby:
             qualities = ["320", "128"]
         }
-        var lastError: Error?
-        for qualityName in qualities {
-            // auth 路优先（非会员完整 128），失败落旧路。
-            do {
-                let verify = try await gateway(
-                    method: "GET", path: "/v1/user_verify",
-                    router: "trackercdngz.kugou.com",
-                    extraQuery: ["module_id": "51"],
-                    body: nil, session: session,
-                    clientVer: "11561")
+        let identity = await deviceIdentity()
+        let (dfid, dfidKind) = effectiveDfid(identity)
+        var authPair: (auth: String, openTime: String)?
+        if !(session?.kugouToken ?? "").isEmpty {
+            let routers: [String?] = [
+                "trackercdngz.kugou.com", nil,
+            ]
+            for router in routers where authPair == nil {
+                let suffix = router == nil ? "-r" : ""
+                guard let verify = await authStep(
+                    label: "verify\(suffix)",
+                    path: "/v1/user_verify", router: router,
+                    extra: ["module_id": "51"],
+                    clientVer: Self.clientVer,
+                    session: session, identity: identity,
+                    dfid: dfid)
+                else { continue }
                 let auth0 = Self.firstText(
                     Self.obj(verify, "data"), ["auth"])
-                if !auth0.isEmpty {
-                    let authorization = try await gateway(
-                        method: "GET", path: "/v1/authorization",
-                        router: "trackercdngz.kugou.com",
-                        extraQuery: [
-                            "authorization": auth0,
-                            "module_id": "51",
-                            "album_audio_id":
-                                song.kugouAlbumAudioID ?? "0",
-                            "hash": song.id.lowercased(),
-                        ],
-                        body: nil, session: session,
-                        clientVer: "11561")
-                    let data = Self.obj(authorization, "data")
-                    let auth = Self.firstText(data, ["auth"])
-                    let openTime = Self.firstText(
-                        data, ["open_time", "openTime"])
-                    if !auth.isEmpty {
-                        let json = try await trackerURL(
-                            song: song, session: session,
-                            quality: qualityName,
-                            auth: auth,
-                            openTime: openTime.isEmpty
-                                ? "0" : openTime)
-                        let urlText = Self.pickPlayURL(json)
-                        if let source = makeSource(
-                            urlText, quality: quality) {
-                            noteAuthProbe(
-                                "play ok route=auth q=\(qualityName)")
-                            return source
-                        }
-                        noteAuthProbe(
-                            "play auth empty q=\(qualityName) code="
-                            + "\(Self.num(json, "error_code"))")
-                    }
+                guard !auth0.isEmpty else { continue }
+                guard let authorization = await authStep(
+                    label: "authz\(suffix)",
+                    path: "/v1/authorization", router: router,
+                    extra: [
+                        "authorization": auth0,
+                        "module_id": "51",
+                        "album_audio_id":
+                            song.kugouAlbumAudioID ?? "0",
+                        "hash": song.id.lowercased(),
+                    ],
+                    clientVer: "11561",
+                    session: session, identity: identity,
+                    dfid: dfid)
+                else { continue }
+                let data = Self.obj(authorization, "data")
+                let auth = Self.firstText(data, ["auth"])
+                let openTime = Self.firstText(
+                    data, ["open_time", "openTime"])
+                if !auth.isEmpty {
+                    authPair = (
+                        auth, openTime.isEmpty ? "0" : openTime)
                 }
-            } catch {
-                lastError = error
-                noteAuthProbe("play auth fail q=\(qualityName)")
             }
-            do {
-                let json = try await trackerURL(
+        }
+        for qualityName in qualities {
+            if let authPair {
+                var urlText = await trackerURL(
                     song: song, session: session,
-                    quality: qualityName, auth: nil, openTime: nil)
-                let urlText = Self.pickPlayURL(json)
+                    quality: qualityName, auth: authPair.auth,
+                    openTime: authPair.openTime, router: nil,
+                    routeLabel: "auth", identity: identity,
+                    dfid: dfid)
+                if urlText.isEmpty {
+                    urlText = await trackerURL(
+                        song: song, session: session,
+                        quality: qualityName,
+                        auth: authPair.auth,
+                        openTime: authPair.openTime,
+                        router: "trackercdn.kugou.com",
+                        routeLabel: "auth-r",
+                        identity: identity, dfid: dfid)
+                }
                 if let source = makeSource(
                     urlText, quality: quality) {
                     noteAuthProbe(
-                        "play ok route=v5 q=\(qualityName)")
+                        "play ok route=auth q=\(qualityName)"
+                        + " dfid=\(dfidKind)")
                     return source
                 }
+            }
+            let urlText = await trackerURL(
+                song: song, session: session,
+                quality: qualityName, auth: nil,
+                openTime: nil,
+                router: "trackercdn.kugou.com",
+                routeLabel: "v5", identity: identity,
+                dfid: dfid)
+            if let source = makeSource(
+                urlText, quality: quality) {
                 noteAuthProbe(
-                    "play v5 empty q=\(qualityName) code="
-                    + "\(Self.num(json, "error_code"))")
-            } catch {
-                lastError = error
+                    "play ok route=v5 q=\(qualityName)"
+                    + " dfid=\(dfidKind)")
+                return source
             }
         }
-        throw lastError ?? KugouLiteError.message(
+        let legacy = await legacyURL(
+            song: song, session: session,
+            identity: identity, dfid: dfid)
+        if let source = makeSource(legacy, quality: quality) {
+            noteAuthProbe(
+                "play ok route=legacy dfid=\(dfidKind)")
+            return source
+        }
+        throw KugouLiteError.message(
             "酷狗概念版未返回播放地址（可能需要会员或已下架）")
     }
 

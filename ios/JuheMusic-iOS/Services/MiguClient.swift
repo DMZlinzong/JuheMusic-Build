@@ -446,8 +446,23 @@ final class MiguClient {
         }
         request.setValue(
             UUID().uuidString, forHTTPHeaderField: "deviceId")
-        let (data, response) = try await URLSession.shared
-            .data(for: request)
+        // v150 探针：换取 http/code/pacm 来源只记形状不记值；
+        // 网络层抛错也落探针并给明确文案，不再裸抛系统错误。
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared
+                .data(for: request)
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            let nsError = error as NSError
+            noteLoginProbe(
+                "exchange netfail code=\(nsError.code) "
+                + "domain=\(nsError.domain)")
+            throw MiguError.message(
+                "咪咕登录换取凭证失败（网络错误码 \(nsError.code)），"
+                + "检查网络后重新登录")
+        }
         let http = response as? HTTPURLResponse
         let json = (try? JSONSerialization.jsonObject(with: data))
             as? [String: Any] ?? [:]
@@ -465,13 +480,22 @@ final class MiguClient {
                 }
             }
         }
+        var pacmSource = pacm.isEmpty ? "none" : "header/cookie"
         let dataObj = Self.obj(json, "data")
         if pacm.isEmpty { pacm = Self.str(dataObj, "pacmtoken") }
         if pacm.isEmpty { pacm = Self.str(dataObj, "pacToken") }
+        if pacmSource == "none", !pacm.isEmpty {
+            pacmSource = "body"
+        }
+        noteLoginProbe(
+            "exchange http=\(http?.statusCode ?? -1) "
+            + "code=\(Self.str(json, "code")) "
+            + "pacm=\(pacmSource) len=\(data.count) "
+            + "keys=[\(json.keys.sorted().joined(separator: ","))]")
         guard !pacm.isEmpty else {
-            noteLoginProbe(
-                "exchange fail code=\(Self.str(json, "code"))")
-            throw MiguError.message("咪咕登录未拿到 pacmtoken")
+            throw MiguError.message(
+                "咪咕登录未拿到凭证（错误码 "
+                + "\(Self.str(json, "code"))），请重新登录")
         }
         var accountID = Self.str(dataObj, "userId")
         var nickname = ""
@@ -486,6 +510,9 @@ final class MiguClient {
             if !infoID.isEmpty { accountID = infoID }
             nickname = Self.str(item, "nickName")
         }
+        noteLoginProbe(
+            "exchange userinfo id=\(accountID.isEmpty ? 0 : 1) "
+            + "nick=\(nickname.isEmpty ? 0 : 1)")
         expiredFlag = false
         var session = MusicSession(
             source: .migu,

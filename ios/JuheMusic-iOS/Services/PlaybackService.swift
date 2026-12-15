@@ -126,6 +126,26 @@ final class PlaybackService: NSObject, ObservableObject {
     /// 中途失败两路观察者，同代次只记一次（一次浮窗、
     /// 一次计数、一次调度），防双弹双跳。
     private var failureNotedGeneration = 0
+    /// v149 跨平台严格兜底（用户主聊天定版）：
+    /// 无法播放先切下一首正常播、不卡等搜索；后台
+    /// 严格按歌名+歌手+版本在其他五平台找可播版；
+    /// 找到排队，当前歌播完紧接着播救援版，再回
+    /// 正常队列；无严格匹配放弃提示、不串版本；
+    /// 连续多首按失败顺序排队、不乱序不重复。
+    /// 真值表：
+    /// | 情形 | 动作 |
+    /// | 失败且有下一首 | 立即 2 秒跳下一首，后台搜 |
+    /// | 搜到严格可播 | 插到当前歌之后（已有救援
+    ///   之后），播完紧接着播，标明平台 |
+    /// | 无严格匹配/全不可播 | 提示无可播版本，不串 |
+    /// | 救援版也失败 | 不再二次救援，正常跳歌 |
+    /// | 队列只剩失败歌 | 搜到直接播救援版 |
+    /// | 随机/单曲循环 | 救援在下一位时自然播完
+    ///   优先救援，不被随机/循环吞掉 |
+    private var rescueInFlight: Set<String> = []
+    private var rescueQueuedKeys: Set<String> = []
+    private var rescueCandidateKeys: Set<String> = []
+    private var rescueChain: Task<Void, Never>?
     /// v114：播放模式持久化键（存 PlayMode.rawValue）。
     private static let playModeDefaultsKey = "playback.playMode"
     private var cancellables = Set<AnyCancellable>()
@@ -278,7 +298,198 @@ final class PlaybackService: NSObject, ObservableObject {
         failureNotedGeneration = playGeneration
         autoSkipStreak += 1
         AppNotice.shared.show(message)
+        // v149：先跳下一首（不卡等搜索），同时后台
+        // 严格跨平台救援排队。
+        if let song = currentSong {
+            scheduleCrossPlatformRescue(for: song)
+        }
         scheduleAutoSkip()
+    }
+
+    private static func rescueKey(_ song: Song) -> String {
+        "\(song.source.rawValue)|\(song.id)"
+    }
+
+    /// 后台救援串行链：连续失败按顺序搜/排队，
+    /// 不乱序；同歌在途/已排队不重复。
+    private func scheduleCrossPlatformRescue(for song: Song) {
+        let key = Self.rescueKey(song)
+        guard !rescueInFlight.contains(key),
+              !rescueQueuedKeys.contains(key),
+              !rescueCandidateKeys.contains(key)
+        else { return }
+        rescueInFlight.insert(key)
+        let previous = rescueChain
+        rescueChain = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            await self.performRescue(for: song, key: key)
+        }
+    }
+
+    private func performRescue(for song: Song, key: String) async {
+        defer { rescueInFlight.remove(key) }
+        let candidate = await findStrictPlayableCandidate(
+            for: song)
+        guard let candidate else {
+            AppNotice.shared.show(
+                "「\(song.title)」其他平台无严格匹配可播版本")
+            return
+        }
+        let candidateKey = Self.rescueKey(candidate)
+        rescueCandidateKeys.insert(candidateKey)
+        rescueQueuedKeys.insert(key)
+        // 插到当前歌之后、已有救援之后，保失败顺序。
+        if queue.isEmpty {
+            queue = [candidate]
+            currentIndex = 0
+            currentSong = candidate
+            AppNotice.shared.show(
+                "已切到\(candidate.source.displayName)版本播放")
+            await play(song: candidate)
+            return
+        }
+        var insertAt = min(currentIndex + 1, queue.count)
+        while insertAt < queue.count,
+              rescueCandidateKeys.contains(
+                Self.rescueKey(queue[insertAt])) {
+            insertAt += 1
+        }
+        // 当前正停在失败歌且无下一首可跳（单曲队列/
+        // 整圈停调）：直接播救援版不干等。
+        let stuckOnFailed = currentSong.map {
+            Self.rescueKey($0) == key
+        } ?? false
+        if stuckOnFailed, !isPlaying,
+           queue.count <= 1 || autoSkipStreak >= queue.count {
+            queue.insert(candidate, at: insertAt)
+            currentIndex = insertAt
+            currentSong = candidate
+            AppNotice.shared.show(
+                "已切到\(candidate.source.displayName)版本播放")
+            await play(song: candidate)
+            return
+        }
+        queue.insert(candidate, at: insertAt)
+        persistProgress(force: true)
+        AppNotice.shared.show(
+            "已找到\(candidate.source.displayName)可播版本，"
+            + "当前歌播完接着播")
+    }
+
+    /// 六平台互兜底：其他五平台并行搜，严格匹配
+    /// （歌名+歌手+版本标识全等、时长差≤5 秒）
+    /// 且取址验证可播才算数；平台序概念版/咪咕
+    /// 免费优先。
+    private func findStrictPlayableCandidate(
+        for song: Song
+    ) async -> Song? {
+        let order: [MusicSource] = [
+            .kugouLite, .migu, .netease, .qq, .kugou, .qishui,
+        ].filter { $0 != song.source }
+        let keyword = song.title + " " + song.artist
+        var bySource: [MusicSource: [Song]] = [:]
+        await withTaskGroup(
+            of: (MusicSource, [Song]).self
+        ) { group in
+            for source in order {
+                group.addTask { [api] in
+                    let songs = (try? await api.search(
+                        keyword: keyword, source: source)) ?? []
+                    return (source, songs)
+                }
+            }
+            for await (source, songs) in group {
+                bySource[source] = songs
+            }
+        }
+        for source in order {
+            for candidate in bySource[source] ?? []
+            where Self.isStrictMatch(song, candidate) {
+                let session = sessionStore.session(for: source)
+                if (try? await resolver.resolve(
+                    song: candidate, quality: .auto,
+                    session: session)) != nil {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 严格匹配真值表：基础歌名等 ∧ 歌手集合等 ∧
+    /// 版本标识集等 ∧ 时长差≤5s（双方已知时）。
+    /// live/翻唱/伴奏/Remix 等任一不同即不匹配。
+    static func isStrictMatch(_ a: Song, _ b: Song) -> Bool {
+        let ta = titleParts(a.title)
+        let tb = titleParts(b.title)
+        guard !ta.base.isEmpty, ta.base == tb.base,
+              ta.tags == tb.tags,
+              artistSet(a.artist) == artistSet(b.artist),
+              !artistSet(a.artist).isEmpty
+        else { return false }
+        if a.duration > 0, b.duration > 0,
+           abs(a.duration - b.duration) > 5 {
+            return false
+        }
+        return true
+    }
+
+    private static let versionTags: [String: String] = [
+        "live": "live", "现场": "live", "演唱会": "live",
+        "翻唱": "cover", "cover": "cover",
+        "伴奏": "instrumental", "纯音乐": "instrumental",
+        "instrumental": "instrumental",
+        "remix": "remix", "混音": "remix", "dj": "dj",
+        "加速": "speed", "慢速": "slow", "变速": "speed",
+        "acoustic": "acoustic", "不插电": "acoustic",
+        "unplugged": "acoustic", "钢琴": "piano",
+        "吉他": "guitar", "demo": "demo",
+        "片段": "preview", "试听": "preview",
+    ]
+
+    private static func titleParts(
+        _ title: String
+    ) -> (base: String, tags: Set<String>) {
+        let lower = title.lowercased()
+        var tags = Set<String>()
+        for (word, tag) in versionTags where lower.contains(word) {
+            tags.insert(tag)
+        }
+        var base = lower
+        // 去括号段（版本/feat 标注都在括号里，标签
+        // 已单独抽取比对，基础名只比括号外）。
+        while let open = base.firstIndex(where: {
+            $0 == "(" || $0 == "（" || $0 == "[" || $0 == "【"
+        }), let close = base[open...].firstIndex(where: {
+            $0 == ")" || $0 == "）" || $0 == "]" || $0 == "】"
+        }) {
+            base.removeSubrange(open...close)
+        }
+        // 尾缀版本词剥离（无括号形，如「歌名 Live」）。
+        for word in versionTags.keys {
+            if base.hasSuffix(word) {
+                base = String(base.dropLast(word.count))
+            }
+        }
+        let cleaned = base.filter {
+            !$0.isWhitespace && !$0.isPunctuation
+        }
+        return (cleaned, tags)
+    }
+
+    private static func artistSet(_ artist: String) -> Set<String> {
+        let separators = CharacterSet(
+            charactersIn: "/、,&+·")
+        return Set(
+            artist.lowercased()
+                .components(separatedBy: separators)
+                .map {
+                    $0.filter {
+                        !$0.isWhitespace && !$0.isPunctuation
+                    }
+                }
+                .filter { !$0.isEmpty })
     }
 
     /// v113（V99-SPEC 2）：失败后 2 秒自动跳下一首。队列
@@ -377,6 +588,20 @@ final class PlaybackService: NSObject, ObservableObject {
     /// 跳歌不经本函数、直走 next()，单曲循环下照常
     /// 切到队列下一首（播不了也不困在本首无限重播）。
     private func handleTrackEnded() async {
+        // v149：下一位是救援版时优先播救援（随机/
+        // 单曲循环不吞），播完回正常队列序位推进。
+        if queue.indices.contains(currentIndex + 1),
+           rescueCandidateKeys.contains(
+            Self.rescueKey(queue[currentIndex + 1])) {
+            currentIndex += 1
+            currentSong = queue[currentIndex]
+            AppNotice.shared.show(
+                "切到\(queue[currentIndex].source.displayName)"
+                + "可播版本")
+            persistProgress(force: true)
+            await play(song: queue[currentIndex])
+            return
+        }
         if playMode == .repeatOne, let song = currentSong {
             persistProgress(force: true)
             await play(song: song)

@@ -140,7 +140,14 @@ final class DownloadService: ObservableObject {
                 let destination = Self.downloadsDirectory.appendingPathComponent(fileName)
                 if source.isFromCache {
                     // 缓存命中：本地复制（对标安卓 v3 的缓存复制）。
-                    try FileManager.default.copyItem(at: source.url, to: destination)
+                    // v149：重下同曲先删目标，免 copyItem
+                    // 因文件已存在必挂（汽水加密歌必走此路）。
+                    if source.url != destination {
+                        try? FileManager.default
+                            .removeItem(at: destination)
+                        try FileManager.default.copyItem(
+                            at: source.url, to: destination)
+                    }
                 } else {
                     await setState(.downloading(progress: 0), for: key)
                     try await FileDownloader.download(
@@ -360,6 +367,16 @@ private final class FileDownloader: NSObject, URLSessionDownloadDelegate {
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
+        // v149：403/404 错误页不存成音频报成功。
+        if let http = downloadTask.response
+            as? HTTPURLResponse,
+           !(200..<300).contains(http.statusCode) {
+            continuation?.resume(throwing: DownloadError
+                .fileWriteFailed(
+                    "下载失败（HTTP \(http.statusCode)）"))
+            continuation = nil
+            return
+        }
         do {
             try FileManager.default.moveItem(at: location, to: destination)
             continuation?.resume()

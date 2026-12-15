@@ -199,7 +199,8 @@ final class SodaLoginModel: NSObject, ObservableObject,
         let cookies = await allWebCookies()
         var jar: [String: String] = [:]
         for cookie in cookies
-        where cookie.domain.hasSuffix("qishui.com") {
+        where cookie.domain == "qishui.com"
+            || cookie.domain.hasSuffix(".qishui.com") {
             jar[cookie.name] = cookie.value
         }
         return SodaClient.joinCookies(jar)
@@ -207,12 +208,13 @@ final class SodaLoginModel: NSObject, ObservableObject,
 
     private func tryFinishLogin(gen: Int, redirectURL: String?) {
         guard !finishing, !stopped, gen == generation else { return }
+        // v149：入口同步置位，防 confirmed 连发并发收割。
+        finishing = true
         Task { @MainActor in
             let cookie = await collectCookies()
             guard gen == generation, !stopped else { return }
             if SodaClient.hasSessionCookie(
                 SodaClient.parseCookieString(cookie)) {
-                finishing = true
                 statusText = "登录成功，正在同步收藏…"
                 let accepted = await SodaClient.shared
                     .acceptLoginCookies(cookie)
@@ -237,8 +239,8 @@ final class SodaLoginModel: NSObject, ObservableObject,
             // JS 侧 confirmed 后还会再轮询数次触发本路，
             // cookie 落地后下一轮收割成功。
             try? await Task.sleep(nanoseconds: 1_000_000_000)
-            guard gen == generation, !stopped, !finishing
-            else { return }
+            guard gen == generation, !stopped else { return }
+            finishing = false
             let retryCookie = await collectCookies()
             if SodaClient.hasSessionCookie(
                 SodaClient.parseCookieString(retryCookie)) {

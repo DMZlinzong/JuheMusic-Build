@@ -34,6 +34,22 @@ final class AudioSourceResolver {
         }
 
         // 2. 播放解析：Dolby 开/关 × 音质回退。
+        // v149：汽水取址忽略 quality/dolby，6 次同参
+        // 重试只会放大限流/整文件重下——只试一次，
+        // 候选流切换在 SodaClient 内做。
+        if song.source == .qishui {
+            do {
+                return try await api.resolveURL(
+                    song: song, quality: quality,
+                    allowDolby: false, session: session)
+            } catch {
+                if error is CancellationError { throw error }
+                if let offline = cache.downloadedFile(for: song) {
+                    return offline
+                }
+                throw error
+            }
+        }
         let dolbyAttempts: [Bool]
         switch quality {
         case .auto, .dolby:
@@ -167,7 +183,15 @@ final class PlaybackCache {
         let files = (try? FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: [.fileSizeKey]
         )) ?? []
-        for url in files where url.deletingPathExtension().lastPathComponent == baseName {
+        // v149：只认音频扩展名，.lrc/.jpg 不当音频源。
+        let audioExts: Set<String> = [
+            "m4a", "mp3", "flac", "aac", "wav", "ogg", "mp4",
+        ]
+        for url in files
+        where url.deletingPathExtension().lastPathComponent
+                == baseName
+            && audioExts.contains(
+                url.pathExtension.lowercased()) {
             guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
                   let size = attributes[.size] as? Int64, size > 0 else { continue }
             return AudioSource(
