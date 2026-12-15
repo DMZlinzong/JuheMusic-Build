@@ -185,7 +185,50 @@ struct HomeView: View {
             }
             // v137：自定义背景（与推荐浮窗同图同效果）。
             .background { CustomBackgroundView() }
+            // v144（用户 12-16 00:36 要求）：首页右下悬浮「定位」
+            // 胶囊——旧定位钮在列表工具行，滚深了够不着；悬浮钮
+            // 深滚也常驻可点。只在非搜索态且全部喜欢有歌时出现。
+            .overlay(alignment: .bottomTrailing) {
+                if viewModel.keyword.trimmingCharacters(in: .whitespaces).isEmpty,
+                   !allFavoriteSongs.isEmpty {
+                    VStack(alignment: .trailing, spacing: 8) {
+                        if let favoriteLocateHint {
+                            Text(favoriteLocateHint)
+                                .font(.caption)
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(Color.black.opacity(0.72), in: Capsule())
+                        }
+                        Button {
+                            locateCurrentFavorite(
+                                songs: allFavoriteSongs, proxy: proxy
+                            )
+                        } label: {
+                            Label("定位正在播放", systemImage: "scope")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+                                .background(Color.accentColor, in: Capsule())
+                                .shadow(radius: 6, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("定位正在播放")
+                    }
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 16)
+                }
+            }
         }
+    }
+
+    /// v144：全部喜欢全量列表（未过滤），悬浮定位钮与定位逻辑共用。
+    private var allFavoriteSongs: [Song] {
+        let section = viewModel.recommendationsService.sections
+            .first { $0.title == "收藏歌曲" }
+        return section?.allSongs
+            ?? section?.items.compactMap { $0.song } ?? []
     }
 
     private var searchField: some View {
@@ -436,7 +479,7 @@ struct HomeView: View {
                 // v65（任务二）：过滤激活时英雄区计数与下方
                 // 列表同吃过滤后的列表（本地过滤、无网络）。
                 let visibleFavorites = filteredFavorites(favorites)
-                favoritesHero(songs: visibleFavorites)
+                favoritesHero(songs: visibleFavorites, proxy: proxy)
                 if favoritesFilterActive {
                     favoritesFilterField
                 }
@@ -524,7 +567,7 @@ struct HomeView: View {
 
     /// v90：酷狗二期同步已通，分项补酷狗（网易云 / QQ音乐 /
 
-    private func favoritesHero(songs: [Song]) -> some View {
+    private func favoritesHero(songs: [Song], proxy: ScrollViewProxy) -> some View {
         let neteaseCount = songs.filter { $0.source == .netease }.count
         let qqCount = songs.filter { $0.source == .qq }.count
         let kugouCount = songs.filter { $0.source == .kugou }.count
@@ -544,6 +587,8 @@ struct HomeView: View {
             Text("网易云：\(neteaseCount) 首 · QQ音乐：\(qqCount) 首 · 酷狗：\(kugouCount) 首 · 汽水：\(qishuiCount) 首")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            // v144：动作行加定位钮后四钮，窄屏横向滚动不裁切。
+            ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
                 Button {
                     Task { await playback.playQueue(songs, startingAt: 0) }
@@ -575,6 +620,17 @@ struct HomeView: View {
                     Label("推荐", systemImage: "sparkles")
                 }
                 .buttonStyle(.bordered)
+
+                // v144：英雄区定位钮（与右下悬浮钮同逻辑），
+                // 在全部喜欢全量列表里定位当前播放。
+                Button {
+                    locateCurrentFavorite(songs: allFavoriteSongs, proxy: proxy)
+                } label: {
+                    Label("定位正在播放", systemImage: "scope")
+                }
+                .buttonStyle(.bordered)
+            }
+            .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.top, 4)
         }
@@ -692,7 +748,7 @@ struct HomeView: View {
             // 「全部 >」已随全量内联一并删除，见上方注释）。
             HStack(spacing: 10) {
                 Button {
-                    locateCurrentFavorite(songs: songs, proxy: proxy)
+                    locateCurrentFavorite(songs: allFavoriteSongs, proxy: proxy)
                 } label: {
                     Label("定位正在播放", systemImage: "scope")
                         .font(.caption)
@@ -717,7 +773,7 @@ struct HomeView: View {
                 ForEach(Array(songs.enumerated()), id: \.offset) { pair in
                     FavoriteSongRow(
                         song: pair.element,
-                        isPlaying: playback.currentSong == pair.element
+                        isPlaying: playback.currentSong.map { $0.source == pair.element.source && $0.id == pair.element.id } ?? false
                     ) {
                         Task { await playback.playQueue(songs, startingAt: pair.offset) }
                     }
@@ -733,25 +789,47 @@ struct HomeView: View {
         }
     }
 
-    /// 首页收藏列表的定位逻辑（v28）：当前曲按 source+id 匹配。
-    /// v32：列表已全量内联，任意下标都直接滚动+高亮，不再有
-    /// 「在 20 首之外、去完整列表定位」的分支。
+    /// 首页收藏列表的定位逻辑（v28 立、v144 补全）。
+    /// 真值表（当前曲 × 列表状态 → 动作）：
+    /// 无当前曲 → 提示「当前没有正在播放」，不滚动；
+    /// 当前曲不在全部喜欢 → 提示「当前歌曲不在收藏列表」，不滚动；
+    /// 当前曲在全部喜欢且可见 → 滚动居中 + 高亮该行；
+    /// 当前曲在全部喜欢但被板块内过滤藏住 → 先清过滤，
+    /// 等列表恢复全量后滚动居中 + 高亮（下标按全量计）；
+    /// 四平台统一按 source+id 匹配（同名不同平台不误定位）。
     private func locateCurrentFavorite(songs: [Song], proxy: ScrollViewProxy) {
-        guard let current = playback.currentSong,
-              let index = songs.firstIndex(where: {
-                  $0.source == current.source && $0.id == current.id
-              }) else {
+        guard let current = playback.currentSong else {
+            showFavoriteLocateHint("当前没有正在播放")
+            return
+        }
+        guard let index = songs.firstIndex(where: {
+            $0.source == current.source && $0.id == current.id
+        }) else {
             showFavoriteLocateHint("当前歌曲不在收藏列表")
             return
         }
         favoriteLocateHint = nil
-        withAnimation {
-            proxy.scrollTo(index, anchor: .center)
+        let visible = filteredFavorites(songs)
+        let wasFiltered = visible.count != songs.count
+        if wasFiltered {
+            favoritesFilterText = ""
+            favoritesFilterActive = false
+            favoritesFilterFocused = false
         }
         highlightedFavoriteIndex = index
         Task {
-            try? await Task.sleep(nanoseconds: 1_600_000_000)
-            if highlightedFavoriteIndex == index { highlightedFavoriteIndex = nil }
+            // 清过滤后等一帧让全量行身份落位再滚动，
+            // 否则 scrollTo 找不到目标下标。
+            if wasFiltered {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+            }
+            withAnimation {
+                proxy.scrollTo(index, anchor: .center)
+            }
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            if highlightedFavoriteIndex == index {
+                highlightedFavoriteIndex = nil
+            }
         }
     }
 
