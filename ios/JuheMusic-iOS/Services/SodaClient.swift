@@ -199,6 +199,12 @@ final class SodaClient {
         // 回 HTTP 200 空 body，协议 §7 实证同形）还是
         // 解析失败，探针要能定音。
         var bodyLen: Int = 0
+        // v143：JSON 解析形状（ok/lossy/raw/extract/
+        // array/fail+首字节类+编码+utf8 有效性），
+        // 只记形状不记内容。真机 v142 四程详情
+        // http=200 body 巨大却 code=-1（json==nil），
+        // 数据回来了是解析层没认出来。
+        var parseNote: String = ""
     }
 
     private lazy var urlSession: URLSession = {
@@ -238,14 +244,17 @@ final class SodaClient {
                 }
             }
         }
-        var json: [String: Any]?
-        if let text = String(data: data, encoding: .utf8),
-           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           let parsed = try? JSONSerialization.jsonObject(
-               with: Data(Self.stringifyBigInts(text).utf8)),
-           let dict = parsed as? [String: Any] {
-            json = dict
+        var encoding = ""
+        if let fields = httpResponse?.allHeaderFields {
+            for (key, value) in fields
+            where (key as? String)?.lowercased()
+                == "content-encoding" {
+                encoding = (value as? String ?? "")
+                    .lowercased()
+            }
         }
+        let (json, parseNote) = Self.parseJSONBody(
+            data, encoding: encoding)
         // 会话 cookie 轮换合并（剔除 passport_csrf_*）。
         if !setCookies.isEmpty {
             mergeSessionCookies(setCookies)
@@ -253,7 +262,122 @@ final class SodaClient {
         return Resp(
             http: httpResponse?.statusCode ?? 0,
             json: json, setCookies: setCookies,
-            bodyLen: data.count)
+            bodyLen: data.count, parseNote: parseNote)
+    }
+
+    /// v143：响应体多策略解析。真机 v142 歌单详情
+    /// 四程 http=200、body 28 万–159 万字节，旧解析
+    /// （严格 UTF-8 + 大整数加引号 + 顶层必须是
+    /// dict）全灭 code=-1；同端点开源 music-lib
+    /// （Go json.Unmarshal）形状为顶层 playlist +
+    /// media_resources，解析本身不该失败。候选死因：
+    /// 字符串含非法 UTF-8（Go/Android 宽容替换，
+    /// Swift 严格解码整包 nil）、大整数正则误伤
+    /// 字符串内容、前后缀垃圾、顶层数组、br 压缩
+    /// 未解。逐策略试，任一成功即用并记形状：
+    /// 1 strict：严格 UTF-8 + 大整数加引号（旧口径）
+    /// 2 lossy：有损 UTF-8（非法字节换 U+FFFD）
+    ///    + 大整数加引号
+    /// 3 raw：原文 Data 直解（防正则误伤；大 ID
+    ///    走 NSNumber，Int64 内精确）
+    /// 4 extract：截首个平衡 {...}/[...] 再解
+    ///    （防前后缀垃圾）
+    /// 顶层数组统一包成 ["items": 数组]。
+    /// 全灭回 fail 形状：首字节类/编码/utf8 有效性/
+    /// 解析错误码，只记形状不记内容。
+    static func parseJSONBody(
+        _ data: Data, encoding: String
+    ) -> ([String: Any]?, String) {
+        func wrap(_ parsed: Any?) -> [String: Any]? {
+            if let dict = parsed as? [String: Any] {
+                return dict
+            }
+            if let array = parsed as? [Any] {
+                return ["items": array]
+            }
+            return nil
+        }
+        func decode(_ text: String) -> [String: Any]? {
+            let trimmed = text.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let parsed = try? JSONSerialization.jsonObject(
+                with: Data(stringifyBigInts(trimmed).utf8))
+            return wrap(parsed)
+        }
+        let strict = String(data: data, encoding: .utf8)
+        if let strict, let json = decode(strict) {
+            return (json, "ok")
+        }
+        let lossy = String(decoding: data, as: UTF8.self)
+        if strict == nil, let json = decode(lossy) {
+            return (json, "lossy")
+        }
+        if let parsed = try? JSONSerialization.jsonObject(
+                with: data),
+           let json = wrap(parsed) {
+            return (json, "raw")
+        }
+        if let slice = extractBalancedJSON(lossy),
+           let json = decode(slice) {
+            return (json, "extract")
+        }
+        let first = data.first.map { byte -> String in
+            switch byte {
+            case 0x7B: return "brace"
+            case 0x5B: return "bracket"
+            case 0x3C: return "lt"
+            case 0x22: return "quote"
+            case 0x30...0x39: return "digit"
+            case 0xEF: return "bom"
+            default: return "x\(String(byte, radix: 16))"
+            }
+        } ?? "empty"
+        var errorCode = 0
+        do {
+            _ = try JSONSerialization.jsonObject(with: data)
+        } catch {
+            errorCode = (error as NSError).code
+        }
+        let note = "fail first=\(first) "
+            + "enc=\(encoding.isEmpty ? "none" : encoding) "
+            + "utf8=\(strict == nil ? 0 : 1) err=\(errorCode)"
+        return (nil, note)
+    }
+
+    /// 截首个平衡 JSON 对象/数组（字符串内括号与
+    /// 转义不计数）；找不到回 nil。
+    static func extractBalancedJSON(_ text: String) -> String? {
+        guard let start = text.firstIndex(
+            where: { $0 == "{" || $0 == "[" })
+        else { return nil }
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var index = start
+        while index < text.endIndex {
+            let char = text[index]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if char == "\\" {
+                    escaped = true
+                } else if char == "\"" {
+                    inString = false
+                }
+            } else if char == "\"" {
+                inString = true
+            } else if char == "{" || char == "[" {
+                depth += 1
+            } else if char == "}" || char == "]" {
+                depth -= 1
+                if depth == 0 {
+                    return String(text[start...index])
+                }
+            }
+            index = text.index(after: index)
+        }
+        return nil
     }
 
     /// 16 位以上裸整数加引号防 >2^53 精度丢失（安卓同款）。
@@ -275,7 +399,11 @@ final class SodaClient {
     }
 
     private func headers(ua: String) -> [String: String] {
-        ["User-Agent": ua, "Accept": "application/json"]
+        // v143：只要 gzip/deflate，不给 br 机会——
+        // 大 body 若回 br 且系统未解，整包变二进制
+        // json==nil（v142 详情四程同形嫌疑之一）。
+        ["User-Agent": ua, "Accept": "application/json",
+         "Accept-Encoding": "gzip, deflate"]
     }
 
     private func pcPostHeaders(body: Data) -> [String: String] {
@@ -309,6 +437,9 @@ final class SodaClient {
         var event = "\(endpoint) http=\(resp.http) "
             + "code=\(businessCode(resp.json)) "
             + "len=\(resp.bodyLen)"
+        if !resp.parseNote.isEmpty, resp.parseNote != "ok" {
+            event += " parse=\(resp.parseNote)"
+        }
         if let count { event += " count=\(count)" }
         noteAuthProbe(event)
     }
@@ -330,19 +461,35 @@ final class SodaClient {
 
     // MARK: - 业务码判定
 
+    /// v143：成功码逐层找——顶层 status_code/code/
+    /// error_code/err_code、status_info 内层、data
+    /// 内层同组键。只认整数形（字符串数字 intValue
+    /// 亦认）；全层无码回 0（详情类响应本就可能
+    /// 无码、靠出歌判定，见 detailPage）。
     private func businessCode(_ json: [String: Any]?) -> Int {
         guard let json else { return -1 }
-        if let code = Self.intValue(json["status_code"]) { return code }
-        if let info = json["status_info"] as? [String: Any] {
-            if let code = Self.intValue(info["status_code"]) {
+        let keys = ["status_code", "error_code",
+                    "err_code", "code"]
+        func codeIn(_ dict: [String: Any]) -> Int? {
+            for key in keys {
+                if let code = Self.intValue(dict[key]) {
+                    return code
+                }
+            }
+            return nil
+        }
+        if let code = codeIn(json) { return code }
+        if let info = json["status_info"] as? [String: Any],
+           let code = codeIn(info) {
+            return code
+        }
+        if let data = json["data"] as? [String: Any] {
+            if let code = codeIn(data) { return code }
+            if let info = data["status_info"]
+                as? [String: Any],
+               let code = codeIn(info) {
                 return code
             }
-            if let code = Self.intValue(info["code"]) { return code }
-        }
-        if let code = Self.intValue(json["error_code"]) { return code }
-        if let data = json["data"] as? [String: Any],
-           let code = Self.intValue(data["error_code"]) {
-            return code
         }
         return 0
     }
@@ -371,7 +518,8 @@ final class SodaClient {
                     + (resp.http > 0 ? "（HTTP \(resp.http)）" : ""))
         }
         let code = businessCode(json)
-        if code == 0 { return json }
+        // v143：code 字段形成功码可能是 200。
+        if code == 0 || code == 200 { return json }
         if code == 1000016 {
             markExpired()
             throw SodaFailure(
@@ -835,6 +983,80 @@ final class SodaClient {
             code: 0, message: "汽水音乐歌单详情失败")
     }
 
+    /// v143 详情单页判定。真值表：
+    /// | json | 业务码 | 解析出歌 | 动作 |
+    /// | nil | -1 | — | 探针形状，抛 code=0 |
+    /// | 有 | 1000016 | 任意 | requireOk 抛过期 |
+    /// | 有 | 任意非过期 | >0 | 成功回歌 |
+    /// | 有 | 非 0 | 0 | requireOk 抛业务错 |
+    /// | 有 | 0/无码 | 0 | 回空页（上层换程） |
+    /// 探针记顶层键名（只名不值）+ 歌曲候选路径
+    /// + parse 形状，首程/失败时能定音响应形状。
+    private func detailPage(
+        _ resp: Resp, route: String, firstPage: Bool
+    ) throws -> (songs: [Song], hasMore: Bool, next: String) {
+        guard let json = resp.json else {
+            probeResp("detail/\(route)", resp)
+            return try requireOkPage(resp)
+        }
+        let (songs, path) =
+            Self.parseMediaResourcesWithPath(json)
+        if firstPage || songs.isEmpty {
+            let keys = json.keys.sorted()
+                .prefix(12).joined(separator: ",")
+            var event = "detail/\(route) "
+                + "http=\(resp.http) "
+                + "code=\(businessCode(json)) "
+                + "len=\(resp.bodyLen) "
+                + "keys=\(keys) path=\(path) "
+                + "count=\(songs.count)"
+            if resp.parseNote != "ok",
+               !resp.parseNote.isEmpty {
+                event += " parse=\(resp.parseNote)"
+            }
+            noteAuthProbe(event)
+        }
+        if businessCode(json) == 1000016 || songs.isEmpty {
+            _ = try requireOk(resp, "歌单详情")
+        }
+        let (hasMore, next) = Self.pageCursor(json)
+        return (songs, hasMore, next)
+    }
+
+    private func requireOkPage(
+        _ resp: Resp
+    ) throws -> (songs: [Song], hasMore: Bool, next: String) {
+        _ = try requireOk(resp, "歌单详情")
+        return ([], false, "")
+    }
+
+    /// 分页游标逐层找：顶层 / data / playlist 内层
+    /// has_more + next_cursor/cursor。
+    static func pageCursor(
+        _ json: [String: Any]
+    ) -> (hasMore: Bool, next: String) {
+        let containers = [json,
+                          json["data"] as? [String: Any],
+                          json["playlist"] as? [String: Any]]
+        var hasMore: Bool?
+        var next = ""
+        for container in containers {
+            guard let container else { continue }
+            if hasMore == nil {
+                hasMore = (container["has_more"] as? Bool)
+                    ?? intValue(container["has_more"])
+                        .map { $0 == 1 }
+            }
+            if next.isEmpty {
+                next = idString(container, "next_cursor")
+                if next.isEmpty {
+                    next = idString(container, "cursor")
+                }
+            }
+        }
+        return (hasMore ?? false, next)
+    }
+
     private func fetchPlaylistSongsPC(
         playlistID: String, cookie: String, fullContext: Bool
     ) async throws -> [Song] {
@@ -863,19 +1085,15 @@ final class SodaClient {
                 method: "GET", url: url,
                 headers: requestHeaders, body: nil,
                 cookie: cookie)
-            if resp.json == nil {
-                probeResp(
-                    fullContext ? "detail/pc-full"
-                        : "detail/pc-min", resp)
-            }
-            let json = try requireOk(resp, "歌单详情")
-            all += Self.parseMediaResources(json)
-            let hasMore = (json["has_more"] as? Bool)
-                ?? (Self.intValue(json["has_more"]) == 1)
-            let next = Self.idString(json, "next_cursor")
-            if !hasMore || next.isEmpty || next == "0"
-                || next == cursor { break }
-            cursor = next
+            let page = try detailPage(
+                resp,
+                route: fullContext ? "pc-full" : "pc-min",
+                firstPage: cursor == "0")
+            all += page.songs
+            if !page.hasMore || page.next.isEmpty
+                || page.next == "0"
+                || page.next == cursor { break }
+            cursor = page.next
         }
         return all
     }
@@ -897,17 +1115,14 @@ final class SodaClient {
                 method: "GET", url: url,
                 headers: headers(ua: Self.uaBrowser),
                 body: nil, cookie: cookie)
-            if resp.json == nil {
-                probeResp("detail/web-get", resp)
-            }
-            let json = try requireOk(resp, "歌单详情")
-            all += Self.parseMediaResources(json)
-            let hasMore = (json["has_more"] as? Bool)
-                ?? (Self.intValue(json["has_more"]) == 1)
-            let next = Self.idString(json, "next_cursor")
-            if !hasMore || next.isEmpty || next == "0"
-                || next == cursor { break }
-            cursor = next
+            let page = try detailPage(
+                resp, route: "web-get",
+                firstPage: cursor == "0")
+            all += page.songs
+            if !page.hasMore || page.next.isEmpty
+                || page.next == "0"
+                || page.next == cursor { break }
+            cursor = page.next
         }
         return all
     }
@@ -937,18 +1152,14 @@ final class SodaClient {
                     + "/luna/playlist/detail?aid=386088",
                 headers: requestHeaders, body: data,
                 cookie: cookie)
-            if resp.json == nil
-                || businessCode(resp.json) != 0 {
-                probeResp("detail/public", resp)
-            }
-            let json = try requireOk(resp, "歌单详情")
-            all += Self.parseMediaResources(json)
-            let hasMore = (json["has_more"] as? Bool)
-                ?? (Self.intValue(json["has_more"]) == 1)
-            let next = Self.idString(json, "next_cursor")
-            if !hasMore || next.isEmpty || next == "0"
-                || next == cursor { break }
-            cursor = next
+            let page = try detailPage(
+                resp, route: "public",
+                firstPage: cursor == nil)
+            all += page.songs
+            if !page.hasMore || page.next.isEmpty
+                || page.next == "0"
+                || page.next == cursor { break }
+            cursor = page.next
         }
         return all
     }
@@ -1252,16 +1463,95 @@ final class SodaClient {
     static func parseMediaResources(
         _ json: [String: Any]
     ) -> [Song] {
-        let items = (json["media_resources"] as? [[String: Any]])
-            ?? (json["items"] as? [[String: Any]]) ?? []
-        var out: [Song] = []
-        for item in items {
-            if (item["type"] as? String) == "video" { continue }
-            guard let track = extractTrack(item),
-                  let song = trackToSong(track) else { continue }
-            out.append(song)
+        parseMediaResourcesWithPath(json).songs
+    }
+
+    /// v143：歌曲数组容器链深搜。已知形状（music-lib
+    /// fetchPlaylistDetail）：顶层 media_resources[]
+    /// .entity.track_wrapper.track；但成功码/数组也
+    /// 可能嵌在 data / playlist / data.playlist 等
+    /// 内层（media_list/tracks/audios/items/list）。
+    /// 深搜候选数组（深度 ≤6），逐数组试解析，
+    /// 取出歌最多的一组并回路径（探针只记路径名）；
+    /// 无候选数组出歌时深搜 track 对象兜底去重。
+    static func parseMediaResourcesWithPath(
+        _ json: [String: Any]
+    ) -> (songs: [Song], path: String) {
+        let arrayKeys: Set<String> = [
+            "media_resources", "media_list", "tracks",
+            "track_list", "audios", "songs", "items",
+            "resources", "list", "data",
+        ]
+        var best: (songs: [Song], path: String) = ([], "none")
+        func songsIn(
+            _ items: [[String: Any]]
+        ) -> [Song] {
+            var out: [Song] = []
+            var seen = Set<String>()
+            for item in items {
+                if (item["type"] as? String) == "video" {
+                    continue
+                }
+                guard let track = extractTrack(item),
+                      let song = trackToSong(track),
+                      !seen.contains(song.id)
+                else { continue }
+                seen.insert(song.id)
+                out.append(song)
+            }
+            return out
         }
-        return out
+        func walk(
+            _ value: Any, path: String, depth: Int
+        ) {
+            guard depth <= 6 else { return }
+            if let dict = value as? [String: Any] {
+                for (key, child) in dict {
+                    let childPath = path.isEmpty
+                        ? key : "\(path).\(key)"
+                    if arrayKeys.contains(key),
+                       let items = child
+                           as? [[String: Any]] {
+                        let songs = songsIn(items)
+                        if songs.count > best.songs.count {
+                            best = (songs, childPath)
+                        }
+                    }
+                    walk(child, path: childPath,
+                         depth: depth + 1)
+                }
+            } else if let array = value as? [Any] {
+                for element in array.prefix(3) {
+                    walk(element, path: path + "[]",
+                         depth: depth + 1)
+                }
+            }
+        }
+        walk(json, path: "", depth: 0)
+        if !best.songs.isEmpty { return best }
+        // 兜底：深搜 track/track_wrapper 对象。
+        var out: [Song] = []
+        var seen = Set<String>()
+        func hunt(_ value: Any, depth: Int) {
+            guard depth <= 7 else { return }
+            if let dict = value as? [String: Any] {
+                if let track = extractTrack(dict),
+                   let song = trackToSong(track),
+                   !seen.contains(song.id) {
+                    seen.insert(song.id)
+                    out.append(song)
+                }
+                for child in dict.values {
+                    hunt(child, depth: depth + 1)
+                }
+            } else if let array = value as? [Any] {
+                for element in array {
+                    hunt(element, depth: depth + 1)
+                }
+            }
+        }
+        hunt(json, depth: 0)
+        return out.isEmpty ? best : (out, "deep-track")
     }
 
     static func extractTrack(
@@ -1280,12 +1570,32 @@ final class SodaClient {
             if let track = entity["track"] as? [String: Any] {
                 return track
             }
+            if let media = entity["media"] as? [String: Any],
+               let track = extractTrack(media) {
+                return track
+            }
         }
         if let wrapper = item["track_wrapper"] as? [String: Any],
            let track = wrapper["track"] as? [String: Any] {
             return track
         }
-        return item["track"] as? [String: Any]
+        for key in ["track", "track_info", "song", "audio"] {
+            if let track = item[key] as? [String: Any],
+               !idString(track, "id").isEmpty {
+                return track
+            }
+        }
+        if let media = item["media"] as? [String: Any],
+           let track = extractTrack(media) {
+            return track
+        }
+        // 条目本身即 track（id + name/title）。
+        if !idString(item, "id").isEmpty,
+           (item["name"] as? String) != nil
+               || (item["title"] as? String) != nil {
+            return item
+        }
+        return nil
     }
 
     static func trackToSong(_ track: [String: Any]) -> Song? {
@@ -1302,21 +1612,37 @@ final class SodaClient {
             }
             if !name.isEmpty { artists.append(name) }
         }
+        if artists.isEmpty {
+            let single = firstNonEmpty(
+                track["artist"] as? String,
+                track["artist_name"] as? String)
+            if !single.isEmpty { artists = [single] }
+        }
         var albumName: String?
         var cover = ""
         if let album = track["album"] as? [String: Any] {
-            albumName = album["name"] as? String
+            albumName = firstNonEmpty(
+                album["name"] as? String,
+                album["title"] as? String)
             cover = imageURL(album["url_cover"])
+            if cover.isEmpty {
+                cover = imageURL(album["cover"])
+            }
             if cover.isEmpty {
                 cover = album["cover_url"] as? String ?? ""
             }
+        } else if let album = track["album"] as? String {
+            albumName = album
         }
         if cover.isEmpty { cover = imageURL(track["url_cover"]) }
+        if cover.isEmpty { cover = imageURL(track["cover"]) }
         let durationMs = normalizeDurationMs(
             int64Value(track["duration"] ?? track["duration_ms"]))
         return Song(
             id: id,
-            title: track["name"] as? String ?? "",
+            title: firstNonEmpty(
+                track["name"] as? String,
+                track["title"] as? String),
             artist: artists.joined(separator: " / "),
             album: albumName,
             source: .qishui,
@@ -1332,7 +1658,9 @@ final class SodaClient {
         guard let image = raw as? [String: Any] else { return "" }
         let uri = image["uri"] as? String ?? ""
         let template = image["template_prefix"] as? String ?? ""
-        let urls = image["urls"] as? [String] ?? []
+        // v143：抖音系图片对象亦有 url_list 形状。
+        let urls = (image["urls"] as? [String])
+            ?? (image["url_list"] as? [String]) ?? []
         for var url in urls where url.hasPrefix("https://") {
             if !uri.isEmpty, !url.contains(uri) {
                 url = url.hasSuffix("/") ? url + uri
