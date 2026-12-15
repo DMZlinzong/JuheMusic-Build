@@ -514,8 +514,9 @@ final class SodaClient {
         guard let json = resp.json else {
             throw SodaFailure(
                 code: 0,
-                message: "汽水音乐\(what)失败：服务器无响应"
-                    + (resp.http > 0 ? "（HTTP \(resp.http)）" : ""))
+                message: "汽水音乐\(what)失败：响应不可解析"
+                    + "（HTTP \(resp.http) len=\(resp.bodyLen)"
+                    + " parse=\(resp.parseNote)）")
         }
         let code = businessCode(json)
         // v143：code 字段形成功码可能是 200。
@@ -1265,6 +1266,70 @@ final class SodaClient {
         noteAuthProbe("like confirmed value=\(present ? 1 : 0)")
     }
 
+    /// v147：汽水每日签到/领取（登录后每天打开自动领，
+    /// 与概念版每日 VIP 同口径；只做平台签到/领取接口，
+    /// 不自动刷广告）。开源三仓+本地协议均无签到接口
+    /// 记载（2026-12-16 核对），照安卓 SodaCheckin
+    /// 候选路径探针式逐个试，sq-auth 记每程 http/code，
+    /// 每日一轮、失败静默。待真机验哪条是真接口。
+    func claimDailyIfNeeded() async {
+        guard let session = SessionStore.shared
+                .session(for: .qishui),
+              let cookie = cookie(of: session),
+              !expiredFlag else { return }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let today = formatter.string(from: Date())
+        guard defaults.string(forKey: "juhe.sq.checkinDay")
+                != today else { return }
+        defaults.set(today, forKey: "juhe.sq.checkinDay")
+        await ensureDevice()
+        let candidates = [
+            "/luna/pc/me/checkin", "/luna/pc/me/sign_in",
+            "/luna/pc/me/sign", "/luna/pc/checkin",
+            "/luna/pc/me/task/checkin", "/luna/pc/me/vip/checkin",
+            "/luna/pc/me/daily/checkin", "/luna/pc/me/reward/claim",
+            "/luna/pc/me/daily/reward",
+        ]
+        let body = Data("{}".utf8)
+        for (index, path) in candidates.enumerated() {
+            do {
+                let resp = try await http(
+                    method: "POST",
+                    url: Self.apiBase + path + "?" + pcQuery(),
+                    headers: pcPostHeaders(body: body),
+                    body: body, cookie: cookie)
+                let code = businessCode(resp.json)
+                let message = resp.json.map {
+                    businessMessage($0)
+                } ?? ""
+                noteAuthProbe(
+                    "checkin step=\(index + 1) path=\(path)"
+                    + " http=\(resp.http) code=\(code)")
+                if code == 1000016 {
+                    markExpired()
+                    return
+                }
+                let lowered = message.lowercased()
+                if code == 0 || lowered.contains("已签")
+                    || lowered.contains("已领")
+                    || lowered.contains("已打卡")
+                    || lowered.contains("already") {
+                    defaults.set(
+                        today, forKey: "juhe.sq.checkinSuccessDay")
+                    noteAuthProbe("checkin success path=\(path)")
+                    return
+                }
+            } catch {
+                noteAuthProbe(
+                    "checkin step=\(index + 1) path=\(path) error")
+            }
+        }
+        noteAuthProbe("checkin all candidates failed")
+    }
+
     // MARK: - 搜索 / 推荐
 
     func search(
@@ -1294,35 +1359,122 @@ final class SodaClient {
         return collected
     }
 
+    /// v147 汽水搜索多程兜底（真机 v145：Web 免签路
+    /// HTTP 200 空体、其余 sq 全 ok——搜索是唯一纯 Web
+    /// 上下文路）。真值表照 detailPage：出歌>0 即回
+    /// （业务码非过期不拦）；json nil/出歌 0 → 下一程；
+    /// 1000016 立即抛。各程探针 search/<route> 记
+    /// http/code/len/keys/count。
     private func searchPage(
         keyword: String, cursor: Int, session: MusicSession?
     ) async throws -> [Song] {
         await ensureDevice()
-        let url = Self.apiBase + "/luna/pc/search/track?q="
-            + Self.urlEncode(keyword)
-            + "&cursor=\(cursor)&count=20&search_id="
-            + UUID().uuidString.lowercased()
+        let searchID = UUID().uuidString.lowercased()
+        let baseQuery = "q=" + Self.urlEncode(keyword)
+            + "&cursor=\(cursor)&count=20&search_id=" + searchID
             + "&search_method=input&debug_params=&from_search_id="
-            + "&search_scene=&aid=386088&device_platform=web"
-            + "&channel=pc_web"
-        let resp = try await http(
-            method: "GET", url: url,
-            headers: headers(ua: Self.uaBrowser), body: nil,
-            cookie: cookie(of: session))
-        let json = try requireOk(resp, "搜索")
+            + "&search_scene="
+        let cookie = cookie(of: session)
+        let routes: [(name: String, url: String,
+                      headers: [String: String], cookie: String?)] = [
+            ("web",
+             Self.apiBase + "/luna/pc/search/track?" + baseQuery
+                + "&aid=386088&device_platform=web&channel=pc_web",
+             headers(ua: Self.uaBrowser), cookie),
+            ("pc-app",
+             Self.apiBase + "/luna/pc/search/track?" + baseQuery
+                + "&" + pcQuery(),
+             pcGetHeaders(), cookie),
+            ("web-guest",
+             Self.apiBase + "/luna/pc/search/track?" + baseQuery
+                + "&aid=386088&device_platform=web&channel=pc_web",
+             headers(ua: Self.uaBrowser), nil),
+        ]
+        var lastError: Error?
+        for route in routes {
+            do {
+                let resp = try await http(
+                    method: "GET", url: route.url,
+                    headers: route.headers, body: nil,
+                    cookie: route.cookie)
+                let songs = Self.parseSearchSongs(resp.json)
+                probeResp(
+                    "search/\(route.name)", resp, count: songs.count)
+                if let json = resp.json {
+                    let code = businessCode(json)
+                    if code == 1000016 {
+                        markExpired()
+                        throw SodaFailure(
+                            code: code,
+                            message: "汽水音乐登录已过期，请重新登录")
+                    }
+                    if songs.isEmpty {
+                        noteAuthProbe(
+                            "search/\(route.name) keys="
+                            + json.keys.sorted()
+                                .joined(separator: ","))
+                    }
+                }
+                if !songs.isEmpty { return songs }
+                if resp.json != nil,
+                   businessCode(resp.json) == 0
+                    || businessCode(resp.json) == 200 {
+                    // 服务端明确成功但无结果：真空结果，
+                    // 不再换程空转。
+                    return []
+                }
+                lastError = SodaFailure(
+                    code: businessCode(resp.json),
+                    message: "汽水音乐搜索失败（HTTP \(resp.http)"
+                        + " len=\(resp.bodyLen)"
+                        + " parse=\(resp.parseNote)）")
+            } catch let failure as SodaFailure
+            where failure.code == 1000016 {
+                throw failure
+            } catch {
+                lastError = error
+                noteAuthProbe("search/\(route.name) error")
+            }
+        }
+        throw lastError ?? SodaFailure(
+            code: 0, message: "汽水音乐搜索失败")
+    }
+
+    /// 搜索结果解析加宽：result_groups 顶层/data 内层，
+    /// 组内 data/items/resources；仍空深挖
+    /// parseMediaResourcesWithPath。
+    private static func parseSearchSongs(
+        _ json: [String: Any]?
+    ) -> [Song] {
+        guard let json else { return [] }
         var out: [Song] = []
         var seen = Set<String>()
-        let groups = json["result_groups"] as? [[String: Any]] ?? []
+        func collect(_ item: [String: Any]) {
+            guard let track = extractTrack(item),
+                  let song = trackToSong(track),
+                  !seen.contains(song.id) else { return }
+            seen.insert(song.id)
+            out.append(song)
+        }
+        var groups = json["result_groups"] as? [[String: Any]] ?? []
+        if groups.isEmpty,
+           let data = json["data"] as? [String: Any] {
+            groups = data["result_groups"] as? [[String: Any]] ?? []
+        }
         for group in groups {
-            for item in group["data"] as? [[String: Any]] ?? [] {
-                guard let track = Self.extractTrack(item),
-                      let song = Self.trackToSong(track),
-                      !seen.contains(song.id) else { continue }
+            for key in ["data", "items", "resources"] {
+                for item in group[key] as? [[String: Any]] ?? [] {
+                    collect(item)
+                }
+            }
+        }
+        if out.isEmpty {
+            for song in parseMediaResourcesWithPath(json).songs
+            where !seen.contains(song.id) {
                 seen.insert(song.id)
                 out.append(song)
             }
         }
-        noteAuthProbe("search ok count=\(out.count)")
         return out
     }
 

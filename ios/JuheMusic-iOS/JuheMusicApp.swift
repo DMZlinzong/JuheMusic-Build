@@ -3,7 +3,7 @@ import SwiftUI
 /// iOS 版标签唯一来源（设置页版本号行与 launch
 /// 探针共读，防 v133 写死 launch v133 漂移）。
 enum AppVersion {
-    static let label = "v146"
+    static let label = "v147"
 }
 
 /// App 入口。
@@ -51,6 +51,12 @@ struct JuheMusicApp: App {
                     // 不等过期；判定真值表见 KugouClient）。
                     await KugouClient.shared
                         .refreshKugouIfStaleOnColdStart()
+                    // v147：概念版续期+每日免费 VIP 自动领；
+                    // 咪咕 pacmtoken 校验续期；汽水每日签到。
+                    await KugouLiteClient.shared
+                        .refreshAndClaimDailyIfNeeded()
+                    await MiguClient.shared.validateTokenIfNeeded()
+                    await SodaClient.shared.claimDailyIfNeeded()
                 }
                 .onOpenURL { url in
                     // QQ SDK 一键登录的回调入口（v7 占位，未接通）。

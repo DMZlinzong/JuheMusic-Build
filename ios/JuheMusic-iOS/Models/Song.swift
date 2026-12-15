@@ -12,6 +12,10 @@ enum MusicSource: String, Codable, CaseIterable, Identifiable {
     /// v140：汽水音乐（rawValue "qishui" 与安卓
     /// sourceKey 口径一致；旧存量歌曲同键复活）。
     case qishui = "qishui"
+    /// v147：酷狗概念版（lite 身份，独立 token 槽）。
+    case kugouLite = "kgl"
+    /// v147：咪咕音乐。
+    case migu = "mg"
 
     var id: String { rawValue }
 
@@ -21,6 +25,8 @@ enum MusicSource: String, Codable, CaseIterable, Identifiable {
         case .netease: return "网易云音乐"
         case .kugou: return "酷狗音乐"
         case .qishui: return "汽水音乐"
+        case .kugouLite: return "酷狗概念版"
+        case .migu: return "咪咕音乐"
         }
     }
 }
@@ -120,6 +126,9 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
     /// 本体仍是网易源（取址走网易正路），只在合并列表里把来源标成
     /// 网易云盘。nil 时按 source.displayName 显示。
     var sourceLabel: String? = nil
+    /// v147：咪咕取址双键（contentId + copyrightId）。
+    var miguContentId: String? = nil
+    var miguCopyrightId: String? = nil
 
     /// v28：收藏时间（epoch 毫秒），首页合并收藏按它交错排序（新在前）。
     /// 取数对标安卓 FavoriteTimeKt：从条目及其包裹对象里按

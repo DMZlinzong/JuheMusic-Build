@@ -91,6 +91,8 @@ struct HomeView: View {
     /// 「搜索」钮激活、过滤框输入；只过滤已喜欢列表（本地
     /// 计算），与顶部全网搜索栏互不相干。
     @State private var favoritesFilterActive = false
+    /// v147：第三方平台分类（概念版+咪咕收藏筛选）。
+    @State private var favoritesThirdPartyOnly = false
     @State private var favoritesFilterText = ""
     @FocusState private var favoritesFilterFocused: Bool
 
@@ -342,18 +344,20 @@ struct HomeView: View {
             // v134（用户 2026-12-14 拍板）：三列并排，
             // 网易/QQ/酷狗各一列（撤销 v113 两排两列，
             // 那是安卓小屏排法、用户没定过 iOS 这样排）。
-            HStack(alignment: .top, spacing: 8) {
-                searchGroupColumn(.netease)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                searchGroupColumn(.qq)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                searchGroupColumn(.kugou)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                // v140：汽水第四列（四列并排同口径）。
-                searchGroupColumn(.qishui)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            // v147：六列横滑（网易/QQ/酷狗/汽水/概念版/
+            // 咪咕），每列定宽、列内独立纵滚。
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 8) {
+                    ForEach(
+                        HomeViewModel.searchSourceOrder, id: \.self
+                    ) { source in
+                        searchGroupColumn(source)
+                            .frame(width: 150, alignment: .leading)
+                    }
+                }
             }
             .frame(height: searchColumnsHeight)
+            strictMatchSection
             if !viewModel.isSearching, viewModel.totalSearchCount == 0,
                !viewModel.hasSearchError {
                 Text("没有找到相关歌曲")
@@ -361,6 +365,89 @@ struct HomeView: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.top, 8)
             }
+        }
+    }
+
+    /// v147：严格匹配可播区——搜索页下方按搜索内容
+    /// 严格匹配（歌名归一相等，或关键词同时含歌名+歌手）
+    /// 各平台条目，标注免费/会员可播口径，点播走对应
+    /// 平台。真值表：无严格命中 → 整区不显示；命中 →
+    /// 逐条平台徽标+可播标注。
+    private var strictMatches: [Song] {
+        let keyword = viewModel.keyword
+            .trimmingCharacters(in: .whitespaces)
+        guard !keyword.isEmpty else { return [] }
+        func norm(_ text: String) -> String {
+            text.lowercased()
+                .filter { !$0.isWhitespace && !$0.isPunctuation }
+        }
+        let key = norm(keyword)
+        var out: [Song] = []
+        for source in HomeViewModel.searchSourceOrder {
+            for song in viewModel.searchGroups[source]?.songs ?? [] {
+                let title = norm(song.title)
+                let artist = norm(song.artist)
+                if title == key
+                    || (!title.isEmpty && !artist.isEmpty
+                        && key.contains(title)
+                        && key.contains(artist)) {
+                    out.append(song)
+                }
+            }
+        }
+        return out
+    }
+
+    private func playableBadge(_ song: Song) -> String {
+        switch song.source {
+        case .kugouLite: return "免费VIP可播"
+        case .migu: return "免费/试听可播"
+        case .qishui: return "会员/免费可播"
+        case .netease, .qq, .kugou: return "免费/会员可播"
+        }
+    }
+
+    @ViewBuilder
+    private var strictMatchSection: some View {
+        let matches = strictMatches
+        if !matches.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("严格匹配 · 可播放")
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                ForEach(
+                    Array(matches.enumerated()), id: \.offset
+                ) { pair in
+                    Button {
+                        Task {
+                            await playback.playQueue(
+                                matches, startingAt: pair.offset)
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(pair.element.title)
+                                    .font(.subheadline)
+                                    .lineLimit(1)
+                                Text(pair.element.artist)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Text(pair.element.source.displayName)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Text(playableBadge(pair.element))
+                                .font(.caption2)
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.top, 4)
         }
     }
 
@@ -595,6 +682,8 @@ struct HomeView: View {
         let qqCount = songs.filter { $0.source == .qq }.count
         let kugouCount = songs.filter { $0.source == .kugou }.count
         let qishuiCount = songs.filter { $0.source == .qishui }.count
+        let kglCount = songs.filter { $0.source == .kugouLite }.count
+        let mgCount = songs.filter { $0.source == .migu }.count
         return VStack(alignment: .leading, spacing: 8) {
             Text("YOUR FAVORITES")
                 .font(.caption)
@@ -607,7 +696,7 @@ struct HomeView: View {
             Text("\(songs.count) 首歌曲")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            Text("网易云：\(neteaseCount) 首 · QQ音乐：\(qqCount) 首 · 酷狗：\(kugouCount) 首 · 汽水：\(qishuiCount) 首")
+            Text("网易云：\(neteaseCount) 首 · QQ音乐：\(qqCount) 首 · 酷狗：\(kugouCount) 首 · 汽水：\(qishuiCount) 首 · 概念版：\(kglCount) 首 · 咪咕：\(mgCount) 首")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack(spacing: 10) {
@@ -641,6 +730,16 @@ struct HomeView: View {
                     Label("推荐", systemImage: "sparkles")
                 }
                 .buttonStyle(.bordered)
+
+                // v147：第三方平台分类按钮（概念版+咪咕）。
+                Button {
+                    favoritesThirdPartyOnly.toggle()
+                } label: {
+                    Label("第三方平台", systemImage: "square.grid.2x2")
+                }
+                .buttonStyle(
+                    favoritesThirdPartyOnly
+                        ? .borderedProminent : .bordered)
 
             }
             .padding(.top, 4)
@@ -690,11 +789,16 @@ struct HomeView: View {
     /// 含关键词（不区分大小写）即命中；未激活或关键词为
     /// 空时返回原列表。
     private func filteredFavorites(_ songs: [Song]) -> [Song] {
-        guard favoritesFilterActive else { return songs }
+        let categorized = favoritesThirdPartyOnly
+            ? songs.filter {
+                $0.source == .kugouLite || $0.source == .migu
+            }
+            : songs
+        guard favoritesFilterActive else { return categorized }
         let query = favoritesFilterText
             .trimmingCharacters(in: .whitespaces)
-        guard !query.isEmpty else { return songs }
-        return songs.filter {
+        guard !query.isEmpty else { return categorized }
+        return categorized.filter {
             $0.title.localizedCaseInsensitiveContains(query)
                 || $0.artist.localizedCaseInsensitiveContains(query)
         }
@@ -811,6 +915,7 @@ struct HomeView: View {
             favoritesFilterText = ""
             favoritesFilterActive = false
             favoritesFilterFocused = false
+            favoritesThirdPartyOnly = false
         }
         highlightedFavoriteIndex = index
         Task {
@@ -1012,6 +1117,8 @@ struct RecommendationsSheetView: View {
         case .qq: return "QQ音乐"
         case .kugou: return "酷狗"
         case .qishui: return "汽水"
+        case .kugouLite: return "概念版"
+        case .migu: return "咪咕"
         }
     }
 

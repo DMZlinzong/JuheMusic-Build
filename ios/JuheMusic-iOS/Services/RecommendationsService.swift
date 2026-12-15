@@ -350,8 +350,11 @@ final class RecommendationsService: ObservableObject {
         // v140：汽水槽内部取会话拼入（签名不变，
         // 登录/退出/换号都作废缓存重拉）。
         let soda = SessionStore.shared.session(for: .qishui)
+        let kgl = SessionStore.shared.session(for: .kugouLite)
+        let mg = SessionStore.shared.session(for: .migu)
         return "qq=\(slot(qq))|wy=\(slot(netease))"
             + "|kg=\(slot(kugou))|sq=\(slot(soda))"
+            + "|kgl=\(slot(kgl))|mg=\(slot(mg))"
     }
 
     /// 缓存失效入口：账号变化由 accountKey 不匹配自动处理。
@@ -1045,6 +1048,8 @@ final class RecommendationsService: ObservableObject {
             },
             "kg": songs.filter { $0.source == .kugou },
             "sq": songs.filter { $0.source == .qishui },
+            "kgl": songs.filter { $0.source == .kugouLite },
+            "mg": songs.filter { $0.source == .migu },
         ]
     }
 
@@ -1054,6 +1059,8 @@ final class RecommendationsService: ObservableObject {
         case "ne": return "网易"
         case "kg": return "酷狗"
         case "sq": return "汽水"
+        case "kgl": return "酷狗概念版"
+        case "mg": return "咪咕"
         default: return slot
         }
     }
@@ -1076,7 +1083,7 @@ final class RecommendationsService: ObservableObject {
         neteaseSession: MusicSession?, kugouSession: MusicSession?
     ) async -> (published: Set<String>,
                 status: [String: LikedSlotStatus]) {
-        let ordered = ["qq", "ne", "kg", "sq"]
+        let ordered = ["qq", "ne", "kg", "sq", "kgl", "mg"]
             .filter { slots.contains($0) }
         guard !ordered.isEmpty else { return ([], [:]) }
         let key = Self.accountKey(
@@ -1129,6 +1136,10 @@ final class RecommendationsService: ObservableObject {
                 || (slot == "kg" && kugouSession == nil)
                 || (slot == "sq" && SessionStore.shared
                     .session(for: .qishui) == nil)
+                || (slot == "kgl" && SessionStore.shared
+                    .session(for: .kugouLite) == nil)
+                || (slot == "mg" && SessionStore.shared
+                    .session(for: .migu) == nil)
             if sessionMissing { continue }
             let result = await api.likedOnlyFeed(
                 qqSession: qqSession, neteaseSession: neteaseSession,
@@ -1175,6 +1186,10 @@ final class RecommendationsService: ObservableObject {
                             return song.source == .kugou
                         case "sq":
                             return song.source == .qishui
+                        case "kgl":
+                            return song.source == .kugouLite
+                        case "mg":
+                            return song.source == .migu
                         default:
                             return false
                         }
@@ -1264,7 +1279,7 @@ final class RecommendationsService: ObservableObject {
         let starts: [(slot: String, initial: LikedSlotStatus)] =
             await MainActor.run { () -> [(String, LikedSlotStatus)] in
                 var out: [(String, LikedSlotStatus)] = []
-                for slot in ["qq", "ne", "kg", "sq"] {
+                for slot in ["qq", "ne", "kg", "sq", "kgl", "mg"] {
                     guard let slotStatus = status[slot] else {
                         continue
                     }
@@ -1432,7 +1447,7 @@ final class RecommendationsService: ObservableObject {
                   !loadInFlight, !favoritesRevalidationInFlight,
                   UIApplication.shared.applicationState == .active
             else { return nil }
-            let slots = ["qq", "ne", "kg", "sq"]
+            let slots = ["qq", "ne", "kg", "sq", "kgl", "mg"]
                 .filter { favoritesPollPendingSlots.contains($0) }
             favoritesPollPendingSlots = []
             return (slots, context.api, context.qq,
@@ -1655,7 +1670,7 @@ final class RecommendationsService: ObservableObject {
                 let merged = favoritesPollPendingSlots
                     .union(changedSlots)
                 favoritesPollPendingSlots = []
-                return ["qq", "ne", "kg", "sq"]
+                return ["qq", "ne", "kg", "sq", "kgl", "mg"]
                     .filter { merged.contains($0) }
             }
             // 指纹取回期间有 load/重验抢先开跑 → 不静默丢：
@@ -1821,7 +1836,8 @@ final class RecommendationsService: ObservableObject {
         previous: String?, liked: [String]
     ) -> String {
         let prefixes = ["QQ 我喜欢", "网易 我喜欢",
-                        "酷狗 我喜欢"]
+                        "酷狗概念版 我喜欢", "酷狗 我喜欢",
+                        "汽水 我喜欢", "咪咕 我喜欢"]
         var segments = (previous ?? "")
             .split(separator: "；", omittingEmptySubsequences: true)
             .map(String.init)

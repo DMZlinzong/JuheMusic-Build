@@ -66,6 +66,10 @@ struct MusicSession: Codable, Equatable {
             return ""
         case .qishui:
             return ""
+        case .kugouLite:
+            return ""
+        case .migu:
+            return ""
         }
     }
 }

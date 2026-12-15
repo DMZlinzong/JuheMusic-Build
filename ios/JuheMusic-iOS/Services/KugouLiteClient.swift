@@ -1,0 +1,1559 @@
+import CommonCrypto
+import CryptoKit
+import Foundation
+
+/// v147：酷狗概念版（lite 身份 appid 3116，独立 token
+/// 槽与标准版不互通）。协议事实出处 MakcRe/KuGouMusicApi
+/// （MIT）platform=lite，独立实现；music-lib（AGPL）只
+/// 看事实未抄代码。短信登录/续期/每日 VIP/搜索/收藏/
+/// 取址/歌词全路径；响应字段多形状兼容（上游透传，
+/// 字段名待真机样本核对，探针记形状）。
+enum KugouLiteError: LocalizedError {
+    case message(String)
+    var errorDescription: String? {
+        switch self { case .message(let text): return text }
+    }
+}
+
+final class KugouLiteClient {
+    static let shared = KugouLiteClient()
+    private init() {}
+
+    static let appID = 3116
+    static let clientVer = "11440"
+    static let androidSalt = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA"
+    static let signKeySalt = "185672dd44712f60bb1736df5a377e82"
+    static let gatewayBase = "https://gateway.kugou.com"
+    static let androidUA =
+        "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi"
+    static let loginUA = "Android16-1070-11440-130-0-LOGIN-wifi"
+    private static let rsaModulusHex =
+        "c40a2d0da76511f3bb1cc2bbd3afbd8bea83b4d6b05b6c13eb8920c53f1af7"
+        + "679b32ba0d0edb843240ef1b836efed3ee240734c14c1399fd6594d16af22f"
+        + "52525d14d72e0155c6dcc8638d4f7bb94f3a0b1f4c29f991972f2a160a25e"
+        + "b0a9e724336be7f69bbd319ffab1c6dd8470b021dc434f3faba89f4a2a01b3"
+        + "3bdbdd08b"
+
+    private let defaults = UserDefaults.standard
+    private let lock = NSLock()
+    private var fingerprintCache: (value: String, at: Date)?
+
+    // MARK: - 探针 kgl-（落盘，默认隐藏，只记事件/码/首数）
+
+    private(set) var lastAuthProbe: String {
+        get { defaults.string(forKey: "juhe.kgl.probe.auth") ?? "" }
+        set { defaults.set(newValue, forKey: "juhe.kgl.probe.auth") }
+    }
+    private(set) var lastLikedProbe: String {
+        get { defaults.string(forKey: "juhe.kgl.probe.liked") ?? "" }
+        set { defaults.set(newValue, forKey: "juhe.kgl.probe.liked") }
+    }
+    private(set) var lastLoginProbe: String {
+        get { defaults.string(forKey: "juhe.kgl.probe.login") ?? "" }
+        set { defaults.set(newValue, forKey: "juhe.kgl.probe.login") }
+    }
+
+    private func stamp(_ prefix: String, _ event: String) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        return "\(prefix) \(formatter.string(from: Date())) \(event)"
+    }
+
+    private func chain(_ current: String, _ segment: String) -> String {
+        var merged = current.isEmpty
+            ? segment : current + " → " + segment
+        while merged.count > 480 {
+            var segments = merged.components(separatedBy: " → ")
+            guard segments.count > 1 else { break }
+            segments.removeFirst()
+            merged = segments.joined(separator: " → ")
+        }
+        return merged
+    }
+
+    func noteAuthProbe(_ event: String) {
+        lastAuthProbe = chain(lastAuthProbe, stamp("kgl-auth", event))
+    }
+    func noteLikedProbe(_ event: String) {
+        lastLikedProbe = stamp("kgl-liked", event)
+    }
+    func noteLoginProbe(_ event: String) {
+        lastLoginProbe = chain(lastLoginProbe, stamp("kgl-login", event))
+    }
+    func noteSyncSlotProbe(_ event: String) {
+        noteLikedProbe(event)
+        noteAuthProbe(event)
+    }
+
+    private(set) var expiredFlag: Bool {
+        get { defaults.bool(forKey: "juhe.kgl.expired") }
+        set { defaults.set(newValue, forKey: "juhe.kgl.expired") }
+    }
+    func clearExpiredFlag() { expiredFlag = false }
+
+    // MARK: - 工具
+
+    static func md5Hex(_ string: String) -> String {
+        Insecure.MD5.hash(data: Data(string.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func hexString(_ data: Data) -> String {
+        data.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func dataFromHex(_ hex: String) -> Data? {
+        let chars = [Character](hex)
+        guard chars.count % 2 == 0 else { return nil }
+        var bytes: [UInt8] = []
+        var index = 0
+        while index < chars.count {
+            guard let byte = UInt8(
+                String(chars[index...index + 1]), radix: 16)
+            else { return nil }
+            bytes.append(byte)
+            index += 2
+        }
+        return Data(bytes)
+    }
+
+    private static func aesCBC(
+        _ data: Data, key: String, iv: String, encrypt: Bool
+    ) -> Data? {
+        let keyBytes = [UInt8](key.utf8)
+        let ivBytes = [UInt8](iv.utf8)
+        guard keyBytes.count == kCCKeySizeAES256
+                || keyBytes.count == kCCKeySizeAES128,
+              ivBytes.count == kCCBlockSizeAES128 else { return nil }
+        var out = [UInt8](
+            repeating: 0, count: data.count + kCCBlockSizeAES128)
+        var outLength = 0
+        let status = CCCrypt(
+            CCOperation(encrypt ? kCCEncrypt : kCCDecrypt),
+            CCAlgorithm(kCCAlgorithmAES),
+            CCOptions(kCCOptionPKCS7Padding),
+            keyBytes, keyBytes.count, ivBytes,
+            [UInt8](data), data.count,
+            &out, out.count, &outLength)
+        guard status == kCCSuccess else { return nil }
+        return Data(out[..<outLength])
+    }
+
+    /// RSA 裸 modPow（lite 公钥 e=65537）：明文左对齐
+    /// 右补零到 128 字节（pk 口径）；PKCS#1 块已满
+    /// 128 字节时补零为空操作（register p 口径）。
+    private static func rsaModPowHex(
+        _ messageInput: [UInt8]
+    ) -> String? {
+        guard let modulusData = dataFromHex(rsaModulusHex)
+        else { return nil }
+        let modulus = [UInt8](modulusData)
+        var message = messageInput
+        guard message.count <= modulus.count else { return nil }
+        message += [UInt8](
+            repeating: 0, count: modulus.count - message.count)
+        func normalized(_ value: [UInt8]) -> [UInt8] {
+            var out = value
+            while out.count > 1, out.first == 0 { out.removeFirst() }
+            return out
+        }
+        func compare(_ a: [UInt8], _ b: [UInt8]) -> Int {
+            let x = normalized(a)
+            let y = normalized(b)
+            if x.count != y.count { return x.count < y.count ? -1 : 1 }
+            for index in x.indices where x[index] != y[index] {
+                return x[index] < y[index] ? -1 : 1
+            }
+            return 0
+        }
+        func subtract(_ a: [UInt8], _ b: [UInt8]) -> [UInt8] {
+            var out = [UInt8](repeating: 0, count: a.count)
+            var borrow = 0
+            for index in stride(from: a.count - 1, through: 0, by: -1) {
+                let subtrahend = index >= a.count - b.count
+                    ? Int(b[index - (a.count - b.count)]) : 0
+                var value = Int(a[index]) - subtrahend - borrow
+                if value < 0 { value += 256; borrow = 1 }
+                else { borrow = 0 }
+                out[index] = UInt8(value)
+            }
+            return normalized(out)
+        }
+        func add(_ a: [UInt8], _ b: [UInt8]) -> [UInt8] {
+            let count = max(a.count, b.count)
+            var out = [UInt8](repeating: 0, count: count + 1)
+            var carry = 0
+            for offset in 0..<count {
+                let av = offset < a.count
+                    ? Int(a[a.count - 1 - offset]) : 0
+                let bv = offset < b.count
+                    ? Int(b[b.count - 1 - offset]) : 0
+                let sum = av + bv + carry
+                out[count - offset] = UInt8(sum % 256)
+                carry = sum / 256
+            }
+            out[0] = UInt8(carry)
+            return normalized(out)
+        }
+        func shiftLeftOne(_ a: [UInt8]) -> [UInt8] {
+            var out = [UInt8](repeating: 0, count: a.count + 1)
+            var carry: UInt8 = 0
+            for index in stride(from: a.count - 1, through: 0, by: -1) {
+                out[index + 1] = (a[index] << 1) | carry
+                carry = a[index] >> 7
+            }
+            out[0] = carry
+            return normalized(out)
+        }
+        func modMul(_ a: [UInt8], _ b: [UInt8]) -> [UInt8] {
+            var result: [UInt8] = [0]
+            for byte in b {
+                for bit in stride(from: 7, through: 0, by: -1) {
+                    result = shiftLeftOne(result)
+                    if compare(result, modulus) >= 0 {
+                        result = subtract(result, modulus)
+                    }
+                    if (byte >> UInt8(bit)) & 1 == 1 {
+                        result = add(result, a)
+                        if compare(result, modulus) >= 0 {
+                            result = subtract(result, modulus)
+                        }
+                    }
+                }
+            }
+            return result
+        }
+        var result: [UInt8] = [1]
+        let exponent = 65537
+        for bit in stride(from: 16, through: 0, by: -1) {
+            result = modMul(result, result)
+            if (exponent >> bit) & 1 == 1 {
+                result = modMul(result, message)
+            }
+        }
+        let padded = [UInt8](
+            repeating: 0, count: max(0, modulus.count - result.count))
+            + result
+        return hexString(Data(padded))
+    }
+
+    private static func rsaRawEncryptHex(
+        _ plaintext: String
+    ) -> String? {
+        rsaModPowHex([UInt8](plaintext.utf8))
+    }
+
+    private static func rsaPkcs1EncryptHex(
+        _ plaintext: String
+    ) -> String? {
+        let body = [UInt8](plaintext.utf8)
+        guard body.count <= 128 - 11 else { return nil }
+        var block: [UInt8] = [0x00, 0x02]
+        while block.count < 128 - body.count - 1 {
+            var byte: UInt8 = 0
+            while byte == 0 { byte = UInt8.random(in: 0...255) }
+            block.append(byte)
+        }
+        block.append(0x00)
+        block += body
+        return rsaModPowHex(block)
+    }
+
+    static func jsonEscape(_ text: String) -> String {
+        var out = ""
+        for scalar in text.unicodeScalars {
+            switch scalar {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            default:
+                if scalar.value < 0x20 {
+                    out += String(format: "\\u%04x", scalar.value)
+                } else {
+                    out.unicodeScalars.append(scalar)
+                }
+            }
+        }
+        return out
+    }
+
+    static func jsonString(_ text: String) -> String {
+        "\"\(jsonEscape(text))\""
+    }
+
+    static func jsonObject(_ pairs: [(String, String)]) -> String {
+        "{" + pairs.map { "\(jsonString($0.0)):\($0.1)" }
+            .joined(separator: ",") + "}"
+    }
+
+    static func str(_ dict: [String: Any]?, _ key: String) -> String {
+        guard let value = dict?[key] else { return "" }
+        if let string = value as? String { return string }
+        if let number = value as? NSNumber {
+            if number.doubleValue == Double(number.int64Value) {
+                return String(number.int64Value)
+            }
+            return number.stringValue
+        }
+        return ""
+    }
+
+    static func num(_ dict: [String: Any]?, _ key: String) -> Int {
+        if let number = dict?[key] as? NSNumber {
+            return number.intValue
+        }
+        if let string = dict?[key] as? String {
+            return Int(string) ?? 0
+        }
+        return 0
+    }
+
+    static func obj(
+        _ dict: [String: Any]?, _ key: String
+    ) -> [String: Any] {
+        (dict?[key] as? [String: Any]) ?? [:]
+    }
+
+    static func arr(
+        _ dict: [String: Any]?, _ key: String
+    ) -> [[String: Any]] {
+        (dict?[key] as? [[String: Any]]) ?? []
+    }
+
+    static func firstText(
+        _ dict: [String: Any]?, _ keys: [String]
+    ) -> String {
+        for key in keys {
+            let value = str(dict, key)
+            if !value.isEmpty { return value }
+        }
+        return ""
+    }
+
+    static func parseJSON(_ data: Data) -> [String: Any]? {
+        (try? JSONSerialization.jsonObject(with: data))
+            as? [String: Any]
+    }
+
+    private static func makeURL(
+        _ base: String, query: [(String, String)]
+    ) -> URL? {
+        var components = URLComponents(string: base)
+        components?.queryItems = query.map {
+            URLQueryItem(name: $0.0, value: $0.1)
+        }
+        return components?.url
+    }
+
+    // MARK: - 设备身份 / 签名 / 传输
+
+    private func deviceIdentity(
+    ) async -> (dfid: String, mid: String, guid: String) {
+        var guid = defaults.string(forKey: "juhe.kgl.guid") ?? ""
+        if guid.isEmpty {
+            guid = UUID().uuidString
+            defaults.set(guid, forKey: "juhe.kgl.guid")
+        }
+        var mid = defaults.string(forKey: "juhe.kgl.mid") ?? ""
+        if mid.isEmpty {
+            mid = Self.md5Hex(UUID().uuidString)
+            defaults.set(mid, forKey: "juhe.kgl.mid")
+        }
+        var dfid = defaults.string(forKey: "juhe.kgl.dfid") ?? ""
+        if dfid.isEmpty {
+            dfid = await registerDevice(mid: mid, guid: guid) ?? "-"
+            if dfid != "-" {
+                defaults.set(dfid, forKey: "juhe.kgl.dfid")
+            }
+        }
+        return (dfid, mid, guid)
+    }
+
+    private static func signature(
+        _ params: [String: String], body: String
+    ) -> String {
+        let paramsString = params.keys.sorted()
+            .map { "\($0)=\(params[$0] ?? "")" }.joined()
+        return md5Hex(androidSalt + paramsString + body + androidSalt)
+    }
+
+    private static func defaultParams(
+        dfid: String, mid: String, clientVer: String = clientVer,
+        token: String = "", userid: String = ""
+    ) -> [String: String] {
+        var params: [String: String] = [
+            "dfid": dfid, "mid": mid, "uuid": "-",
+            "appid": String(appID), "clientver": clientVer,
+            "clienttime": String(Int64(Date().timeIntervalSince1970)),
+        ]
+        if !token.isEmpty { params["token"] = token }
+        if !userid.isEmpty, userid != "0" {
+            params["userid"] = userid
+        }
+        return params
+    }
+
+    private static func headers(
+        dfid: String, mid: String, userAgent: String,
+        clienttime: String, router: String? = nil
+    ) -> [String: String] {
+        var headers: [String: String] = [
+            "dfid": dfid, "mid": mid, "clienttime": clienttime,
+            "kg-rc": "1", "kg-thash": "5d816a0", "kg-rec": "1",
+            "kg-rf": "B9EDA08A64250DEFFBCADDEE00F8F25F",
+            "User-Agent": userAgent,
+        ]
+        if let router { headers["x-router"] = router }
+        return headers
+    }
+
+    private func rawRequest(
+        method: String, url: URL, headers: [String: String],
+        body: String?
+    ) async throws -> Data {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.httpMethod = method
+        if let body { request.httpBody = body.data(using: .utf8) }
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        do {
+            let (data, response) = try await URLSession.shared
+                .data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode) else {
+                let code = (response as? HTTPURLResponse)?
+                    .statusCode ?? -1
+                throw KugouLiteError.message(
+                    "酷狗概念版请求失败（HTTP \(code)）")
+            }
+            return data
+        } catch let error as KugouLiteError {
+            throw error
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            throw KugouLiteError.message(
+                "酷狗概念版请求失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 网关签名请求：query 默认参数+extra，body 入签。
+    private func gateway(
+        method: String, path: String, router: String?,
+        extraQuery: [String: String] = [:], body: String?,
+        session: MusicSession?, clientVer: String = clientVer,
+        userAgent: String = androidUA,
+        contentType: String? = "application/json"
+    ) async throws -> [String: Any] {
+        let identity = await deviceIdentity()
+        let token = session?.kugouToken ?? ""
+        let userid = session?.accountID ?? ""
+        var query = Self.defaultParams(
+            dfid: identity.dfid, mid: identity.mid,
+            clientVer: clientVer, token: token, userid: userid)
+        for (key, value) in extraQuery { query[key] = value }
+        query["signature"] = Self.signature(query, body: body ?? "")
+        guard let url = Self.makeURL(
+            Self.gatewayBase + path,
+            query: query.keys.sorted().map { ($0, query[$0] ?? "") })
+        else { throw KugouLiteError.message("酷狗概念版地址无效") }
+        var headers = Self.headers(
+            dfid: identity.dfid, mid: identity.mid,
+            userAgent: userAgent,
+            clienttime: query["clienttime"] ?? "", router: router)
+        if let contentType, body != nil {
+            headers["Content-Type"] = contentType
+        }
+        let data = try await rawRequest(
+            method: method, url: url, headers: headers, body: body)
+        guard let json = Self.parseJSON(data) else {
+            throw KugouLiteError.message(
+                "酷狗概念版响应不可解析（len=\(data.count)）")
+        }
+        return json
+    }
+
+    private func registerDevice(
+        mid: String, guid: String
+    ) async -> String? {
+        let session = SessionStore.shared.session(for: .kugouLite)
+        let fingerprint = Self.jsonObject([
+            ("availableRamSize", "4983533568"),
+            ("availableRomSize", "48114719"),
+            ("availableSDSize", "48114717"),
+            ("basebandVer", Self.jsonString("")),
+            ("batteryLevel", "100"),
+            ("batteryStatus", "3"),
+            ("brand", Self.jsonString("Redmi")),
+            ("buildSerial", Self.jsonString("unknown")),
+            ("device", Self.jsonString("marble")),
+            ("imei", Self.jsonString(guid)),
+            ("imsi", Self.jsonString("")),
+            ("manufacturer", Self.jsonString("Xiaomi")),
+            ("uuid", Self.jsonString(guid)),
+            ("accelerometer", "false"),
+            ("accelerometerValue", Self.jsonString("")),
+            ("gravity", "false"),
+            ("gravityValue", Self.jsonString("")),
+            ("gyroscope", "false"),
+            ("gyroscopeValue", Self.jsonString("")),
+            ("light", "false"),
+            ("lightValue", Self.jsonString("")),
+            ("magnetic", "false"),
+            ("magneticValue", Self.jsonString("")),
+            ("orientation", "false"),
+            ("orientationValue", Self.jsonString("")),
+            ("pressure", "false"),
+            ("pressureValue", Self.jsonString("")),
+            ("step_counter", "false"),
+            ("step_counterValue", Self.jsonString("")),
+            ("temperature", "false"),
+            ("temperatureValue", Self.jsonString("")),
+        ])
+        let aesKey = String(
+            (0..<6).map { _ in
+                "abcdefghijklmnopqrstuvwxyz0123456789"
+                    .randomElement() ?? "a"
+            })
+        let keyDigest = Self.md5Hex(aesKey)
+        let encryptKey = String(keyDigest.prefix(16))
+        let encryptIV = String(keyDigest.suffix(16))
+        guard let cipher = Self.aesCBC(
+                Data(fingerprint.utf8),
+                key: encryptKey, iv: encryptIV, encrypt: true),
+              let p = Self.rsaPkcs1EncryptHex(Self.jsonObject([
+                  ("aes", Self.jsonString(aesKey)),
+                  ("uid", String(Int64(session?.accountID ?? "") ?? 0)),
+                  ("token", Self.jsonString(
+                      session?.kugouToken ?? "")),
+              ])) else {
+            noteLoginProbe("register_dev fail badresp")
+            return nil
+        }
+        let bodyText = cipher.base64EncodedString()
+        var query = Self.defaultParams(dfid: "-", mid: mid)
+        query["part"] = "1"
+        query["platid"] = "1"
+        query["p"] = p
+        query["signature"] = Self.signature(query, body: bodyText)
+        guard let url = Self.makeURL(
+            "https://userservice.kugou.com/risk/v3/r_register_dev",
+            query: query.keys.sorted().map { ($0, query[$0] ?? "") })
+        else { return nil }
+        var headers = Self.headers(
+            dfid: "-", mid: mid, userAgent: Self.androidUA,
+            clienttime: query["clienttime"] ?? "")
+        headers["Content-Type"] = "text/plain"
+        do {
+            let raw = try await rawRequest(
+                method: "POST", url: url, headers: headers,
+                body: bodyText)
+            let text = String(decoding: raw, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            var json = Self.parseJSON(Data(text.utf8))
+            if json == nil,
+               let cipherData = Data(base64Encoded: text),
+               let plain = Self.aesCBC(
+                   cipherData, key: encryptKey,
+                   iv: encryptIV, encrypt: false) {
+                json = Self.parseJSON(plain)
+            }
+            guard let json else {
+                noteLoginProbe(
+                    "register_dev fail badresp len=\(text.count)")
+                return nil
+            }
+            let dfid = Self.firstText(
+                Self.obj(json, "data"), ["dfid"])
+            if Self.num(json, "status") == 1,
+               !dfid.isEmpty, dfid != "-" {
+                noteLoginProbe("register_dev ok")
+                return dfid
+            }
+            noteLoginProbe(
+                "register_dev fail code=\(Self.num(json, "error_code"))")
+            return nil
+        } catch {
+            noteLoginProbe("register_dev fail network")
+            return nil
+        }
+    }
+
+    // MARK: - 登录 / 续期 / 每日 VIP
+
+    private static func maskedMobile(_ mobile: String) -> String {
+        guard mobile.count == 11 else { return "*****" }
+        return String(mobile.prefix(2)) + "*****"
+            + String(mobile.suffix(1))
+    }
+
+    private func loginTransport(
+        path: String, bodyText: String,
+        query: [String: String], headers: [String: String],
+        endpoints: [(label: String, base: String, router: String?)],
+        probePrefix: String
+    ) async throws -> [String: Any] {
+        var lastError: Error?
+        for endpoint in endpoints {
+            guard let url = Self.makeURL(
+                endpoint.base + path,
+                query: query.keys.sorted()
+                    .map { ($0, query[$0] ?? "") }) else { continue }
+            var attemptHeaders = headers
+            if let router = endpoint.router {
+                attemptHeaders["x-router"] = router
+            }
+            do {
+                let data = try await rawRequest(
+                    method: "POST", url: url,
+                    headers: attemptHeaders, body: bodyText)
+                guard let json = Self.parseJSON(data) else {
+                    throw KugouLiteError.message(
+                        "酷狗概念版登录响应不可解析")
+                }
+                return json
+            } catch {
+                lastError = error
+                noteLoginProbe("\(probePrefix) \(endpoint.label) error")
+            }
+        }
+        throw lastError ?? KugouLiteError.message("酷狗概念版登录失败")
+    }
+
+    func sendMobileCode(mobile: String) async throws {
+        noteLoginProbe("sendcode start \(Self.maskedMobile(mobile))")
+        let identity = await deviceIdentity()
+        let bodyText = Self.jsonObject([
+            ("businessid", "5"),
+            ("mobile", Self.jsonString(mobile)),
+            ("plat", "3"),
+        ])
+        var query = Self.defaultParams(
+            dfid: identity.dfid, mid: identity.mid)
+        query["signature"] = Self.signature(query, body: bodyText)
+        var headers = Self.headers(
+            dfid: identity.dfid, mid: identity.mid,
+            userAgent: Self.loginUA,
+            clienttime: query["clienttime"] ?? "")
+        headers["Content-Type"] = "application/json"
+        let json = try await loginTransport(
+            path: "/v7/send_mobile_code", bodyText: bodyText,
+            query: query, headers: headers,
+            endpoints: [
+                ("gw-https", Self.gatewayBase, "login.user.kugou.com"),
+                ("login-http", "http://login.user.kugou.com", nil),
+            ], probePrefix: "sendcode")
+        guard Self.num(json, "status") == 1 else {
+            let code = Self.num(json, "error_code")
+            noteLoginProbe("sendcode fail code=\(code)")
+            let message = Self.firstText(
+                json, ["error_msg", "error", "msg", "message"])
+            throw KugouLiteError.message(
+                message.isEmpty
+                    ? "酷狗概念版验证码发送失败（错误码 \(code)）"
+                    : message)
+        }
+        noteLoginProbe("sendcode ok")
+    }
+
+    private static func tempKeyPair(
+    ) -> (tempKey: String, key: String, iv: String) {
+        let tempKey = String(
+            (0..<16).map { _ in
+                "abcdefghijklmnopqrstuvwxyz0123456789"
+                    .randomElement() ?? "a"
+            })
+        let key = String(md5Hex(tempKey).prefix(32))
+        return (tempKey, key, String(key.suffix(16)))
+    }
+
+    private static func liteT1(nowMs: Int64, oldT1: String) -> String {
+        let plain = "\(oldT1)|\(nowMs)"
+        guard let cipher = aesCBC(
+            Data(plain.utf8),
+            key: "5e4ef500e9597fe004bd09a46d8add98",
+            iv: "04bd09a46d8add98", encrypt: true)
+        else { return "" }
+        return hexString(cipher)
+    }
+
+    private func liteT2(
+        guid: String, identity: (dfid: String, mid: String, guid: String),
+        nowMs: Int64
+    ) -> String {
+        let mac = Self.md5Hex(guid + "mac")
+        let dev = Self.md5Hex(guid + "dev")
+        let plain = "\(guid)|0f607264fc6318a92b9e13c65db7cd3c"
+            + "|\(mac)|\(dev)|\(nowMs)"
+        guard let cipher = Self.aesCBC(
+            Data(plain.utf8),
+            key: "fd14b35e3f81af3817a20ae7adae7020",
+            iv: "17a20ae7adae7020", encrypt: true)
+        else { return "" }
+        return Self.hexString(cipher)
+    }
+
+    /// 短信登录：成功组 MusicSession 落盘并回会话。
+    func loginByVerifyCode(
+        mobile: String, code: String
+    ) async throws -> MusicSession {
+        noteLoginProbe("login start \(Self.maskedMobile(mobile))")
+        let identity = await deviceIdentity()
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let plain = Self.jsonObject([
+            ("mobile", Self.jsonString(mobile)),
+            ("code", Self.jsonString(code)),
+        ])
+        let pair = Self.tempKeyPair()
+        guard let paramsData = Self.aesCBC(
+                Data(plain.utf8), key: pair.key, iv: pair.iv,
+                encrypt: true),
+              let pk = Self.rsaRawEncryptHex(Self.jsonObject([
+                  ("clienttime_ms", String(nowMs)),
+                  ("key", Self.jsonString(pair.tempKey)),
+              ])) else {
+            throw KugouLiteError.message("酷狗概念版登录加密失败")
+        }
+        let signKey = Self.md5Hex(
+            String(Self.appID) + Self.androidSalt
+            + Self.clientVer + String(nowMs))
+        let dev = Self.md5Hex(identity.guid + "dev")
+        let bodyText = Self.jsonObject([
+            ("plat", "1"),
+            ("support_multi", "1"),
+            ("t1", Self.jsonString(Self.liteT1(nowMs: nowMs, oldT1: ""))),
+            ("t2", Self.jsonString(liteT2(
+                guid: identity.guid, identity: identity, nowMs: nowMs))),
+            ("clienttime_ms", String(nowMs)),
+            ("mobile", Self.jsonString(Self.maskedMobile(mobile))),
+            ("key", Self.jsonString(signKey)),
+            ("pk", Self.jsonString(pk.uppercased())),
+            ("params", Self.jsonString(Self.hexString(paramsData))),
+            ("dfid", Self.jsonString(
+                identity.dfid == "-"
+                    ? String((0..<24).map { _ in
+                        "abcdefghijklmnopqrstuvwxyz0123456789"
+                            .randomElement() ?? "a" })
+                    : identity.dfid)),
+            ("dev", Self.jsonString(dev)),
+            ("gitversion", Self.jsonString("5f0b7c4")),
+        ])
+        var query = Self.defaultParams(
+            dfid: identity.dfid, mid: identity.mid)
+        query["signature"] = Self.signature(query, body: bodyText)
+        var headers = Self.headers(
+            dfid: identity.dfid, mid: identity.mid,
+            userAgent: Self.loginUA,
+            clienttime: query["clienttime"] ?? "")
+        headers["Content-Type"] = "application/json"
+        headers["support-calm"] = "1"
+        let json = try await loginTransport(
+            path: "/v7/login_by_verifycode", bodyText: bodyText,
+            query: query, headers: headers,
+            endpoints: [
+                ("retry-https",
+                 "https://loginserviceretry.kugou.com", nil),
+                ("gw-https", Self.gatewayBase, "login.user.kugou.com"),
+                ("login-http", "http://login.user.kugou.com", nil),
+            ], probePrefix: "login")
+        guard Self.num(json, "status") == 1 else {
+            let failCode = Self.num(json, "error_code")
+            noteLoginProbe("login fail code=\(failCode)")
+            let message = Self.firstText(
+                json, ["error_msg", "error", "msg", "message"])
+            throw KugouLiteError.message(
+                message.isEmpty
+                    ? "酷狗概念版登录失败（错误码 \(failCode)）"
+                    : message)
+        }
+        let session = try acceptLoginResponse(
+            json, pair: pair, identity: identity)
+        noteLoginProbe("login ok platform=lite")
+        return session
+    }
+
+    private func acceptLoginResponse(
+        _ json: [String: Any],
+        pair: (tempKey: String, key: String, iv: String),
+        identity: (dfid: String, mid: String, guid: String)
+    ) throws -> MusicSession {
+        let data = Self.obj(json, "data")
+        var token = Self.str(data, "token")
+        var userid = Self.str(data, "userid")
+        var nickname = Self.firstText(
+            data, ["nickname", "nick_name", "username"])
+        var t1 = Self.str(data, "t1")
+        let secuParams = Self.str(data, "secu_params")
+        if !secuParams.isEmpty,
+           let cipher = Self.dataFromHex(secuParams),
+           let plainData = Self.aesCBC(
+               cipher, key: pair.key, iv: pair.iv, encrypt: false),
+           let parsed = Self.parseJSON(plainData) {
+            if token.isEmpty { token = Self.str(parsed, "token") }
+            if userid.isEmpty { userid = Self.str(parsed, "userid") }
+            if nickname.isEmpty {
+                nickname = Self.firstText(
+                    parsed, ["nickname", "username"])
+            }
+            if t1.isEmpty { t1 = Self.str(parsed, "t1") }
+        }
+        guard !token.isEmpty, !userid.isEmpty, userid != "0" else {
+            noteLoginProbe("login fail badresp")
+            throw KugouLiteError.message("酷狗概念版登录响应缺 token")
+        }
+        if !t1.isEmpty {
+            defaults.set(t1, forKey: "juhe.kgl.t1")
+        }
+        defaults.set(
+            Date().timeIntervalSince1970,
+            forKey: "juhe.kgl.lastRefresh")
+        expiredFlag = false
+        var session = MusicSession(
+            source: .kugouLite, accountID: userid, server: nil,
+            provider: nil, revision: 1, credential: token,
+            expiresAt: nil)
+        session.displayName = nickname.isEmpty ? nil : nickname
+        session.kugouToken = token
+        session.kugouMid = identity.mid
+        session.kugouDfid = identity.dfid
+        SessionStore.shared.save(session)
+        return session
+    }
+
+    /// 冷启动续期（>24h）+ 每日 VIP 自动领（日期门）。
+    func refreshAndClaimDailyIfNeeded() async {
+        guard let session = SessionStore.shared
+                .session(for: .kugouLite),
+              !(session.kugouToken ?? "").isEmpty,
+              !expiredFlag else { return }
+        let last = defaults.double(forKey: "juhe.kgl.lastRefresh")
+        if Date().timeIntervalSince1970 - last > 24 * 3600 {
+            await refreshToken(session: session)
+        }
+        await claimDailyVIP()
+    }
+
+    private func refreshToken(session: MusicSession) async {
+        let identity = await deviceIdentity()
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        let p3Plain = Self.jsonObject([
+            ("clienttime", String(nowSec)),
+            ("token", Self.jsonString(session.kugouToken ?? "")),
+        ])
+        let pair = Self.tempKeyPair()
+        guard let p3Data = Self.aesCBC(
+                Data(p3Plain.utf8),
+                key: "c24f74ca2820225badc01946dba4fdf7",
+                iv: "adc01946dba4fdf7", encrypt: true),
+              let paramsData = Self.aesCBC(
+                Data("{}".utf8), key: pair.key, iv: pair.iv,
+                encrypt: true),
+              let pk = Self.rsaRawEncryptHex(Self.jsonObject([
+                  ("clienttime_ms", String(nowMs)),
+                  ("key", Self.jsonString(pair.tempKey)),
+              ])) else { return }
+        let oldT1 = defaults.string(forKey: "juhe.kgl.t1") ?? ""
+        let bodyText = Self.jsonObject([
+            ("dfid", Self.jsonString(identity.dfid)),
+            ("plat", "1"),
+            ("t1", Self.jsonString(
+                Self.liteT1(nowMs: nowMs, oldT1: oldT1))),
+            ("t2", Self.jsonString(liteT2(
+                guid: identity.guid, identity: identity, nowMs: nowMs))),
+            ("t3", Self.jsonString("MCwwLDAsMCwwLDAsMCwwLDA=")),
+            ("userid", Self.jsonString(session.accountID)),
+            ("clienttime_ms", String(nowMs)),
+            ("p3", Self.jsonString(Self.hexString(p3Data))),
+            ("pk", Self.jsonString(pk.uppercased())),
+            ("params", Self.jsonString(Self.hexString(paramsData))),
+            ("dev", Self.jsonString(
+                Self.md5Hex(identity.guid + "dev"))),
+        ])
+        var query = Self.defaultParams(
+            dfid: identity.dfid, mid: identity.mid)
+        query["signature"] = Self.signature(query, body: bodyText)
+        var headers = Self.headers(
+            dfid: identity.dfid, mid: identity.mid,
+            userAgent: Self.loginUA,
+            clienttime: query["clienttime"] ?? "")
+        headers["Content-Type"] = "application/json"
+        headers["support-calm"] = "1"
+        do {
+            let json = try await loginTransport(
+                path: "/v5/login_by_token", bodyText: bodyText,
+                query: query, headers: headers,
+                endpoints: [
+                    ("gw-https", Self.gatewayBase,
+                     "login.user.kugou.com"),
+                    ("login-http", "http://login.user.kugou.com", nil),
+                ], probePrefix: "refresh")
+            guard Self.num(json, "status") == 1 else {
+                let code = Self.num(json, "error_code")
+                noteAuthProbe("refresh fail code=\(code)")
+                if [20010, 20017, 20018].contains(code) {
+                    expiredFlag = true
+                }
+                return
+            }
+            _ = try acceptLoginResponse(
+                json, pair: pair, identity: identity)
+            noteAuthProbe("refresh ok")
+        } catch {
+            noteAuthProbe("refresh fail network")
+        }
+    }
+
+    /// 每日免费 VIP：领一天 + 升级畅听，日期门防重复。
+    func claimDailyVIP() async {
+        guard let session = SessionStore.shared
+                .session(for: .kugouLite),
+              !(session.kugouToken ?? "").isEmpty else { return }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let today = formatter.string(from: Date())
+        guard defaults.string(forKey: "juhe.kgl.vipClaimDay")
+                != today else { return }
+        do {
+            let receive = try await gateway(
+                method: "POST",
+                path: "/youth/v1/recharge/receive_vip_listen_song",
+                router: nil,
+                extraQuery: [
+                    "source_id": "90139", "receive_day": today,
+                ],
+                body: "", session: session,
+                contentType: "application/x-www-form-urlencoded")
+            let receiveCode = Self.num(receive, "error_code")
+            noteAuthProbe(
+                "vip receive status=\(Self.num(receive, "status"))"
+                + " code=\(receiveCode)")
+            let upgrade = try await gateway(
+                method: "POST",
+                path: "/youth/v1/listen_song/upgrade_vip_reward",
+                router: nil,
+                extraQuery: [
+                    "kugouid": session.accountID, "ad_type": "1",
+                ],
+                body: "", session: session,
+                contentType: "application/x-www-form-urlencoded")
+            noteAuthProbe(
+                "vip upgrade status=\(Self.num(upgrade, "status"))"
+                + " code=\(Self.num(upgrade, "error_code"))")
+            defaults.set(today, forKey: "juhe.kgl.vipClaimDay")
+        } catch {
+            noteAuthProbe("vip claim fail network")
+        }
+    }
+
+    // MARK: - 歌曲解析（多形状兼容）
+
+    static func parseSong(_ item: [String: Any]) -> Song? {
+        let hash = firstText(
+            item, ["hash", "FileHash", "file_hash", "Hash"])
+            .lowercased()
+        guard !hash.isEmpty else { return nil }
+        var title = firstText(
+            item, ["songname", "SongName", "name", "title",
+                   "audio_name", "filename", "FileName"])
+        var artist = firstText(
+            item, ["singername", "SingerName", "author_name",
+                   "singer", "artist", "author"])
+        if artist.isEmpty, title.contains(" - ") {
+            let parts = title.components(separatedBy: " - ")
+            if parts.count >= 2 {
+                artist = parts[0]
+                title = parts.dropFirst().joined(separator: " - ")
+            }
+        }
+        guard !title.isEmpty else { return nil }
+        let album = firstText(
+            item, ["album_name", "AlbumName", "albumname", "album"])
+        var duration = Double(num(
+            item, "duration"))
+        if duration == 0 { duration = Double(num(item, "timelen")) }
+        if duration > 10000 { duration /= 1000 }
+        var cover = firstText(
+            item, ["img", "Image", "image", "cover", "album_img",
+                   "sizable_cover", "imgurl"])
+        cover = cover.replacingOccurrences(of: "{size}", with: "400")
+        var song = Song(
+            id: hash, title: title,
+            artist: artist.isEmpty ? "未知歌手" : artist,
+            album: album.isEmpty ? nil : album,
+            source: .kugouLite, duration: duration,
+            coverURL: Song.normalizedCoverURL(cover))
+        let albumID = firstText(item, ["album_id", "AlbumID", "albumid"])
+        song.kugouAlbumID = albumID.isEmpty ? nil : albumID
+        let audioID = firstText(
+            item, ["album_audio_id", "MixSongID", "mixsongid",
+                   "audio_id", "albumAudioId"])
+        song.kugouAlbumAudioID = audioID.isEmpty ? nil : audioID
+        let fileID = firstText(item, ["fileid", "file_id", "FileId"])
+        song.mediaMid = fileID.isEmpty ? nil : fileID
+        let addTime = num(item, "addtime")
+        if addTime > 0 {
+            song.favoriteTime = addTime > 4_102_444_800
+                ? Int64(addTime) : Int64(addTime) * 1000
+        }
+        return song
+    }
+
+    private static func deepSongItems(
+        _ value: Any, depth: Int = 0
+    ) -> [[String: Any]] {
+        guard depth <= 5 else { return [] }
+        if let array = value as? [[String: Any]] {
+            let songs = array.filter { parseSong($0) != nil }
+            if !songs.isEmpty { return songs }
+            for item in array {
+                let found = deepSongItems(item, depth: depth + 1)
+                if !found.isEmpty { return found }
+            }
+            return []
+        }
+        if let dict = value as? [String: Any] {
+            for key in ["lists", "list", "info", "data", "songs",
+                        "items", "result", "songlist"] {
+                if let nested = dict[key] {
+                    let found = deepSongItems(
+                        nested, depth: depth + 1)
+                    if !found.isEmpty { return found }
+                }
+            }
+            for nested in dict.values {
+                let found = deepSongItems(nested, depth: depth + 1)
+                if !found.isEmpty { return found }
+            }
+        }
+        return []
+    }
+
+    // MARK: - 搜索
+
+    func search(keyword: String) async throws -> [Song] {
+        try await searchPage(keyword: keyword, page: 1)
+    }
+
+    func searchAll(keyword: String) async throws -> [Song] {
+        var collected: [Song] = []
+        var seen = Set<String>()
+        for page in 1...10 {
+            let songs = try await searchPage(
+                keyword: keyword, page: page)
+            for song in songs where !seen.contains(song.id) {
+                seen.insert(song.id)
+                collected.append(song)
+            }
+            if songs.count < 30 { break }
+        }
+        return collected
+    }
+
+    private func searchPage(
+        keyword: String, page: Int
+    ) async throws -> [Song] {
+        let session = SessionStore.shared.session(for: .kugouLite)
+        let json = try await gateway(
+            method: "GET", path: "/v2/search/song",
+            router: "complexsearch.kugou.com",
+            extraQuery: [
+                "keyword": keyword, "page": String(page),
+                "pagesize": "30", "platform": "AndroidFilter",
+                "iscorrection": "1", "privilegefilter": "0",
+                "area_code": "1", "dopicfull": "1",
+            ],
+            body: nil, session: session, clientVer: "201")
+        let items = Self.deepSongItems(json)
+        var out: [Song] = []
+        var seen = Set<String>()
+        for item in items {
+            guard let song = Self.parseSong(item),
+                  !seen.contains(song.id) else { continue }
+            seen.insert(song.id)
+            out.append(song)
+        }
+        noteAuthProbe(
+            "search ok count=\(out.count) status="
+            + "\(Self.num(json, "status")) code="
+            + "\(Self.num(json, "error_code"))")
+        if out.isEmpty, Self.num(json, "error_code") != 0 {
+            throw KugouLiteError.message(
+                "酷狗概念版搜索失败（错误码 "
+                + "\(Self.num(json, "error_code"))）")
+        }
+        return out
+    }
+
+    // MARK: - 收藏
+
+    private func fetchLikedPlaylist(
+        session: MusicSession
+    ) async throws -> [String: Any] {
+        var page = 1
+        var fallback: [String: Any]?
+        while page <= 10 {
+            let body = Self.jsonObject([
+                ("userid", Self.jsonString(session.accountID)),
+                ("token", Self.jsonString(session.kugouToken ?? "")),
+                ("total_ver", "979"), ("type", "2"),
+                ("page", String(page)), ("pagesize", "30"),
+            ])
+            let json = try await gateway(
+                method: "POST", path: "/v7/get_all_list",
+                router: "cloudlist.service.kugou.com",
+                extraQuery: [
+                    "plat": "1", "userid": session.accountID,
+                    "token": session.kugouToken ?? "",
+                ],
+                body: body, session: session)
+            let data = Self.obj(json, "data")
+            var lists = Self.arr(data, "info")
+            if lists.isEmpty { lists = Self.arr(data, "list") }
+            if lists.isEmpty { lists = Self.arr(json, "data") }
+            if lists.isEmpty {
+                noteAuthProbe(
+                    "playlists empty keys="
+                    + data.keys.sorted().joined(separator: ","))
+                break
+            }
+            for list in lists {
+                let name = Self.firstText(
+                    list, ["name", "listname", "title"])
+                if name.contains("我喜欢") || name.contains("喜欢的音乐") {
+                    return list
+                }
+                if fallback == nil, Self.num(list, "type") == 0 {
+                    fallback = list
+                }
+            }
+            if lists.count < 30 { break }
+            page += 1
+        }
+        if let fallback { return fallback }
+        throw KugouLiteError.message(
+            "酷狗概念版未返回我喜欢歌单，收藏同步失败")
+    }
+
+    private static func playlistID(
+        _ list: [String: Any]
+    ) -> String {
+        firstText(
+            list, ["listid", "list_id", "id",
+                   "global_collection_id"])
+    }
+
+    func likedSongs(session: MusicSession) async throws
+        -> (songs: [Song], total: Int, claimName: String) {
+        do {
+            let liked = try await fetchLikedPlaylist(session: session)
+            let listID = Self.playlistID(liked)
+            guard !listID.isEmpty else {
+                throw KugouLiteError.message(
+                    "酷狗概念版我喜欢歌单缺 id")
+            }
+            defaults.set(listID, forKey: "juhe.kgl.likedListId")
+            var songs: [Song] = []
+            var seen = Set<String>()
+            var page = 1
+            while page <= 20 {
+                let body = Self.jsonObject([
+                    ("listid", Self.jsonString(listID)),
+                    ("userid", Self.jsonString(session.accountID)),
+                    ("type", "0"), ("page", String(page)),
+                    ("pagesize", "300"), ("area_code", "1"),
+                    ("allplatform", "1"), ("show_cover", "1"),
+                    ("token", Self.jsonString(
+                        session.kugouToken ?? "")),
+                ])
+                let json = try await gateway(
+                    method: "POST",
+                    path: "/v4/get_list_all_file_v3",
+                    router: "cloudlist.service.kugou.com",
+                    body: body, session: session)
+                let items = Self.deepSongItems(json)
+                var added = 0
+                for item in items {
+                    guard let song = Self.parseSong(item),
+                          !seen.contains(song.id) else { continue }
+                    seen.insert(song.id)
+                    songs.append(song)
+                    added += 1
+                }
+                if added == 0 || items.count < 300 { break }
+                page += 1
+            }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            for index in songs.indices
+            where songs[index].favoriteTime == nil {
+                songs[index].favoriteTime =
+                    nowMs - Int64(index) * 1000
+            }
+            let claim = Self.firstText(
+                liked, ["name", "listname", "title"])
+            noteLikedProbe("ok count=\(songs.count) claim=\(claim)")
+            return (songs, songs.count, claim)
+        } catch {
+            noteLikedProbe("fail \(error.localizedDescription)")
+            throw error
+        }
+    }
+
+    func likedFingerprint(session: MusicSession) async -> String? {
+        lock.lock()
+        if let cached = fingerprintCache,
+           Date().timeIntervalSince(cached.at) < 30 {
+            lock.unlock()
+            return cached.value
+        }
+        lock.unlock()
+        guard let liked = try? await fetchLikedPlaylist(
+            session: session) else { return nil }
+        let count = Self.num(liked, "count")
+        let value = "c\(count)|\(Self.playlistID(liked))"
+        lock.lock()
+        fingerprintCache = (value, Date())
+        lock.unlock()
+        return value
+    }
+
+    func setCollected(
+        song: Song, collected: Bool, session: MusicSession
+    ) async throws {
+        let liked = try await fetchLikedPlaylist(session: session)
+        let listID = Self.playlistID(liked)
+        guard !listID.isEmpty else {
+            throw KugouLiteError.message("酷狗概念版我喜欢歌单缺 id")
+        }
+        if collected {
+            let item = Self.jsonObject([
+                ("number", "1"),
+                ("name", Self.jsonString(
+                    "\(song.artist) - \(song.title)")),
+                ("hash", Self.jsonString(song.id)),
+                ("size", "0"), ("sort", "0"), ("timelen", "0"),
+                ("bitrate", "0"),
+                ("album_id", Self.jsonString(
+                    song.kugouAlbumID ?? "0")),
+                ("mixsongid", Self.jsonString(
+                    song.kugouAlbumAudioID ?? "0")),
+            ])
+            let body = Self.jsonObject([
+                ("userid", Self.jsonString(session.accountID)),
+                ("token", Self.jsonString(session.kugouToken ?? "")),
+                ("listid", Self.jsonString(listID)),
+                ("list_ver", "0"), ("type", "0"),
+                ("slow_upload", "1"),
+                ("scene", Self.jsonString("false;null")),
+                ("data", "[\(item)]"),
+            ])
+            let json = try await gateway(
+                method: "POST",
+                path: "/cloudlist.service/v6/add_song",
+                router: "cloudlist.service.kugou.com",
+                extraQuery: [
+                    "last_time": String(
+                        Int64(Date().timeIntervalSince1970)),
+                    "last_area": "gztx",
+                    "userid": session.accountID,
+                    "token": session.kugouToken ?? "",
+                ],
+                body: body, session: session)
+            noteAuthProbe(
+                "like add status=\(Self.num(json, "status"))"
+                + " code=\(Self.num(json, "error_code"))")
+        } else {
+            let current = try await likedSongs(session: session)
+            guard let target = current.songs.first(
+                where: { $0.id == song.id }),
+                  let fileID = target.mediaMid, !fileID.isEmpty
+            else {
+                throw KugouLiteError.message(
+                    "酷狗概念版取消收藏缺 fileid，稍后重试")
+            }
+            let item = Self.jsonObject([
+                ("fileid", Self.jsonString(fileID)),
+            ])
+            let body = Self.jsonObject([
+                ("listid", Self.jsonString(listID)),
+                ("userid", Self.jsonString(session.accountID)),
+                ("data", "[\(item)]"), ("type", "0"),
+                ("token", Self.jsonString(session.kugouToken ?? "")),
+                ("list_ver", "0"),
+            ])
+            let json = try await gateway(
+                method: "POST", path: "/v4/delete_songs",
+                router: "cloudlist.service.kugou.com",
+                body: body, session: session)
+            noteAuthProbe(
+                "like delete status=\(Self.num(json, "status"))"
+                + " code=\(Self.num(json, "error_code"))")
+        }
+        let verify = try await likedSongs(session: session)
+        let present = verify.songs.contains { $0.id == song.id }
+        guard present == collected else {
+            throw KugouLiteError.message(
+                "酷狗概念版收藏未确认：服务端列表尚未更新")
+        }
+        noteAuthProbe("like confirmed value=\(present ? 1 : 0)")
+    }
+
+    // MARK: - 取址 / 歌词
+
+    private func trackerURL(
+        song: Song, session: MusicSession?,
+        quality: String, auth: String?, openTime: String?
+    ) async throws -> [String: Any] {
+        let identity = await deviceIdentity()
+        let userid = session?.accountID ?? "0"
+        let hash = song.id.lowercased()
+        let key = Self.md5Hex(
+            hash + Self.signKeySalt + String(Self.appID)
+            + identity.mid + userid)
+        var extra: [String: String] = [
+            "hash": hash,
+            "album_id": song.kugouAlbumID ?? "0",
+            "album_audio_id": song.kugouAlbumAudioID ?? "0",
+            "quality": quality, "area_code": "1",
+            "behavior": "play", "cmd": "26", "pid": "411",
+            "pidversion": "3001", "version": "11430",
+            "page_id": "967177915",
+            "ppage_id": "356753938,823673182,967485191",
+            "ssa_flag": "is_fromtrack", "IsFreePart": "0",
+            "cdnBackup": "1", "module": "", "key": key,
+        ]
+        let path: String
+        let clientVer: String
+        if let auth, let openTime {
+            path = "/tracker/v5/url"
+            clientVer = "11561"
+            extra["need_ogg"] = "1"
+            extra["open_time"] = openTime
+            extra["auth"] = auth
+            extra["ptype"] = "0"
+            extra["mtype"] = "0"
+            extra["need_m"] = "0"
+            extra["module_id"] = "51"
+        } else {
+            path = "/v5/url"
+            clientVer = "11430"
+        }
+        // 取址不带 signature：手工组 query。
+        var query = Self.defaultParams(
+            dfid: identity.dfid, mid: identity.mid,
+            clientVer: clientVer,
+            token: session?.kugouToken ?? "",
+            userid: session?.accountID ?? "")
+        for (name, value) in extra { query[name] = value }
+        guard let url = Self.makeURL(
+            Self.gatewayBase + path,
+            query: query.keys.sorted().map { ($0, query[$0] ?? "") })
+        else { throw KugouLiteError.message("酷狗概念版取址地址无效") }
+        let headers = Self.headers(
+            dfid: identity.dfid, mid: identity.mid,
+            userAgent: Self.androidUA,
+            clienttime: query["clienttime"] ?? "",
+            router: "trackercdn.kugou.com")
+        let data = try await rawRequest(
+            method: "GET", url: url, headers: headers, body: nil)
+        guard let json = Self.parseJSON(data) else {
+            throw KugouLiteError.message("酷狗概念版取址响应不可解析")
+        }
+        return json
+    }
+
+    private static func pickPlayURL(
+        _ json: [String: Any]
+    ) -> String {
+        func fromDict(_ dict: [String: Any]) -> String {
+            for key in ["url", "play_url", "playUrl"] {
+                let value = str(dict, key)
+                if value.hasPrefix("http") { return value }
+                if let array = dict[key] as? [String],
+                   let first = array.first(
+                       where: { $0.hasPrefix("http") }) {
+                    return first
+                }
+            }
+            for key in ["backup_url", "backupUrl"] {
+                if let array = dict[key] as? [String],
+                   let first = array.first(
+                       where: { $0.hasPrefix("http") }) {
+                    return first
+                }
+                let value = str(dict, key)
+                if value.hasPrefix("http") { return value }
+            }
+            return ""
+        }
+        let direct = fromDict(json)
+        if !direct.isEmpty { return direct }
+        return fromDict(obj(json, "data"))
+    }
+
+    func resolvePlayURL(
+        song: Song, session: MusicSession?,
+        quality: AudioQuality
+    ) async throws -> AudioSource {
+        let qualities: [String]
+        switch quality {
+        case .standard: qualities = ["128"]
+        case .exhigh, .auto, .dolby:
+            qualities = ["320", "128"]
+        }
+        var lastError: Error?
+        for qualityName in qualities {
+            // auth 路优先（非会员完整 128），失败落旧路。
+            do {
+                let verify = try await gateway(
+                    method: "GET", path: "/v1/user_verify",
+                    router: "trackercdngz.kugou.com",
+                    extraQuery: ["module_id": "51"],
+                    body: nil, session: session,
+                    clientVer: "11561")
+                let auth0 = Self.firstText(
+                    Self.obj(verify, "data"), ["auth"])
+                if !auth0.isEmpty {
+                    let authorization = try await gateway(
+                        method: "GET", path: "/v1/authorization",
+                        router: "trackercdngz.kugou.com",
+                        extraQuery: [
+                            "authorization": auth0,
+                            "module_id": "51",
+                            "album_audio_id":
+                                song.kugouAlbumAudioID ?? "0",
+                            "hash": song.id.lowercased(),
+                        ],
+                        body: nil, session: session,
+                        clientVer: "11561")
+                    let data = Self.obj(authorization, "data")
+                    let auth = Self.firstText(data, ["auth"])
+                    let openTime = Self.firstText(
+                        data, ["open_time", "openTime"])
+                    if !auth.isEmpty {
+                        let json = try await trackerURL(
+                            song: song, session: session,
+                            quality: qualityName,
+                            auth: auth,
+                            openTime: openTime.isEmpty
+                                ? "0" : openTime)
+                        let urlText = Self.pickPlayURL(json)
+                        if let source = makeSource(
+                            urlText, quality: quality) {
+                            noteAuthProbe(
+                                "play ok route=auth q=\(qualityName)")
+                            return source
+                        }
+                        noteAuthProbe(
+                            "play auth empty q=\(qualityName) code="
+                            + "\(Self.num(json, "error_code"))")
+                    }
+                }
+            } catch {
+                lastError = error
+                noteAuthProbe("play auth fail q=\(qualityName)")
+            }
+            do {
+                let json = try await trackerURL(
+                    song: song, session: session,
+                    quality: qualityName, auth: nil, openTime: nil)
+                let urlText = Self.pickPlayURL(json)
+                if let source = makeSource(
+                    urlText, quality: quality) {
+                    noteAuthProbe(
+                        "play ok route=v5 q=\(qualityName)")
+                    return source
+                }
+                noteAuthProbe(
+                    "play v5 empty q=\(qualityName) code="
+                    + "\(Self.num(json, "error_code"))")
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError ?? KugouLiteError.message(
+            "酷狗概念版未返回播放地址（可能需要会员或已下架）")
+    }
+
+    private func makeSource(
+        _ urlText: String, quality: AudioQuality
+    ) -> AudioSource? {
+        guard !urlText.isEmpty,
+              let url = Song.normalizedCoverURL(urlText)
+        else { return nil }
+        let ext = url.pathExtension.lowercased()
+        return AudioSource(
+            url: url, md5: nil,
+            format: ext.isEmpty ? "ogg" : ext,
+            quality: quality, isDolby: false,
+            isFromCache: false, cacheKey: nil)
+    }
+
+    func lyrics(song: Song) async throws -> String {
+        let keyword = "\(song.artist) \(song.title)"
+        var query: [(String, String)] = [
+            ("album_audio_id", song.kugouAlbumAudioID ?? "0"),
+            ("appid", String(Self.appID)),
+            ("clientver", Self.clientVer),
+            ("duration", String(Int(song.duration))),
+            ("hash", song.id.lowercased()),
+            ("keyword", keyword), ("lrctxt", "1"), ("man", "no"),
+        ]
+        guard let searchURL = Self.makeURL(
+            "https://lyrics.kugou.com/v1/search", query: query)
+        else { throw KugouLiteError.message("酷狗概念版歌词地址无效") }
+        let searchData = try await rawRequest(
+            method: "GET", url: searchURL,
+            headers: ["User-Agent": Self.androidUA], body: nil)
+        guard let searchJSON = Self.parseJSON(searchData) else {
+            throw KugouLiteError.message("酷狗概念版歌词搜索失败")
+        }
+        var candidates = Self.arr(searchJSON, "candidates")
+        if candidates.isEmpty {
+            candidates = Self.arr(
+                Self.obj(searchJSON, "data"), "candidates")
+        }
+        guard let first = candidates.first else {
+            throw KugouLiteError.message("酷狗概念版这首歌没有歌词")
+        }
+        let lyricID = Self.firstText(first, ["id"])
+        let accessKey = Self.firstText(first, ["accesskey"])
+        query = [
+            ("ver", "1"), ("client", "android"),
+            ("id", lyricID), ("accesskey", accessKey),
+            ("fmt", "lrc"), ("charset", "utf8"),
+        ]
+        // download 带安卓签名。
+        let identity = await deviceIdentity()
+        var signParams = Self.defaultParams(
+            dfid: identity.dfid, mid: identity.mid)
+        for (name, value) in query { signParams[name] = value }
+        signParams["signature"] = Self.signature(
+            signParams, body: "")
+        guard let downloadURL = Self.makeURL(
+            "https://lyrics.kugou.com/download",
+            query: signParams.keys.sorted()
+                .map { ($0, signParams[$0] ?? "") })
+        else { throw KugouLiteError.message("酷狗概念版歌词地址无效") }
+        let data = try await rawRequest(
+            method: "GET", url: downloadURL,
+            headers: ["User-Agent": Self.androidUA], body: nil)
+        guard let json = Self.parseJSON(data) else {
+            throw KugouLiteError.message("酷狗概念版歌词下载失败")
+        }
+        let content = Self.str(json, "content")
+        if let decoded = Data(base64Encoded: content),
+           let text = String(data: decoded, encoding: .utf8),
+           text.contains("[") {
+            noteAuthProbe("lyric ok len=\(text.count)")
+            return text
+        }
+        if content.contains("[") { return content }
+        throw KugouLiteError.message("酷狗概念版这首歌没有歌词")
+    }
+}

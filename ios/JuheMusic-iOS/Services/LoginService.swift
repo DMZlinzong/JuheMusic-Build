@@ -510,6 +510,29 @@ final class LoginService: NSObject, ObservableObject {
                     self.statusDetail = nil
                 }
             }
+        case .kugouLite, .migu:
+            // v147：概念版短信表单 / 咪咕官方页自走流程，
+            // 本服务只待命，落盘后 thirdPartyAccept 置成功。
+            pollTask = Task {
+                await previous?.value
+                if Task.isCancelled { return }
+                await MainActor.run {
+                    self.state = .idle
+                    self.statusDetail = nil
+                }
+            }
+        }
+    }
+
+    /// v147：第三方登录成功收口（会话已由 client 落盘）。
+    func thirdPartyAcceptLoginSuccess(source: MusicSource) {
+        let previous = pollTask
+        pollTask = nil
+        previous?.cancel()
+        self.source = source
+        Task { @MainActor in
+            self.state = .success
+            self.statusDetail = nil
         }
     }
 

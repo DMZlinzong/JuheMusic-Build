@@ -22,7 +22,7 @@ struct SearchGroupState {
 final class HomeViewModel: ObservableObject {
 
 
-    static let searchSourceOrder: [MusicSource] = [.netease, .qq, .kugou, .qishui] // v140 四列
+    static let searchSourceOrder: [MusicSource] = [.netease, .qq, .kugou, .qishui, .kugouLite, .migu] // v147 六列
 
     @Published var keyword = ""
     @Published var searchGroups: [MusicSource: SearchGroupState] = [:]

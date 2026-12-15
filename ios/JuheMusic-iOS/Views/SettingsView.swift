@@ -18,6 +18,14 @@ struct SettingsView: View {
     @State private var sodaLikedProbeText = ""
     @State private var sodaLoginProbeText = ""
     @State private var sodaExpired = false
+    @State private var kglAuthProbeText = ""
+    @State private var kglLikedProbeText = ""
+    @State private var kglLoginProbeText = ""
+    @State private var kglExpired = false
+    @State private var mgAuthProbeText = ""
+    @State private var mgLikedProbeText = ""
+    @State private var mgLoginProbeText = ""
+    @State private var mgExpired = false
     @State private var cacheCleared = false
     /// v133：退出确认——全仓清会话只有「退出」按钮
     /// 一处且无确认、紧挨「重新登录」，21:23 用户
@@ -105,6 +113,28 @@ struct SettingsView: View {
                                     .foregroundStyle(sodaExpired
                                         ? .red : .accentColor)
                                 }
+                                if source == .kugouLite {
+                                    Button(kglExpired
+                                        ? "已过期，点此登录"
+                                        : "重新登录") {
+                                        loginSource = .kugouLite
+                                        showLoginSheet = true
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .foregroundStyle(kglExpired
+                                        ? .red : .accentColor)
+                                }
+                                if source == .migu {
+                                    Button(mgExpired
+                                        ? "已过期，点此登录"
+                                        : "重新登录") {
+                                        loginSource = .migu
+                                        showLoginSheet = true
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .foregroundStyle(mgExpired
+                                        ? .red : .accentColor)
+                                }
                                 Button("退出") {
                                     pendingLogout = source
                                 }
@@ -152,6 +182,31 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                         Text(sodaLoginProbeText.isEmpty
                             ? "sq-login 暂无记录" : sodaLoginProbeText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        // v147：概念版/咪咕探针各三行。
+                        Text(kglAuthProbeText.isEmpty
+                            ? "kgl-auth 暂无记录" : kglAuthProbeText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(kglLikedProbeText.isEmpty
+                            ? "kgl-liked 暂无记录" : kglLikedProbeText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(kglLoginProbeText.isEmpty
+                            ? "kgl-login 暂无记录" : kglLoginProbeText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(mgAuthProbeText.isEmpty
+                            ? "mg-auth 暂无记录" : mgAuthProbeText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(mgLikedProbeText.isEmpty
+                            ? "mg-liked 暂无记录" : mgLikedProbeText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(mgLoginProbeText.isEmpty
+                            ? "mg-login 暂无记录" : mgLoginProbeText)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .themedRowBackground()
@@ -250,6 +305,14 @@ struct SettingsView: View {
                             SodaClient.shared.clearExpiredFlag()
                             sodaExpired = false
                         }
+                        if source == .kugouLite {
+                            KugouLiteClient.shared.clearExpiredFlag()
+                            kglExpired = false
+                        }
+                        if source == .migu {
+                            MiguClient.shared.clearExpiredFlag()
+                            mgExpired = false
+                        }
                         sessionStore.clear(source)
                     }
                     pendingLogout = nil
@@ -285,6 +348,14 @@ struct SettingsView: View {
         sodaLikedProbeText = SodaClient.shared.lastLikedProbe
         sodaLoginProbeText = SodaClient.shared.lastLoginProbe
         sodaExpired = SodaClient.shared.expiredFlag
+        kglAuthProbeText = KugouLiteClient.shared.lastAuthProbe
+        kglLikedProbeText = KugouLiteClient.shared.lastLikedProbe
+        kglLoginProbeText = KugouLiteClient.shared.lastLoginProbe
+        kglExpired = KugouLiteClient.shared.expiredFlag
+        mgAuthProbeText = MiguClient.shared.lastAuthProbe
+        mgLikedProbeText = MiguClient.shared.lastLikedProbe
+        mgLoginProbeText = MiguClient.shared.lastLoginProbe
+        mgExpired = MiguClient.shared.expiredFlag
     }
 
     private func updateCacheSize() {
