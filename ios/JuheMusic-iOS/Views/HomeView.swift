@@ -185,13 +185,15 @@ struct HomeView: View {
             }
             // v137：自定义背景（与推荐浮窗同图同效果）。
             .background { CustomBackgroundView() }
-            // v144（用户 12-16 00:36 要求）：首页右下悬浮「定位」
-            // 胶囊——旧定位钮在列表工具行，滚深了够不着；悬浮钮
-            // 深滚也常驻可点。只在非搜索态且全部喜欢有歌时出现。
-            .overlay(alignment: .bottomTrailing) {
+            // v144（用户 12-16 00:36 要求、00:38 定版）：定位钮
+            // 做首页浮窗——悬浮在底部播放卡片上方、靠左。overlay
+            // 挂在首页内容层，根层迷你播放卡在其正下方，故胶囊
+            // 贴卡上方；不进滚动内容，滑动时常驻不折叠不消失。
+            // 只在非搜索态且全部喜欢有歌时出现。
+            .overlay(alignment: .bottomLeading) {
                 if viewModel.keyword.trimmingCharacters(in: .whitespaces).isEmpty,
                    !allFavoriteSongs.isEmpty {
-                    VStack(alignment: .trailing, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 8) {
                         if let favoriteLocateHint {
                             Text(favoriteLocateHint)
                                 .font(.caption)
@@ -216,8 +218,8 @@ struct HomeView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("定位正在播放")
                     }
-                    .padding(.trailing, 16)
-                    .padding(.bottom, 16)
+                    .padding(.leading, 16)
+                    .padding(.bottom, 12)
                 }
             }
         }
@@ -479,7 +481,7 @@ struct HomeView: View {
                 // v65（任务二）：过滤激活时英雄区计数与下方
                 // 列表同吃过滤后的列表（本地过滤、无网络）。
                 let visibleFavorites = filteredFavorites(favorites)
-                favoritesHero(songs: visibleFavorites, proxy: proxy)
+                favoritesHero(songs: visibleFavorites)
                 if favoritesFilterActive {
                     favoritesFilterField
                 }
@@ -567,7 +569,7 @@ struct HomeView: View {
 
     /// v90：酷狗二期同步已通，分项补酷狗（网易云 / QQ音乐 /
 
-    private func favoritesHero(songs: [Song], proxy: ScrollViewProxy) -> some View {
+    private func favoritesHero(songs: [Song]) -> some View {
         let neteaseCount = songs.filter { $0.source == .netease }.count
         let qqCount = songs.filter { $0.source == .qq }.count
         let kugouCount = songs.filter { $0.source == .kugou }.count
@@ -587,8 +589,6 @@ struct HomeView: View {
             Text("网易云：\(neteaseCount) 首 · QQ音乐：\(qqCount) 首 · 酷狗：\(kugouCount) 首 · 汽水：\(qishuiCount) 首")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            // v144：动作行加定位钮后四钮，窄屏横向滚动不裁切。
-            ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
                 Button {
                     Task { await playback.playQueue(songs, startingAt: 0) }
@@ -621,16 +621,6 @@ struct HomeView: View {
                 }
                 .buttonStyle(.bordered)
 
-                // v144：英雄区定位钮（与右下悬浮钮同逻辑），
-                // 在全部喜欢全量列表里定位当前播放。
-                Button {
-                    locateCurrentFavorite(songs: allFavoriteSongs, proxy: proxy)
-                } label: {
-                    Label("定位正在播放", systemImage: "scope")
-                }
-                .buttonStyle(.bordered)
-            }
-            .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.top, 4)
         }
@@ -744,24 +734,9 @@ struct HomeView: View {
         section: RecommendationSection, songs: [Song], proxy: ScrollViewProxy
     ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            // v32：工具行只剩「定位正在播放」+ 未找到提示（标题与
-            // 「全部 >」已随全量内联一并删除，见上方注释）。
-            HStack(spacing: 10) {
-                Button {
-                    locateCurrentFavorite(songs: allFavoriteSongs, proxy: proxy)
-                } label: {
-                    Label("定位正在播放", systemImage: "scope")
-                        .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .disabled(songs.isEmpty)
-                if let favoriteLocateHint {
-                    Text(favoriteLocateHint)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-                Spacer()
-            }
+            // v144（用户 00:38 定版）：工具行定位钮撤销——定位
+            // 只留播放卡上方靠左的首页浮窗胶囊，不随滑动折叠；
+            // 未找到提示同样只在浮窗气泡显示。
             ForEach(section.items.filter { $0.isPlaceholder }) { item in
                 Text(item.title)
                     .font(.subheadline)
