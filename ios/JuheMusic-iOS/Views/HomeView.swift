@@ -207,13 +207,34 @@ struct HomeView: View {
                                 songs: allFavoriteSongs, proxy: proxy
                             )
                         } label: {
-                            Label("定位正在播放", systemImage: "scope")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 12)
-                                .background(Color.accentColor, in: Capsule())
-                                .shadow(radius: 6, y: 2)
+                            // v146（用户 12-16 01:09 定版）：液态玻璃
+                            // 全透明、只留图标不要字——去蓝色实底，
+                            // 透明玻璃圆形小钮 + 细高光描边，图标
+                            // 随背景明暗变色。
+                            Image(systemName: "scope")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 48, height: 48)
+                                .liquidGlassClear(in: Circle())
+                                .overlay {
+                                    Circle()
+                                        .strokeBorder(
+                                            LinearGradient(
+                                                colors: [
+                                                    .white.opacity(0.55),
+                                                    .white.opacity(0.12)
+                                                ],
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            ),
+                                            lineWidth: 0.8
+                                        )
+                                }
+                                .shadow(
+                                    color: .black.opacity(0.18),
+                                    radius: 6, y: 2
+                                )
+                                .adaptiveBackgroundText()
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("定位正在播放")

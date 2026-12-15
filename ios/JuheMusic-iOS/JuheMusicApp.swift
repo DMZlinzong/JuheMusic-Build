@@ -3,7 +3,7 @@ import SwiftUI
 /// iOS 版标签唯一来源（设置页版本号行与 launch
 /// 探针共读，防 v133 写死 launch v133 漂移）。
 enum AppVersion {
-    static let label = "v145"
+    static let label = "v146"
 }
 
 /// App 入口。
@@ -217,6 +217,18 @@ extension View {
             self.glassEffect(.regular, in: shape)
         } else {
             self.background(.ultraThinMaterial)
+        }
+    }
+
+    /// v146：液态玻璃全透明版（定位浮窗小钮）。iOS 26+ 用
+    /// .clear 玻璃，低版本（含 iOS 16）回退 ultraThinMaterial
+    /// 并按形状裁切，不崩。
+    @ViewBuilder
+    func liquidGlassClear<S: Shape>(in shape: S) -> some View {
+        if #available(iOS 26, *) {
+            self.glassEffect(.clear, in: shape)
+        } else {
+            self.background(.ultraThinMaterial, in: shape)
         }
     }
 }
