@@ -732,14 +732,24 @@ struct HomeView: View {
                 .buttonStyle(.bordered)
 
                 // v147：第三方平台分类按钮（概念版+咪咕）。
-                Button {
-                    favoritesThirdPartyOnly.toggle()
-                } label: {
-                    Label("第三方平台", systemImage: "square.grid.2x2")
+                // 两种 buttonStyle 是不同类型，三元表达式推不出
+                // 共同类型（v148 构建报 ButtonStyle 无此成员），
+                // 必须分支分别套样式。
+                if favoritesThirdPartyOnly {
+                    Button {
+                        favoritesThirdPartyOnly.toggle()
+                    } label: {
+                        Label("第三方平台", systemImage: "square.grid.2x2")
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else {
+                    Button {
+                        favoritesThirdPartyOnly.toggle()
+                    } label: {
+                        Label("第三方平台", systemImage: "square.grid.2x2")
+                    }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(
-                    favoritesThirdPartyOnly
-                        ? .borderedProminent : .bordered)
 
             }
             .padding(.top, 4)
