@@ -64,6 +64,8 @@ struct MusicSession: Codable, Equatable {
             return ""
         case .kugou:
             return ""
+        case .qishui:
+            return ""
         }
     }
 }
@@ -112,24 +114,9 @@ final class SessionStore: ObservableObject {
             }
         }
         serverAccount = loadServerAccountFromKeychain()
-        removeRetiredAccountData()
-    }
-
-    private func removeRetiredAccountData() {
-        for (itemService, account) in [(service, "qishui"),
-                                       ("com.example.juhemusic.ios.qishui-passport", "qishuiPassportCookie")] {
-            let query: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: itemService,
-                kSecAttrAccount as String: account,
-            ]
-            SecItemDelete(query as CFDictionary)
-        }
-        let defaults = UserDefaults.standard
-        for key in defaults.dictionaryRepresentation().keys
-            where key.hasPrefix("qishui.") || key.hasPrefix("juhe.qishui.") {
-            defaults.removeObject(forKey: key)
-        }
+        // v140：汽水已加回（用户定版），旧「退役清理」
+        // （删 qishui 会话/偏好）整段撤销——留着会在
+        // 每次冷启动删掉新汽水登录态。
     }
 
     // MARK: - 服务器账号会话（v26）

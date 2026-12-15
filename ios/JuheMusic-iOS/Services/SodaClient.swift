@@ -1,0 +1,2112 @@
+import CommonCrypto
+import CryptoKit
+import Foundation
+
+/// v140：汽水音乐客户端（第四平台，用户 2026-12-15
+/// 22:49 定版「ios 版本也按照安卓版本加上汽水音乐」）。
+///
+/// 协议出处：安卓 bridge.soda 同口径独立实现，协议事实
+/// 借鉴开源 xTreeRoot/mygo-music-soda（MIT，汽水 App
+/// 扫专用码登录、收藏写路、/luna/track 取流）、
+/// guowenye/qishui-api（MIT）与 guohuiyuan/music-lib
+/// （AGPL，只看协议事实不抄代码）；清单见安卓
+/// SODA-PROTOCOL.md。只取协议事实、Swift 独立实现。
+///
+/// 路线：扫码登录走隐藏 WKWebView 官方 SDK 页（见
+/// SodaLoginView，轮询 3 秒、限流 code=7 退避
+/// 15→60 秒不重取码——安卓真机教训），业务接口纯
+/// HTTP（api.qishui.com PC 口径 + beta-luna 公开路
+/// 兜底）。会话 = Cookie 串存 Keychain（MusicSession
+/// .credential），剔除 passport_csrf_*；业务码
+/// 1000016 标过期（设置页红字重登），无续期接口。
+/// 所有 ID 按 String（>2^53，JSON 解析前大整数加引号
+/// 防精度丢失）。探针 sq- 前缀、默认隐藏点版本号唤
+/// 出，只记事件/码/首数，绝不记 cookie/token 值。
+final class SodaClient {
+    static let shared = SodaClient()
+
+    struct SodaFailure: LocalizedError {
+        var code: Int
+        var message: String
+        var errorDescription: String? { message }
+    }
+
+    private static let apiBase = "https://api.qishui.com"
+    private static let betaBase = "https://beta-luna.douyin.com"
+    private static let uaPC = "LunaPC/3.7.0(452316191)"
+    private static let uaPCOld = "LunaPC/3.0.0(290101097)"
+    private static let uaBrowser =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        + "AppleWebKit/537.36 (KHTML, like Gecko) "
+        + "Chrome/120.0.0.0 Safari/537.36"
+    private static let uaAndroid = "Luna/19.1.0 Android"
+    private static let sessionCookieNames: Set<String> = [
+        "sessionid", "sessionid_ss", "sid_guard", "sid_tt",
+    ]
+
+    private let defaults = UserDefaults.standard
+    private let lock = NSLock()
+    private var lyricCache: [String: String] = [:]
+    private var lyricMissAt: [String: Date] = [:]
+    private var fingerprintCache: (value: String, at: Date)?
+
+    private init() {}
+
+    // MARK: - 探针（sq- 前缀，落盘，默认隐藏）
+
+    private(set) var lastAuthProbe: String {
+        get { defaults.string(forKey: "juhe.sq.probe.auth") ?? "" }
+        set { defaults.set(newValue, forKey: "juhe.sq.probe.auth") }
+    }
+    private(set) var lastLikedProbe: String {
+        get { defaults.string(forKey: "juhe.sq.probe.liked") ?? "" }
+        set { defaults.set(newValue, forKey: "juhe.sq.probe.liked") }
+    }
+    private(set) var lastLoginProbe: String {
+        get { defaults.string(forKey: "juhe.sq.probe.login") ?? "" }
+        set { defaults.set(newValue, forKey: "juhe.sq.probe.login") }
+    }
+
+    private func stamp(_ prefix: String, _ event: String) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        return "\(prefix) \(formatter.string(from: Date())) \(event)"
+    }
+
+    /// sq-auth 事件链（同 kg-auth 口径：链长上限、超长
+    /// 丢最旧段，最新段永不丢）。
+    func noteAuthProbe(_ event: String) {
+        let segment = stamp("sq-auth", event)
+        var merged = lastAuthProbe.isEmpty
+            ? segment : lastAuthProbe + " → " + segment
+        while merged.count > 480 {
+            var segments = merged.components(separatedBy: " → ")
+            guard segments.count > 1 else { break }
+            segments.removeFirst()
+            merged = segments.joined(separator: " → ")
+        }
+        lastAuthProbe = merged
+    }
+
+    func noteLikedProbe(_ event: String) {
+        lastLikedProbe = stamp("sq-liked", event)
+    }
+
+    func noteLoginProbe(_ event: String) {
+        let segment = stamp("sq-login", event)
+        var merged = lastLoginProbe.isEmpty
+            ? segment : lastLoginProbe + " → " + segment
+        while merged.count > 480 {
+            var segments = merged.components(separatedBy: " → ")
+            guard segments.count > 1 else { break }
+            segments.removeFirst()
+            merged = segments.joined(separator: " → ")
+        }
+        lastLoginProbe = merged
+    }
+
+    /// 同步槽跳过/入口探针（保证同步跑过设置页必有内容）。
+    func noteSyncSlotProbe(_ event: String) {
+        noteLikedProbe(event)
+        noteAuthProbe(event)
+    }
+
+    // MARK: - 过期标记
+
+    private(set) var expiredFlag: Bool {
+        get { defaults.bool(forKey: "juhe.sq.expired") }
+        set { defaults.set(newValue, forKey: "juhe.sq.expired") }
+    }
+
+    private func markExpired() {
+        expiredFlag = true
+        noteAuthProbe("session expired code=1000016")
+    }
+
+    func clearExpiredFlag() { expiredFlag = false }
+
+    // MARK: - 设备注册（匿名，持久化复用）
+
+    private(set) var deviceID: String {
+        get { defaults.string(forKey: "juhe.sq.deviceId") ?? "" }
+        set { defaults.set(newValue, forKey: "juhe.sq.deviceId") }
+    }
+    private(set) var installID: String {
+        get { defaults.string(forKey: "juhe.sq.installId") ?? "" }
+        set { defaults.set(newValue, forKey: "juhe.sq.installId") }
+    }
+
+    /// device/install 缺一即注册一次并持久化；注册失败
+    /// 返回 false（登录页中止出码、业务路照常发请求，
+    /// pcQuery 带空 device——安卓同口径）。
+    @discardableResult
+    func ensureDevice() async -> Bool {
+        if !deviceID.isEmpty, !installID.isEmpty { return true }
+        let header: [String: Any] = [
+            "aid": 386088, "channel": "official", "os": "Windows",
+            "os_version": "Windows 10: 10.0", "device_platform": "PC",
+            "app_version": "3.7.0", "device_id": "", "install_id": "",
+            "sdk_version": "1.0", "sdk_version_code": 1,
+            "mc": "00:00:00:00:00:00", "package": "com.soda.music",
+            "language": "zh-CN", "device_model": "no detected",
+            "time_zone": "Asia/Shanghai", "tz_name": "Asia/Shanghai",
+            "tz_offset": 0, "resolution": "no detected",
+            "app_region": "cn", "app_language": "zh-CN",
+            "display_name": "汽水音乐",
+            "pc_uuid": UUID().uuidString.lowercased(), "pc_serial": "",
+        ]
+        let body: [String: Any] = [
+            "header": header,
+            "gen_time": Int64(Date().timeIntervalSince1970 * 1000),
+            "magic_tag": "ss_app_log",
+        ]
+        let url = Self.apiBase
+            + "/service/2/desktop/device_register/?aid=386088"
+            + "&channel=official&os=Windows"
+            + "&os_version=" + Self.urlEncode("Windows 10: 10.0")
+            + "&device_platform=PC&app_version=3.7.0"
+        guard let data = try? JSONSerialization.data(
+                withJSONObject: body),
+              let resp = try? await http(
+                method: "POST", url: url,
+                headers: [
+                    "User-Agent": "LunaPC/3.7.0(official)",
+                    "Content-Type": "application/json",
+                ], body: data, cookie: nil),
+              let json = resp.json,
+              let device = json["device_id_str"] as? String,
+              let install = json["install_id_str"] as? String,
+              !device.isEmpty, !install.isEmpty
+        else {
+            noteAuthProbe("device register fail")
+            return false
+        }
+        deviceID = device
+        installID = install
+        noteAuthProbe("device register ok")
+        return true
+    }
+
+    // MARK: - HTTP 基础
+
+    private struct Resp {
+        var http: Int
+        var json: [String: Any]?
+        var setCookies: [String]
+    }
+
+    private lazy var urlSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 30
+        return URLSession(configuration: config)
+    }()
+
+    private func http(
+        method: String, url: String,
+        headers: [String: String], body: Data?,
+        cookie: String?
+    ) async throws -> Resp {
+        guard let endpoint = URL(string: url) else {
+            throw SodaFailure(code: 0, message: "汽水音乐请求地址无效")
+        }
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = method
+        request.httpBody = body
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        if let cookie, !cookie.isEmpty {
+            request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
+        let (data, response) = try await urlSession.data(for: request)
+        let httpResponse = response as? HTTPURLResponse
+        var setCookies: [String] = []
+        if let fields = httpResponse?.allHeaderFields {
+            for (key, value) in fields {
+                if (key as? String)?.lowercased() == "set-cookie",
+                   let text = value as? String {
+                    setCookies.append(text)
+                }
+            }
+        }
+        var json: [String: Any]?
+        if let text = String(data: data, encoding: .utf8),
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let parsed = try? JSONSerialization.jsonObject(
+               with: Data(Self.stringifyBigInts(text).utf8)),
+           let dict = parsed as? [String: Any] {
+            json = dict
+        }
+        // 会话 cookie 轮换合并（剔除 passport_csrf_*）。
+        if !setCookies.isEmpty {
+            mergeSessionCookies(setCookies)
+        }
+        return Resp(
+            http: httpResponse?.statusCode ?? 0,
+            json: json, setCookies: setCookies)
+    }
+
+    /// 16 位以上裸整数加引号防 >2^53 精度丢失（安卓同款）。
+    static func stringifyBigInts(_ json: String) -> String {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"([:\[,][ \t]*)(\d{16,})(?=[ \t]*[,}\]])"#)
+        else { return json }
+        return regex.stringByReplacingMatches(
+            in: json,
+            range: NSRange(json.startIndex..., in: json),
+            withTemplate: "$1\"$2\"")
+    }
+
+    static func urlEncode(_ text: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return text.addingPercentEncoding(
+            withAllowedCharacters: allowed) ?? text
+    }
+
+    private func headers(ua: String) -> [String: String] {
+        ["User-Agent": ua, "Accept": "application/json"]
+    }
+
+    private func pcPostHeaders(body: Data) -> [String: String] {
+        var result = headers(ua: Self.uaPC)
+        result["Content-Type"] = "application/json; charset=utf-8"
+        result["X-SS-STUB"] = Insecure.MD5.hash(data: body)
+            .map { String(format: "%02X", $0) }.joined()
+        result["X-Luna-Background-Type"] = "foreground"
+        result["X-Luna-Is-Background-Req"] = "0"
+        result["X-Luna-Is-Local-User"] = "0"
+        return result
+    }
+
+    /// PC 公共 query 组（3.7.0 版，安卓 pcQuery 同口径）。
+    private func pcQuery() -> String {
+        "aid=386088&app_name=luna_pc&region=cn&geo_region=cn"
+            + "&os_region=cn&sim_region="
+            + "&device_id=" + Self.urlEncode(deviceID)
+            + "&iid=" + Self.urlEncode(installID)
+            + "&fp=" + Self.urlEncode(deviceID)
+            + "&cdid=&version_name=3.7.0&version_code=30070000"
+            + "&channel=official&build_mode=master"
+            + "&network_carrier=&ac=wifi"
+            + "&tz_name=Asia%2FShanghai&resolution="
+            + "&device_platform=windows&device_type=Windows"
+            + "&os_version=Windows%2010"
+    }
+
+    // MARK: - 业务码判定
+
+    private func businessCode(_ json: [String: Any]?) -> Int {
+        guard let json else { return -1 }
+        if let code = Self.intValue(json["status_code"]) { return code }
+        if let info = json["status_info"] as? [String: Any] {
+            if let code = Self.intValue(info["status_code"]) {
+                return code
+            }
+            if let code = Self.intValue(info["code"]) { return code }
+        }
+        if let code = Self.intValue(json["error_code"]) { return code }
+        if let data = json["data"] as? [String: Any],
+           let code = Self.intValue(data["error_code"]) {
+            return code
+        }
+        return 0
+    }
+
+    private func businessMessage(_ json: [String: Any]) -> String {
+        if let info = json["status_info"] as? [String: Any] {
+            for key in ["status_msg", "message"] {
+                if let text = info[key] as? String, !text.isEmpty {
+                    return text
+                }
+            }
+        }
+        if let text = json["message"] as? String, text != "success" {
+            return text
+        }
+        return ""
+    }
+
+    /// 校验业务成功；1000016 标过期、2046/7 专用文案。
+    private func requireOk(_ resp: Resp, _ what: String) throws
+        -> [String: Any] {
+        guard let json = resp.json else {
+            throw SodaFailure(
+                code: 0,
+                message: "汽水音乐\(what)失败：服务器无响应"
+                    + (resp.http > 0 ? "（HTTP \(resp.http)）" : ""))
+        }
+        let code = businessCode(json)
+        if code == 0 { return json }
+        if code == 1000016 {
+            markExpired()
+            throw SodaFailure(
+                code: code, message: "汽水音乐登录已过期，请重新登录")
+        }
+        if code == 2046 {
+            throw SodaFailure(
+                code: code,
+                message: "汽水音乐需要额外安全验证，请先在汽水音乐 "
+                    + "App 内完成验证后重试")
+        }
+        if code == 7 {
+            throw SodaFailure(
+                code: code, message: "汽水音乐请求太频繁，请稍后再试")
+        }
+        let message = businessMessage(json)
+        throw SodaFailure(
+            code: code,
+            message: "汽水音乐\(what)失败"
+                + (message.isEmpty ? "" : "：\(message)")
+                + "（错误码 \(code)）")
+    }
+
+    // MARK: - Cookie 工具
+
+    static func parseCookieString(_ text: String) -> [String: String] {
+        var jar: [String: String] = [:]
+        for pair in text.split(separator: ";") {
+            let trimmed = pair.trimmingCharacters(in: .whitespaces)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let name = String(trimmed[..<eq])
+                .trimmingCharacters(in: .whitespaces)
+            let value = String(trimmed[trimmed.index(after: eq)...])
+            if !name.isEmpty { jar[name] = value }
+        }
+        return jar
+    }
+
+    static func joinCookies(_ jar: [String: String]) -> String {
+        jar.keys.sorted().map { "\($0)=\(jar[$0] ?? "")" }
+            .joined(separator: "; ")
+    }
+
+    static func hasSessionCookie(_ jar: [String: String]) -> Bool {
+        sessionCookieNames.contains { !(jar[$0] ?? "").isEmpty }
+    }
+
+    /// 落盘口径：剔除 passport_csrf_*。
+    static func libraryCookie(_ raw: String) -> String {
+        var jar = parseCookieString(raw)
+        jar = jar.filter { !$0.key.hasPrefix("passport_csrf_") }
+        return joinCookies(jar)
+    }
+
+    /// 业务响应 Set-Cookie 合并进存量会话（轮换）；
+    /// 结果无会话键则不落盘。
+    private func mergeSessionCookies(_ setCookies: [String]) {
+        guard let session = SessionStore.shared.session(for: .qishui),
+              let credential = session.credential, !credential.isEmpty
+        else { return }
+        var jar = Self.parseCookieString(credential)
+        var changed = false
+        for header in setCookies {
+            // Set-Cookie 可能被合并成逗号分隔多条；逐段取
+            // 首个 name=value（expires 含逗号，宽容解析）。
+            for segment in header.split(separator: ",") {
+                let first = segment.split(separator: ";").first
+                    .map(String.init) ?? ""
+                let pair = Self.parseCookieString(first)
+                for (name, value) in pair {
+                    if name.hasPrefix("passport_csrf_") { continue }
+                    if value.isEmpty {
+                        if jar[name] != nil {
+                            jar[name] = nil
+                            changed = true
+                        }
+                    } else if jar[name] != value {
+                        jar[name] = value
+                        changed = true
+                    }
+                }
+            }
+        }
+        guard changed, Self.hasSessionCookie(jar) else { return }
+        var updated = session
+        updated.credential = Self.joinCookies(jar)
+        SessionStore.shared.save(updated)
+        noteAuthProbe("cookie rotated")
+    }
+
+    private func cookie(of session: MusicSession?) -> String? {
+        guard let credential = session?.credential,
+              !credential.isEmpty else { return nil }
+        return credential
+    }
+
+    private func requireCookie(
+        _ session: MusicSession?, _ what: String
+    ) throws -> String {
+        guard let cookie = cookie(of: session) else {
+            throw SodaFailure(
+                code: 1000016,
+                message: "未登录汽水音乐，请先在设置页登录")
+        }
+        if expiredFlag {
+            throw SodaFailure(
+                code: 1000016,
+                message: "汽水音乐登录已过期，请重新登录")
+        }
+        _ = what
+        return cookie
+    }
+
+    // MARK: - JSON 小工具
+
+    static func intValue(_ raw: Any?) -> Int? {
+        if let number = raw as? NSNumber { return number.intValue }
+        if let text = raw as? String { return Int(text) }
+        return nil
+    }
+
+    static func int64Value(_ raw: Any?) -> Int64 {
+        if let number = raw as? NSNumber { return number.int64Value }
+        if let text = raw as? String { return Int64(text) ?? 0 }
+        return 0
+    }
+
+    static func doubleValue(_ raw: Any?) -> Double {
+        if let number = raw as? NSNumber { return number.doubleValue }
+        if let text = raw as? String { return Double(text) ?? 0 }
+        return 0
+    }
+
+    static func idString(_ dict: [String: Any]?, _ key: String) -> String {
+        guard let raw = dict?[key], !(raw is NSNull) else { return "" }
+        var text = (raw as? String)
+            ?? (raw as? NSNumber)?.stringValue ?? "\(raw)"
+        text = text.trimmingCharacters(in: .whitespaces)
+        if text.hasSuffix(".0") { text = String(text.dropLast(2)) }
+        return text == "null" ? "" : text
+    }
+
+    static func firstNonEmpty(_ values: String?...) -> String {
+        for value in values {
+            if let value, !value.isEmpty { return value }
+        }
+        return ""
+    }
+
+    // MARK: - 账号 / 歌单 / 收藏
+
+    struct Me {
+        var userID: String
+        var nickname: String
+    }
+
+    func fetchMe(cookie: String) async throws -> Me {
+        let resp = try await http(
+            method: "GET",
+            url: Self.apiBase + "/luna/pc/me?aid=386088",
+            headers: headers(ua: Self.uaPCOld), body: nil,
+            cookie: cookie)
+        let json = try requireOk(resp, "账号校验")
+        let info = (json["my_info"] as? [String: Any])
+            ?? (json["user"] as? [String: Any]) ?? json
+        let me = Me(
+            userID: Self.idString(info, "id"),
+            nickname: Self.firstNonEmpty(
+                info["nickname"] as? String,
+                info["public_name"] as? String))
+        guard !me.userID.isEmpty else {
+            throw SodaFailure(
+                code: 0, message: "汽水音乐账号校验失败：未拿到账号信息")
+        }
+        return me
+    }
+
+    /// 扫码收割落盘：剔除 csrf → /luna/pc/me 校验 →
+    /// 存会话（校验通过才落盘，安卓同口径）。
+    func acceptLoginCookies(_ rawCookie: String) async -> Bool {
+        let cookie = Self.libraryCookie(rawCookie)
+        guard Self.hasSessionCookie(Self.parseCookieString(cookie))
+        else {
+            noteLoginProbe("no session cookie")
+            return false
+        }
+        do {
+            let me = try await fetchMe(cookie: cookie)
+            var session = MusicSession(
+                source: .qishui, accountID: me.userID, server: nil,
+                provider: "sodaqr", revision: 0,
+                credential: cookie, expiresAt: nil,
+                displayName: me.nickname.isEmpty ? nil : me.nickname)
+            session.displayName = me.nickname.isEmpty
+                ? nil : me.nickname
+            SessionStore.shared.save(session)
+            clearExpiredFlag()
+            noteLoginProbe("login ok")
+            noteAuthProbe("login ok")
+            return true
+        } catch {
+            let code = (error as? SodaFailure)?.code ?? 0
+            noteLoginProbe("me verify fail code=\(code)")
+            return false
+        }
+    }
+
+    private func fetchMyPlaylistsRaw(cookie: String) async throws
+        -> [[String: Any]] {
+        var all: [[String: Any]] = []
+        var cursor = "0"
+        for _ in 0..<50 {
+            let url = Self.apiBase
+                + "/luna/pc/me/playlist?aid=386088"
+                + "&version_code=30020100&count=50&cursor="
+                + Self.urlEncode(cursor)
+            let resp = try await http(
+                method: "GET", url: url,
+                headers: headers(ua: Self.uaPCOld), body: nil,
+                cookie: cookie)
+            let json = try requireOk(resp, "歌单同步")
+            if let arr = json["playlists"] as? [[String: Any]] {
+                all += arr
+            }
+            let hasMore = (json["has_more"] as? Bool)
+                ?? (Self.intValue(json["has_more"]) == 1)
+            let next = Self.idString(json, "next_cursor")
+            if !hasMore || next.isEmpty || next == "0"
+                || next == cursor { break }
+            cursor = next
+        }
+        return all
+    }
+
+    /// 「我喜欢」定位：type==1 且 owner 是本人优先，
+    /// 退回第一个 type==1；没有明确报错不假装空。
+    private func findLikedPlaylist(
+        _ playlists: [[String: Any]], userID: String
+    ) -> [String: Any]? {
+        var fallback: [String: Any]?
+        for item in playlists
+        where Self.intValue(item["type"]) == 1 {
+            let owner = item["owner"] as? [String: Any]
+            if Self.idString(owner, "id") == userID {
+                return item
+            }
+            if fallback == nil { fallback = item }
+        }
+        return fallback
+    }
+
+    /// 收藏全量（全部喜欢汽水列）：定位我喜欢单 →
+    /// 分页拉全。favoriteTime 无真实时间，按列表序
+    /// now-i 秒重打保序（安卓同口径，合并排序用）。
+    func likedSongs(session: MusicSession) async throws
+        -> (songs: [Song], total: Int, claimName: String) {
+        let cookie = try requireCookie(session, "收藏同步")
+        await ensureDevice()
+        do {
+            let playlists = try await fetchMyPlaylistsRaw(
+                cookie: cookie)
+            guard let liked = findLikedPlaylist(
+                    playlists, userID: session.accountID),
+                  !Self.idString(liked, "id").isEmpty
+            else {
+                throw SodaFailure(
+                    code: 0,
+                    message: "汽水音乐未返回我喜欢歌单，收藏同步失败")
+            }
+            let playlistID = Self.idString(liked, "id")
+            defaults.set(playlistID, forKey: "juhe.sq.likedPlaylistId")
+            var songs = try await fetchPlaylistSongs(
+                playlistID: playlistID, cookie: cookie)
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            for index in songs.indices {
+                songs[index].favoriteTime = nowMs - Int64(index) * 1000
+            }
+            let claimName = Self.firstNonEmpty(
+                liked["title"] as? String,
+                liked["public_title"] as? String)
+            noteLikedProbe(
+                "ok count=\(songs.count) claim=\(claimName)")
+            return (songs, songs.count, claimName)
+        } catch {
+            let code = (error as? SodaFailure)?.code ?? 0
+            noteLikedProbe("fail code=\(code)")
+            throw error
+        }
+    }
+
+    /// 指纹（前台快轮询）：我喜欢单自报曲数 + 单 id；
+    /// 失败回 nil 跳过该槽（不误触发）。
+    func likedFingerprint(session: MusicSession) async -> String? {
+        guard let cookie = cookie(of: session), !expiredFlag
+        else { return nil }
+        // v140：30 秒节流——前台快轮询 2 秒一 tick，
+        // 不节流会每 2 秒打一次我的歌单接口（限流
+        // 风险，安卓收藏同步有 60 秒守卫同理）；节流
+        // 期内回上次指纹，变化最迟 30 秒被探到。
+        lock.lock()
+        if let cached = fingerprintCache,
+           Date().timeIntervalSince(cached.at) < 30 {
+            lock.unlock()
+            return cached.value
+        }
+        lock.unlock()
+        guard let playlists = try? await fetchMyPlaylistsRaw(
+                cookie: cookie),
+              let liked = findLikedPlaylist(
+                playlists, userID: session.accountID)
+        else { return nil }
+        var count = Self.intValue(liked["count_tracks"]) ?? -1
+        if count < 0,
+           let resource = liked["resource_cnt"] as? [String: Any] {
+            count = Self.intValue(resource["track_cnt"]) ?? -1
+        }
+        let value = "c\(count)|\(Self.idString(liked, "id"))"
+        lock.lock()
+        fingerprintCache = (value, Date())
+        lock.unlock()
+        return value
+    }
+
+    /// 歌单详情分页拉全：有 cookie 先 PC 私密路，
+    /// 非过期失败兜底公开路（安卓同口径）。
+    func fetchPlaylistSongs(
+        playlistID: String, cookie: String?
+    ) async throws -> [Song] {
+        if let cookie, !cookie.isEmpty {
+            do {
+                return try await fetchPlaylistSongsPC(
+                    playlistID: playlistID, cookie: cookie)
+            } catch let failure as SodaFailure
+            where failure.code != 1000016 {
+                noteAuthProbe(
+                    "playlist pc fail code=\(failure.code) "
+                        + "fallback public")
+            }
+        }
+        return try await fetchPlaylistSongsPublic(
+            playlistID: playlistID, cookie: cookie)
+    }
+
+    private func fetchPlaylistSongsPC(
+        playlistID: String, cookie: String
+    ) async throws -> [Song] {
+        var all: [Song] = []
+        var cursor = "0"
+        for _ in 0..<100 {
+            let url = Self.apiBase
+                + "/luna/pc/playlist/detail?aid=386088&playlist_id="
+                + Self.urlEncode(playlistID)
+                + "&count=100&cursor=" + Self.urlEncode(cursor)
+            let resp = try await http(
+                method: "GET", url: url,
+                headers: headers(ua: Self.uaPCOld), body: nil,
+                cookie: cookie)
+            let json = try requireOk(resp, "歌单详情")
+            all += Self.parseMediaResources(json)
+            let hasMore = (json["has_more"] as? Bool)
+                ?? (Self.intValue(json["has_more"]) == 1)
+            let next = Self.idString(json, "next_cursor")
+            if !hasMore || next.isEmpty || next == "0"
+                || next == cursor { break }
+            cursor = next
+        }
+        return all
+    }
+
+    private func fetchPlaylistSongsPublic(
+        playlistID: String, cookie: String?
+    ) async throws -> [Song] {
+        var all: [Song] = []
+        var cursor: String?
+        for _ in 0..<100 {
+            var body: [String: Any] = [
+                "playlist_id": playlistID, "count": 50,
+            ]
+            if let cursor { body["cursor"] = cursor }
+            let data = try JSONSerialization.data(
+                withJSONObject: body)
+            var requestHeaders = headers(ua: Self.uaAndroid)
+            requestHeaders["Content-Type"] =
+                "application/json; charset=utf-8"
+            let resp = try await http(
+                method: "POST",
+                url: Self.betaBase + "/luna/playlist/detail",
+                headers: requestHeaders, body: data, cookie: cookie)
+            let json = try requireOk(resp, "歌单详情")
+            all += Self.parseMediaResources(json)
+            let hasMore = (json["has_more"] as? Bool)
+                ?? (Self.intValue(json["has_more"]) == 1)
+            let next = Self.idString(json, "next_cursor")
+            if !hasMore || next.isEmpty || next == "0"
+                || next == cursor { break }
+            cursor = next
+        }
+        return all
+    }
+
+    func playlistSongs(
+        playlistID: String, session: MusicSession?
+    ) async throws -> [Song] {
+        await ensureDevice()
+        let songs = try await fetchPlaylistSongs(
+            playlistID: playlistID, cookie: cookie(of: session))
+        noteAuthProbe("playlist ok count=\(songs.count)")
+        return songs
+    }
+
+    // MARK: - 收藏写 + 复查
+
+    /// 真值表（安卓 toggleLiked 同口径）：
+    /// | 写结果 | 复查 | 期望 |
+    /// | 明确失败（业务码≠0） | 不查 | 抛错，可回滚 |
+    /// | 成功 | == desired | 确认成功 |
+    /// | 成功 | ≠ desired / 复查失败 | 抛「未确认」不回滚 |
+    /// 写操作失败不自动重放（防状态翻转两次）。
+    func setCollected(
+        song: Song, collected: Bool, session: MusicSession
+    ) async throws {
+        let cookie = try requireCookie(
+            session, collected ? "收藏" : "取消收藏")
+        await ensureDevice()
+        var body: [String: Any] = [
+            "media": [["id": song.id, "type": "track"]],
+        ]
+        if collected { body["scene"] = "" }
+        let path = collected
+            ? "/luna/pc/me/collection/media"
+            : "/luna/pc/me/collection/media/delete"
+        let data = try JSONSerialization.data(withJSONObject: body)
+        let resp = try await http(
+            method: "POST",
+            url: Self.apiBase + path + "?" + pcQuery(),
+            headers: pcPostHeaders(body: data), body: data,
+            cookie: cookie)
+        _ = try requireOk(resp, collected ? "收藏" : "取消收藏")
+        noteAuthProbe("like write ok desired=\(collected ? 1 : 0)")
+        let present: Bool
+        do {
+            let liked = try await likedSongs(session: session)
+            present = liked.songs.contains { $0.id == song.id }
+        } catch {
+            throw SodaFailure(
+                code: 0,
+                message: "汽水收藏未确认：已提交但复查失败，"
+                    + "稍后自动核对")
+        }
+        guard present == collected else {
+            throw SodaFailure(
+                code: 0,
+                message: "汽水收藏未确认：服务端列表尚未更新，"
+                    + "稍后自动核对")
+        }
+        noteAuthProbe("like confirmed value=\(present ? 1 : 0)")
+    }
+
+    // MARK: - 搜索 / 推荐
+
+    func search(
+        keyword: String, session: MusicSession?
+    ) async throws -> [Song] {
+        try await searchPage(
+            keyword: keyword, cursor: 0, session: session)
+    }
+
+    /// 搜索全量：cursor 数字偏移步进（响应侧游标未
+    /// 实证，空页/短页收口；上限 10 页防失控）。
+    func searchAll(
+        keyword: String, session: MusicSession?
+    ) async throws -> [Song] {
+        var collected: [Song] = []
+        var seen = Set<String>()
+        for page in 0..<10 {
+            let songs = try await searchPage(
+                keyword: keyword, cursor: page * 20,
+                session: session)
+            for song in songs where !seen.contains(song.id) {
+                seen.insert(song.id)
+                collected.append(song)
+            }
+            if songs.count < 20 { break }
+        }
+        return collected
+    }
+
+    private func searchPage(
+        keyword: String, cursor: Int, session: MusicSession?
+    ) async throws -> [Song] {
+        await ensureDevice()
+        let url = Self.apiBase + "/luna/pc/search/track?q="
+            + Self.urlEncode(keyword)
+            + "&cursor=\(cursor)&count=20&search_id="
+            + UUID().uuidString.lowercased()
+            + "&search_method=input&debug_params=&from_search_id="
+            + "&search_scene=&aid=386088&device_platform=web"
+            + "&channel=pc_web"
+        let resp = try await http(
+            method: "GET", url: url,
+            headers: headers(ua: Self.uaBrowser), body: nil,
+            cookie: cookie(of: session))
+        let json = try requireOk(resp, "搜索")
+        var out: [Song] = []
+        var seen = Set<String>()
+        let groups = json["result_groups"] as? [[String: Any]] ?? []
+        for group in groups {
+            for item in group["data"] as? [[String: Any]] ?? [] {
+                guard let track = Self.extractTrack(item),
+                      let song = Self.trackToSong(track),
+                      !seen.contains(song.id) else { continue }
+                seen.insert(song.id)
+                out.append(song)
+            }
+        }
+        noteAuthProbe("search ok count=\(out.count)")
+        return out
+    }
+
+    /// 每日推荐等价路：feed/song-tab（需登录）。
+    func dailySongs(session: MusicSession) async throws -> [Song] {
+        let cookie = try requireCookie(session, "每日推荐")
+        await ensureDevice()
+        let body: [String: Any] = [
+            "played_media": [Any](),
+            "is_first_request": true,
+            "is_did_first_request": false,
+            "feed_counts": ["mix_session_count": 1],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: body)
+        let resp = try await http(
+            method: "POST",
+            url: Self.apiBase + "/luna/pc/feed/song-tab?"
+                + pcQuery(),
+            headers: pcPostHeaders(body: data), body: data,
+            cookie: cookie)
+        let json = try requireOk(resp, "每日推荐")
+        let songs = Self.parseMediaResources(json)
+        noteAuthProbe("daily ok count=\(songs.count)")
+        return songs
+    }
+
+    struct RecommendedPlaylist {
+        var id: String
+        var title: String
+        var subtitle: String?
+    }
+
+    /// 发现页推荐歌单；结果为空才兜底 discover/mix
+    /// 每日频道（首路抛错不兜底，安卓同口径）。
+    func recommendedPlaylists(
+        session: MusicSession?
+    ) async throws -> [RecommendedPlaylist] {
+        await ensureDevice()
+        let cookie = cookie(of: session)
+        let body: [String: Any] = [
+            "first_request": true,
+            "pc_new_discover_request": true,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: body)
+        let resp = try await http(
+            method: "POST",
+            url: Self.apiBase + "/luna/pc/discover?" + pcQuery(),
+            headers: pcPostHeaders(body: data), body: data,
+            cookie: cookie)
+        let json = try requireOk(resp, "推荐歌单")
+        var out = Self.parseDiscoverBlocks(json)
+        if out.isEmpty {
+            let mixBody: [String: Any] = [
+                "block_type": "discover_playlist_mix",
+                "sub_channel_id": 0,
+                "exposure_radio_list": [Any](),
+            ]
+            let mixData = try JSONSerialization.data(
+                withJSONObject: mixBody)
+            let mixResp = try await http(
+                method: "POST",
+                url: Self.apiBase + "/luna/pc/discover/mix?"
+                    + pcQuery(),
+                headers: pcPostHeaders(body: mixData), body: mixData,
+                cookie: cookie)
+            let mixJSON = try requireOk(mixResp, "推荐歌单")
+            out = Self.parseDiscoverInner(
+                mixJSON["inner_block"] as? [[String: Any]])
+        }
+        noteAuthProbe("reco ok count=\(out.count)")
+        return out
+    }
+
+    private static func parseDiscoverBlocks(
+        _ json: [String: Any]
+    ) -> [RecommendedPlaylist] {
+        var out: [RecommendedPlaylist] = []
+        for block in json["blocks"] as? [[String: Any]] ?? []
+        where (block["type"] as? String)
+            == "discover_playlist_mix" {
+            out += parseDiscoverInner(
+                block["inner_block"] as? [[String: Any]])
+        }
+        return out
+    }
+
+    private static func parseDiscoverInner(
+        _ inner: [[String: Any]]?
+    ) -> [RecommendedPlaylist] {
+        var out: [RecommendedPlaylist] = []
+        var seen = Set<String>()
+        for block in inner ?? [] {
+            for resource in block["resources"]
+                as? [[String: Any]] ?? [] {
+                if (resource["type"] as? String) == "radio" {
+                    continue
+                }
+                let entity = resource["entity"] as? [String: Any]
+                var parsed: RecommendedPlaylist?
+                if let playlist = entity?["playlist"]
+                    as? [String: Any] {
+                    let id = idString(playlist, "id")
+                    if !id.isEmpty {
+                        parsed = RecommendedPlaylist(
+                            id: id,
+                            title: firstNonEmpty(
+                                playlist["title"] as? String,
+                                playlist["public_title"] as? String,
+                                playlist["name"] as? String),
+                            subtitle: firstNonEmpty(
+                                playlist["desc"] as? String,
+                                playlist["description"] as? String))
+                    }
+                } else {
+                    let resourceID = firstNonEmpty(
+                        resource["resource_id"] as? String,
+                        idString(resource, "resource_id"))
+                    let style = resource["style"]
+                        as? [String: Any]
+                    if !resourceID.isEmpty, let style {
+                        parsed = RecommendedPlaylist(
+                            id: resourceID,
+                            title: style["title"] as? String ?? "",
+                            subtitle: style["desc"] as? String)
+                    }
+                }
+                guard let parsed, !parsed.id.isEmpty,
+                      !seen.contains(parsed.id) else { continue }
+                seen.insert(parsed.id)
+                out.append(parsed)
+            }
+        }
+        return out
+    }
+
+    // MARK: - 曲目解析
+
+    static func parseMediaResources(
+        _ json: [String: Any]
+    ) -> [Song] {
+        let items = (json["media_resources"] as? [[String: Any]])
+            ?? (json["items"] as? [[String: Any]]) ?? []
+        var out: [Song] = []
+        for item in items {
+            if (item["type"] as? String) == "video" { continue }
+            guard let track = extractTrack(item),
+                  let song = trackToSong(track) else { continue }
+            out.append(song)
+        }
+        return out
+    }
+
+    static func extractTrack(
+        _ item: [String: Any]
+    ) -> [String: Any]? {
+        if let entity = item["entity"] as? [String: Any] {
+            if entity["video"] != nil, entity["track"] == nil,
+               entity["track_wrapper"] == nil {
+                return nil
+            }
+            if let wrapper = entity["track_wrapper"]
+                as? [String: Any],
+               let track = wrapper["track"] as? [String: Any] {
+                return track
+            }
+            if let track = entity["track"] as? [String: Any] {
+                return track
+            }
+        }
+        if let wrapper = item["track_wrapper"] as? [String: Any],
+           let track = wrapper["track"] as? [String: Any] {
+            return track
+        }
+        return item["track"] as? [String: Any]
+    }
+
+    static func trackToSong(_ track: [String: Any]) -> Song? {
+        let id = idString(track, "id")
+        guard !id.isEmpty else { return nil }
+        var artists: [String] = []
+        for artist in track["artists"] as? [[String: Any]] ?? [] {
+            var name = firstNonEmpty(
+                artist["name"] as? String,
+                artist["simple_display_name"] as? String)
+            if name.isEmpty,
+               let info = artist["user_info"] as? [String: Any] {
+                name = info["nickname"] as? String ?? ""
+            }
+            if !name.isEmpty { artists.append(name) }
+        }
+        var albumName: String?
+        var cover = ""
+        if let album = track["album"] as? [String: Any] {
+            albumName = album["name"] as? String
+            cover = imageURL(album["url_cover"])
+            if cover.isEmpty {
+                cover = album["cover_url"] as? String ?? ""
+            }
+        }
+        if cover.isEmpty { cover = imageURL(track["url_cover"]) }
+        let durationMs = normalizeDurationMs(
+            int64Value(track["duration"] ?? track["duration_ms"]))
+        return Song(
+            id: id,
+            title: track["name"] as? String ?? "",
+            artist: artists.joined(separator: " / "),
+            album: albumName,
+            source: .qishui,
+            duration: TimeInterval(durationMs) / 1000,
+            coverURL: Song.normalizedCoverURL(
+                cover.isEmpty ? nil : cover))
+    }
+
+    /// 图片对象拼 URL（只认 https urls，缺 uri 拼接、
+    /// 缺 ~ 加模板后缀）；纯字符串直接用。
+    static func imageURL(_ raw: Any?) -> String {
+        if let text = raw as? String { return text }
+        guard let image = raw as? [String: Any] else { return "" }
+        let uri = image["uri"] as? String ?? ""
+        let template = image["template_prefix"] as? String ?? ""
+        let urls = image["urls"] as? [String] ?? []
+        for var url in urls where url.hasPrefix("https://") {
+            if !uri.isEmpty, !url.contains(uri) {
+                url = url.hasSuffix("/") ? url + uri
+                    : url + "/" + uri
+            }
+            if !template.isEmpty, !url.contains("~") {
+                url += "~" + template + "-resize:240:240.png"
+            }
+            return url
+        }
+        return urls.first ?? ""
+    }
+
+    static func normalizeDurationMs(_ value: Int64) -> Int64 {
+        if value <= 0 { return 0 }
+        if value < 10000 { return value * 1000 }
+        return value
+    }
+
+    // MARK: - 取流 / 解密播放 / 歌词
+
+    private struct StreamInfo {
+        var url = ""
+        var backupURL = ""
+        var spade = ""
+        var encrypted = false
+        var quality = ""
+        var format = ""
+        var bitrate: Int64 = 0
+        var size: Int64 = 0
+        var durationMs: Int64 = 0
+    }
+
+    private struct TrackPlayback {
+        var trackDurationMs: Int64 = 0
+        var streamDurationMs: Int64 = 0
+        var lyricContent: String?
+        var streams: [StreamInfo] = []
+    }
+
+    /// 取流：有 cookie 先 /luna/track，业务失败且非
+    /// 过期/验证时兜底 seo_track；无 cookie 直走 seo。
+    private func fetchPlayback(
+        trackID: String, cookie: String?
+    ) async throws -> TrackPlayback {
+        if let cookie, !cookie.isEmpty {
+            do {
+                let resp = try await http(
+                    method: "GET",
+                    url: Self.apiBase + "/luna/track?aid=386088"
+                        + "&track_id=" + Self.urlEncode(trackID)
+                        + "&media_type=track&device_platform=web",
+                    headers: headers(ua: Self.uaPCOld), body: nil,
+                    cookie: cookie)
+                let json = try requireOk(resp, "取流")
+                return try await parsePlayback(
+                    json, cookie: cookie)
+            } catch let failure as SodaFailure
+            where failure.code != 1000016
+                && failure.code != 2046 {
+                noteAuthProbe(
+                    "source luna/track fail code=\(failure.code) "
+                        + "fallback seo")
+            }
+        }
+        let resp = try await http(
+            method: "GET",
+            url: Self.betaBase + "/luna/h5/seo_track?track_id="
+                + Self.urlEncode(trackID)
+                + "&device_platform=web",
+            headers: headers(ua: Self.uaBrowser), body: nil,
+            cookie: cookie)
+        let json = try requireOk(resp, "取流")
+        return try await parsePlayback(json, cookie: cookie)
+    }
+
+    private func parsePlayback(
+        _ json: [String: Any], cookie: String?
+    ) async throws -> TrackPlayback {
+        var playback = TrackPlayback()
+        let seo = json["seo_track"] as? [String: Any]
+        let track = (json["track"] as? [String: Any])
+            ?? (seo?["track"] as? [String: Any])
+            ?? (json["track_info"] as? [String: Any])
+        if let track {
+            playback.trackDurationMs = Self.normalizeDurationMs(
+                Self.int64Value(
+                    track["duration"] ?? track["duration_ms"]))
+            if let audioInfo = track["audio_info"]
+                as? [String: Any] {
+                Self.parsePlayInfoList(
+                    audioInfo["play_info_list"]
+                        as? [[String: Any]],
+                    into: &playback)
+            }
+        }
+        let lyric = (json["lyric"] as? [String: Any])
+            ?? (seo?["lyric"] as? [String: Any])
+        playback.lyricContent = lyric?["content"] as? String
+        if let player = json["track_player"] as? [String: Any] {
+            Self.parseVideoModel(
+                player["video_model"], into: &playback)
+            if playback.streams.isEmpty,
+               let infoURL = player["url_player_info"] as? String,
+               !infoURL.isEmpty {
+                try await fetchPlayerInfo(
+                    infoURL: infoURL, cookie: cookie,
+                    into: &playback)
+            }
+        }
+        return playback
+    }
+
+    private static func parseVideoModel(
+        _ raw: Any?, into playback: inout TrackPlayback
+    ) {
+        var current = raw
+        for _ in 0..<3 {
+            guard let text = current as? String else { break }
+            let trimmed = text.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return }
+            guard let parsed = try? JSONSerialization.jsonObject(
+                    with: Data(stringifyBigInts(trimmed).utf8))
+            else { return }
+            current = parsed
+        }
+        guard let model = current as? [String: Any] else { return }
+        let videoDuration = doubleValue(model["video_duration"])
+        if videoDuration > 0 {
+            playback.streamDurationMs = Int64(videoDuration * 1000)
+        }
+        if let list = model["video_list"] as? [[String: Any]] {
+            for item in list { parseStreamItem(item, into: &playback) }
+        } else if let map = model["video_list"]
+            as? [String: Any] {
+            for key in map.keys.sorted() {
+                if let item = map[key] as? [String: Any] {
+                    parseStreamItem(item, into: &playback)
+                }
+            }
+        }
+    }
+
+    private static func parseStreamItem(
+        _ item: [String: Any], into playback: inout TrackPlayback
+    ) {
+        var stream = StreamInfo()
+        stream.url = firstNonEmpty(
+            item["main_url"] as? String,
+            item["main_play_url"] as? String,
+            item["MainPlayUrl"] as? String,
+            item["play_url"] as? String)
+        stream.backupURL = firstNonEmpty(
+            item["backup_url"] as? String,
+            item["backup_play_url"] as? String,
+            item["BackupPlayUrl"] as? String,
+            item["backup_url_1"] as? String)
+        if let meta = item["video_meta"] as? [String: Any] {
+            stream.quality = meta["quality"] as? String ?? ""
+            stream.format = firstNonEmpty(
+                meta["vtype"] as? String,
+                meta["codec_type"] as? String)
+            stream.bitrate = int64Value(meta["bitrate"])
+            stream.size = int64Value(meta["size"])
+        }
+        if stream.quality.isEmpty {
+            stream.quality = item["quality"] as? String ?? ""
+        }
+        if stream.bitrate == 0 {
+            stream.bitrate = int64Value(item["bitrate"])
+        }
+        if stream.size == 0 { stream.size = int64Value(item["size"]) }
+        if let enc = item["encrypt_info"] as? [String: Any] {
+            stream.encrypted = (enc["encrypt"] as? Bool)
+                ?? (intValue(enc["encrypt"]) == 1)
+            stream.spade = firstNonEmpty(
+                enc["spade_a"] as? String,
+                enc["SpadeA"] as? String,
+                enc["play_auth"] as? String,
+                enc["PlayAuth"] as? String)
+        }
+        if stream.spade.isEmpty {
+            stream.spade = firstNonEmpty(
+                item["play_auth"] as? String,
+                item["PlayAuth"] as? String,
+                item["spade_a"] as? String)
+        }
+        if !stream.spade.isEmpty { stream.encrypted = true }
+        if !stream.url.isEmpty || !stream.backupURL.isEmpty {
+            playback.streams.append(stream)
+        }
+    }
+
+    private static func parsePlayInfoList(
+        _ list: [[String: Any]]?, into playback: inout TrackPlayback
+    ) {
+        for item in list ?? [] {
+            var stream = StreamInfo()
+            stream.url = firstNonEmpty(
+                item["main_play_url"] as? String,
+                item["main_url"] as? String)
+            stream.backupURL = firstNonEmpty(
+                item["backup_play_url"] as? String,
+                item["backup_url"] as? String)
+            stream.spade = firstNonEmpty(
+                item["play_auth"] as? String,
+                item["spade_a"] as? String)
+            stream.encrypted = !stream.spade.isEmpty
+            stream.format = item["format"] as? String ?? ""
+            stream.quality = item["quality"] as? String ?? ""
+            stream.bitrate = int64Value(item["bitrate"])
+            stream.size = int64Value(item["size"])
+            let duration = doubleValue(item["duration"])
+            if duration > 0 {
+                stream.durationMs = Int64(duration * 1000)
+            }
+            if !stream.url.isEmpty || !stream.backupURL.isEmpty {
+                playback.streams.append(stream)
+            }
+        }
+    }
+
+    /// url_player_info 二跳：已签名完整 URL 原样 GET。
+    private func fetchPlayerInfo(
+        infoURL: String, cookie: String?,
+        into playback: inout TrackPlayback
+    ) async throws {
+        let resp = try await http(
+            method: "GET", url: infoURL,
+            headers: headers(ua: Self.uaBrowser), body: nil,
+            cookie: cookie)
+        guard let result = resp.json?["Result"] as? [String: Any],
+              let data = result["Data"] as? [String: Any],
+              let list = data["PlayInfoList"] as? [[String: Any]]
+        else { return }
+        for item in list {
+            var stream = StreamInfo()
+            stream.url = item["MainPlayUrl"] as? String ?? ""
+            stream.backupURL = item["BackupPlayUrl"] as? String ?? ""
+            stream.spade = item["PlayAuth"] as? String ?? ""
+            stream.encrypted = !stream.spade.isEmpty
+            stream.format = item["Format"] as? String ?? ""
+            stream.quality = item["Quality"] as? String ?? ""
+            stream.bitrate = Self.int64Value(item["Bitrate"])
+            stream.size = Self.int64Value(item["Size"])
+            let duration = Self.doubleValue(item["Duration"])
+            if duration > 0 {
+                stream.durationMs = Int64(duration * 1000)
+            }
+            if !stream.url.isEmpty || !stream.backupURL.isEmpty {
+                playback.streams.append(stream)
+            }
+        }
+    }
+
+    private static func pickStream(
+        _ playback: TrackPlayback
+    ) -> StreamInfo? {
+        playback.streams.max { streamScore($0) < streamScore($1) }
+    }
+
+    private static func streamScore(_ stream: StreamInfo) -> Int64 {
+        if stream.bitrate > 0 { return stream.bitrate }
+        let quality = stream.quality.lowercased()
+        if quality.contains("highest") || quality.contains("lossless")
+            || quality.contains("flac") { return 900_000 }
+        if quality.contains("higher") || quality.contains("high") {
+            return 320_000
+        }
+        if quality.contains("medium") { return 128_000 }
+        if quality.contains("low") { return 64_000 }
+        return 1
+    }
+
+    /// 试听判定真值表：任一时长未知 → 不误杀；
+    /// streamMs+2000<trackMs → 试听片段明确报错。
+    static func isPreview(
+        streamMs: Int64, trackMs: Int64
+    ) -> Bool {
+        if streamMs <= 0 || trackMs <= 0 { return false }
+        return streamMs + 2000 < trackMs
+    }
+
+    /// 播放/下载取址：明文回远程 URL；加密整文件下载
+    /// 解密进缓存回本地 file（isFromCache，下载侧走
+    /// 本地复制分支）。歌词随取流顺带入缓存。
+    func resolvePlayURL(
+        song: Song, session: MusicSession?
+    ) async throws -> AudioSource {
+        await ensureDevice()
+        let playback = try await fetchPlayback(
+            trackID: song.id, cookie: cookie(of: session))
+        if let content = playback.lyricContent,
+           let lrc = Self.lyricToLRC(content) {
+            lock.lock()
+            lyricCache[song.id] = lrc
+            lock.unlock()
+        }
+        guard let stream = Self.pickStream(playback) else {
+            throw SodaFailure(
+                code: 0,
+                message: "汽水音乐未返回播放地址"
+                    + "（可能需要会员或已下架）")
+        }
+        let trackMs = playback.trackDurationMs > 0
+            ? playback.trackDurationMs
+            : Int64(song.duration * 1000)
+        let streamMs = playback.streamDurationMs > 0
+            ? playback.streamDurationMs : stream.durationMs
+        if Self.isPreview(streamMs: streamMs, trackMs: trackMs) {
+            noteAuthProbe(
+                "source preview only streamMs=\(streamMs) "
+                    + "trackMs=\(trackMs)")
+            throw SodaFailure(
+                code: 0,
+                message: "汽水音乐仅返回试听片段"
+                    + "（可能需要会员），无法播放整曲")
+        }
+        if !stream.encrypted {
+            let urlText = stream.url.isEmpty
+                ? stream.backupURL : stream.url
+            guard let url = URL(string: urlText) else {
+                throw SodaFailure(
+                    code: 0, message: "汽水音乐播放地址无效")
+            }
+            let format = Self.normalizeFormat(
+                stream.format, url: urlText)
+            noteAuthProbe("source plain ok format=\(format)")
+            return AudioSource(
+                url: url, md5: nil, format: format,
+                quality: .exhigh, isDolby: false,
+                isFromCache: false, cacheKey: nil)
+        }
+        if let cached = cachedAudioFile(trackID: song.id) {
+            let format = cached.pathExtension.lowercased()
+            noteAuthProbe("source cache hit format=\(format)")
+            return AudioSource(
+                url: cached, md5: nil, format: format,
+                quality: .exhigh, isDolby: false,
+                isFromCache: true, cacheKey: "sq|\(song.id)")
+        }
+        let key = try Self.spadeToKey(stream.spade)
+        let encrypted = try await downloadBytes(stream)
+        let decrypted = try Self.decryptCENC(encrypted, key: key)
+        let file = try writeCacheAudio(
+            trackID: song.id, decrypted: decrypted)
+        noteAuthProbe(
+            "source decrypted ok format=\(decrypted.format) "
+                + "size=\(decrypted.bytes.count)")
+        return AudioSource(
+            url: file, md5: nil, format: decrypted.format,
+            quality: .exhigh, isDolby: false,
+            isFromCache: true, cacheKey: "sq|\(song.id)")
+    }
+
+    private static func normalizeFormat(
+        _ format: String, url: String
+    ) -> String {
+        let text = format.lowercased()
+        if text.contains("flac") { return "flac" }
+        if text.contains("mp3") { return "mp3" }
+        if text.contains("aac") || text.contains("m4a")
+            || text.contains("mp4") { return "m4a" }
+        let lower = url.lowercased()
+        if lower.contains(".flac") { return "flac" }
+        if lower.contains(".mp3") { return "mp3" }
+        return "m4a"
+    }
+
+    private func cacheDirectory() -> URL? {
+        guard let caches = FileManager.default.urls(
+                for: .cachesDirectory, in: .userDomainMask).first
+        else { return nil }
+        let directory = caches.appendingPathComponent(
+            "soda-audio", isDirectory: true)
+        try? FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    private func cachedAudioFile(trackID: String) -> URL? {
+        guard let directory = cacheDirectory() else { return nil }
+        for ext in ["m4a", "flac"] {
+            let file = directory.appendingPathComponent(
+                "\(trackID).\(ext)")
+            if let size = try? FileManager.default.attributesOfItem(
+                    atPath: file.path)[.size] as? Int64,
+               size > 0 {
+                return file
+            }
+        }
+        return nil
+    }
+
+    private func writeCacheAudio(
+        trackID: String,
+        decrypted: (bytes: Data, format: String)
+    ) throws -> URL {
+        guard let directory = cacheDirectory() else {
+            throw SodaFailure(
+                code: 0, message: "汽水音乐缓存目录不可用")
+        }
+        let file = directory.appendingPathComponent(
+            "\(trackID).\(decrypted.format)")
+        let temporary = directory.appendingPathComponent(
+            "\(trackID).part")
+        try decrypted.bytes.write(to: temporary)
+        try? FileManager.default.removeItem(at: file)
+        try FileManager.default.moveItem(at: temporary, to: file)
+        pruneCache(directory: directory, keep: file)
+        return file
+    }
+
+    /// 解密缓存上限 200MB，超限删最旧（当前文件保留）。
+    private func pruneCache(directory: URL, keep: URL) {
+        let keys: [URLResourceKey] = [
+            .fileSizeKey, .contentModificationDateKey,
+        ]
+        guard let files = try? FileManager.default
+                .contentsOfDirectory(
+                    at: directory, includingPropertiesForKeys: keys)
+        else { return }
+        var entries: [(url: URL, size: Int64, date: Date)] = []
+        var total: Int64 = 0
+        for file in files {
+            let values = try? file.resourceValues(forKeys: Set(keys))
+            let size = Int64(values?.fileSize ?? 0)
+            total += size
+            entries.append((
+                file, size,
+                values?.contentModificationDate ?? .distantPast))
+        }
+        guard total > 200 * 1024 * 1024 else { return }
+        for entry in entries.sorted(by: { $0.date < $1.date }) {
+            if total <= 200 * 1024 * 1024 { break }
+            if entry.url == keep { continue }
+            try? FileManager.default.removeItem(at: entry.url)
+            total -= entry.size
+        }
+    }
+
+    private func downloadBytes(_ stream: StreamInfo) async throws
+        -> Data {
+        var lastError: Error?
+        for urlText in [stream.url, stream.backupURL]
+        where !urlText.isEmpty {
+            guard let url = URL(string: urlText) else { continue }
+            var request = URLRequest(url: url)
+            request.setValue(
+                Self.uaBrowser, forHTTPHeaderField: "User-Agent")
+            request.timeoutInterval = 60
+            do {
+                let (data, response) = try await urlSession
+                    .data(for: request)
+                let status = (response as? HTTPURLResponse)?
+                    .statusCode ?? 0
+                guard status == 200 else {
+                    throw SodaFailure(
+                        code: 0,
+                        message: "汽水音乐音频下载失败"
+                            + "（HTTP \(status)）")
+                }
+                guard data.count <= 256 * 1024 * 1024 else {
+                    throw SodaFailure(
+                        code: 0, message: "汽水音乐音频文件过大")
+                }
+                noteAuthProbe(
+                    "source download ok size=\(data.count)")
+                return data
+            } catch {
+                lastError = error
+                noteAuthProbe("source download fail")
+            }
+        }
+        throw lastError ?? SodaFailure(
+            code: 0, message: "汽水音乐音频下载失败")
+    }
+
+    /// 歌词：随取流响应（无独立接口），逐字转 LRC；
+    /// 内存缓存 + 未命中 10 分钟。
+    func lyrics(
+        song: Song, session: MusicSession?
+    ) async throws -> String {
+        lock.lock()
+        let cached = lyricCache[song.id]
+        let missAt = lyricMissAt[song.id]
+        lock.unlock()
+        if let cached { return cached }
+        if let missAt, Date().timeIntervalSince(missAt) < 600 {
+            throw SodaFailure(
+                code: 0, message: "汽水音乐这首歌没有歌词")
+        }
+        await ensureDevice()
+        let playback = try await fetchPlayback(
+            trackID: song.id, cookie: cookie(of: session))
+        guard let content = playback.lyricContent,
+              let lrc = Self.lyricToLRC(content)
+        else {
+            lock.lock()
+            lyricMissAt[song.id] = Date()
+            lock.unlock()
+            noteAuthProbe("lyric none")
+            throw SodaFailure(
+                code: 0, message: "汽水音乐这首歌没有歌词")
+        }
+        lock.lock()
+        lyricCache[song.id] = lrc
+        lock.unlock()
+        noteAuthProbe("lyric ok len=\(lrc.count)")
+        return lrc
+    }
+
+    /// 逐字格式 [行起始ms,行时长ms]<词标记>文本 转 LRC。
+    static func lyricToLRC(_ content: String?) -> String? {
+        guard let content else { return nil }
+        let text = content.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if text.isEmpty { return nil }
+        let linePattern = try? NSRegularExpression(
+            pattern: #"^\[(\d+),(\d+)\](.*)$"#)
+        let tagPattern = try? NSRegularExpression(
+            pattern: "<[^>]*>")
+        func stripTags(_ value: String) -> String {
+            guard let tagPattern else { return value }
+            return tagPattern.stringByReplacingMatches(
+                in: value,
+                range: NSRange(value.startIndex..., in: value),
+                withTemplate: "")
+        }
+        var out = ""
+        var any = false
+        for rawLine in text.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if let linePattern,
+               let match = linePattern.firstMatch(
+                   in: line,
+                   range: NSRange(line.startIndex..., in: line)),
+               let startRange = Range(match.range(at: 1), in: line),
+               let bodyRange = Range(match.range(at: 3), in: line),
+               let startMs = Int64(line[startRange]) {
+                let body = stripTags(String(line[bodyRange]))
+                    .trimmingCharacters(in: .whitespaces)
+                let totalSeconds = startMs / 1000
+                out += String(
+                    format: "[%02d:%02d.%02d]%@\n",
+                    totalSeconds / 60, totalSeconds % 60,
+                    (startMs % 1000) / 10, body)
+                any = true
+            } else {
+                out += stripTags(line)
+                    .trimmingCharacters(in: .whitespaces) + "\n"
+                any = true
+            }
+        }
+        return any ? out : nil
+    }
+
+    // MARK: - PlayAuth 解密（spade → key → CENC AES-CTR）
+
+    /// 第一层：spade(base64) → 16 字节 AES-128 key。
+    /// padding=(b0^b1^b2)-48；p=b[1..<len-padding]；
+    /// plain[i]=((p[i]^buff[i])-popcount(i)-21) mod 255
+    /// （buff=[0xFA,0x55]+p）；skip=base36(plain[0])；
+    /// 密钥串=plain[1..<len-skip] 须为 32 位 hex。
+    static func spadeToKey(_ spade: String) throws -> [UInt8] {
+        let trimmed = spade.trimmingCharacters(in: .whitespaces)
+        var decoded = Data(base64Encoded: trimmed)
+        if decoded == nil {
+            var normalized = trimmed
+                .replacingOccurrences(of: "-", with: "+")
+                .replacingOccurrences(of: "_", with: "/")
+            while normalized.count % 4 != 0 { normalized += "=" }
+            decoded = Data(base64Encoded: normalized)
+        }
+        guard let bytes = decoded, bytes.count >= 4 else {
+            throw SodaFailure(
+                code: 0, message: "汽水音乐播放密钥无效")
+        }
+        let b = [UInt8](bytes)
+        let padding = Int(b[0] ^ b[1] ^ b[2]) - 48
+        let payloadCount = b.count - 1 - padding
+        guard padding >= 0, payloadCount > 0 else {
+            throw SodaFailure(
+                code: 0, message: "汽水音乐播放密钥无效")
+        }
+        let payload = Array(b[1..<(1 + payloadCount)])
+        var plain: [UInt8] = []
+        plain.reserveCapacity(payloadCount)
+        for index in 0..<payloadCount {
+            let buff: UInt8 = index == 0 ? 0xFA
+                : index == 1 ? 0x55 : payload[index - 2]
+            var value = Int(payload[index] ^ buff)
+                - index.nonzeroBitCount - 21
+            while value < 0 { value += 255 }
+            plain.append(UInt8(value & 0xff))
+        }
+        guard plain.count >= 2 else {
+            throw SodaFailure(
+                code: 0, message: "汽水音乐播放密钥无效")
+        }
+        func base36(_ byte: UInt8) -> Int {
+            switch byte {
+            case 48...57: return Int(byte - 48)
+            case 97...122: return Int(byte - 97) + 10
+            case 65...90: return Int(byte - 65) + 10
+            default: return -1
+            }
+        }
+        let skip = base36(plain[0])
+        let end = plain.count - skip
+        guard skip >= 0, end > 1 else {
+            throw SodaFailure(
+                code: 0, message: "汽水音乐播放密钥无效")
+        }
+        let hex = String(
+            bytes: plain[1..<end], encoding: .ascii)?
+            .lowercased() ?? ""
+        guard hex.count == 32,
+              hex.allSatisfy({ $0.isHexDigit })
+        else {
+            throw SodaFailure(
+                code: 0, message: "汽水音乐播放密钥无效")
+        }
+        var key: [UInt8] = []
+        var index = hex.startIndex
+        while index < hex.endIndex {
+            let next = hex.index(index, offsetBy: 2)
+            key.append(UInt8(hex[index..<next], radix: 16) ?? 0)
+            index = next
+        }
+        return key
+    }
+
+    private struct MP4Box {
+        var type: String
+        var start: Int
+        var content: Int
+        var end: Int
+    }
+
+    private static func u32(_ data: [UInt8], _ offset: Int) -> Int64 {
+        (Int64(data[offset]) << 24) | (Int64(data[offset + 1]) << 16)
+            | (Int64(data[offset + 2]) << 8)
+            | Int64(data[offset + 3])
+    }
+
+    private static func u64(_ data: [UInt8], _ offset: Int) -> Int64 {
+        (u32(data, offset) << 32) | u32(data, offset + 4)
+    }
+
+    private static func u16(_ data: [UInt8], _ offset: Int) -> Int {
+        (Int(data[offset]) << 8) | Int(data[offset + 1])
+    }
+
+    private static func boxType(
+        _ data: [UInt8], _ offset: Int
+    ) -> String {
+        String(bytes: data[offset..<(offset + 4)], encoding: .ascii)
+            ?? ""
+    }
+
+    private static func parseBoxes(
+        _ data: [UInt8], from: Int, to: Int
+    ) -> [MP4Box] {
+        var out: [MP4Box] = []
+        var position = from
+        while position + 8 <= to, position + 8 <= data.count {
+            var size = u32(data, position)
+            let type = boxType(data, position + 4)
+            var header = 8
+            if size == 1 {
+                if position + 16 > data.count { break }
+                size = u64(data, position + 8)
+                header = 16
+            } else if size == 0 {
+                size = Int64(data.count - position)
+            }
+            if size < Int64(header)
+                || Int64(position) + size > Int64(data.count) {
+                break
+            }
+            let end = min(position + Int(size), data.count)
+            out.append(MP4Box(
+                type: type, start: position,
+                content: position + header, end: end))
+            if end <= position { break }
+            position = end
+        }
+        return out
+    }
+
+    private static func findBox(
+        _ data: [UInt8], from: Int, to: Int, type: String
+    ) -> MP4Box? {
+        parseBoxes(data, from: from, to: to)
+            .first { $0.type == type }
+    }
+
+    /// 第二层：CENC MP4 逐 sample AES-128-CTR 解密
+    /// （subsample 明文段不消耗 keystream）；enca 改回
+    /// frma 原格式出 m4a，含 dfLa 抽裸 FLAC。
+    static func decryptCENC(
+        _ input: Data, key: [UInt8]
+    ) throws -> (bytes: Data, format: String) {
+        func failure(_ message: String) -> SodaFailure {
+            SodaFailure(code: 0, message: "汽水音乐音频解密失败：\(message)")
+        }
+        guard input.count >= 16 else { throw failure("文件太小") }
+        var data = [UInt8](input)
+        guard let moov = findBox(
+                data, from: 0, to: data.count, type: "moov"),
+              let mdat = findBox(
+                data, from: 0, to: data.count, type: "mdat"),
+              let trak = findBox(
+                data, from: moov.content, to: moov.end,
+                type: "trak"),
+              let mdia = findBox(
+                data, from: trak.content, to: trak.end,
+                type: "mdia"),
+              let minf = findBox(
+                data, from: mdia.content, to: mdia.end,
+                type: "minf"),
+              let stbl = findBox(
+                data, from: minf.content, to: minf.end,
+                type: "stbl")
+        else { throw failure("容器结构不完整") }
+        let stsd = findBox(
+            data, from: stbl.content, to: stbl.end, type: "stsd")
+        guard let stsz = findBox(
+                data, from: stbl.content, to: stbl.end,
+                type: "stsz")
+        else { throw failure("缺 sample 表") }
+        let stsc = findBox(
+            data, from: stbl.content, to: stbl.end, type: "stsc")
+        let stco = findBox(
+                data, from: stbl.content, to: stbl.end, type: "stco")
+            ?? findBox(
+                data, from: stbl.content, to: stbl.end, type: "co64")
+        guard let senc = findBox(
+                data, from: stbl.content, to: stbl.end, type: "senc")
+            ?? findBox(
+                data, from: moov.content, to: moov.end, type: "senc")
+        else { throw failure("缺加密表") }
+
+        var frmaFormat: String?
+        var dfLaPayload: [UInt8]?
+        var encaTypeOffset = -1
+        var ivSize = 8
+        if let stsd, stsd.content + 8 <= stsd.end {
+            let entries = parseBoxes(
+                data, from: stsd.content + 8, to: stsd.end)
+            if let entry = entries.first {
+                if entry.type == "enca" {
+                    encaTypeOffset = entry.start + 4
+                }
+                frmaFormat = scanChildFormat(data, entry, "frma")
+                dfLaPayload = scanChildPayload(data, entry, "dfLa")
+                let tencIV = scanTencIVSize(data, entry)
+                if tencIV == 8 || tencIV == 16 { ivSize = tencIV }
+            }
+        }
+
+        guard stsz.content + 12 <= stsz.end else {
+            throw failure("sample 表损坏")
+        }
+        let uniformSize = Int(u32(data, stsz.content + 4))
+        let sampleCount = Int(u32(data, stsz.content + 8))
+        guard sampleCount > 0, sampleCount <= 2_000_000 else {
+            throw failure("sample 数无效")
+        }
+        var sizes: [Int] = []
+        sizes.reserveCapacity(sampleCount)
+        for index in 0..<sampleCount {
+            sizes.append(uniformSize != 0
+                ? uniformSize
+                : Int(u32(data, stsz.content + 12 + index * 4)))
+        }
+        let offsets = sampleOffsets(
+            data, stsc: stsc, stco: stco, sizes: sizes, mdat: mdat)
+
+        guard senc.content + 8 <= senc.end else {
+            throw failure("加密表损坏")
+        }
+        let sencFlags = Int(u32(data, senc.content) & 0xff_ffff)
+        let hasSubsamples = sencFlags & 0x02 != 0
+        let sencCount = Int(u32(data, senc.content + 4))
+        let count = min(sampleCount, sencCount)
+        var samples = parseSenc(
+            data, senc: senc, count: count, ivSize: ivSize,
+            hasSubsamples: hasSubsamples)
+        if samples == nil {
+            let other = ivSize == 8 ? 16 : 8
+            samples = parseSenc(
+                data, senc: senc, count: count, ivSize: other,
+                hasSubsamples: hasSubsamples)
+        }
+        guard let samples else { throw failure("加密表解析失败") }
+
+        for index in 0..<count {
+            let sample = samples[index]
+            let offset = offsets[index]
+            let size = sizes[index]
+            guard offset >= 0, offset + size <= data.count else {
+                throw failure("sample 越界")
+            }
+            var iv16 = [UInt8](repeating: 0, count: 16)
+            for position in 0..<min(sample.iv.count, 16) {
+                iv16[position] = sample.iv[position]
+            }
+            var cryptor: CCCryptorRef?
+            let status = CCCryptorCreateWithMode(
+                CCOperation(kCCDecrypt), CCMode(kCCModeCTR),
+                CCAlgorithm(kCCAlgorithmAES), CCPadding(ccNoPadding),
+                iv16, key, key.count, nil, 0, 0,
+                CCModeOptions(kCCModeOptionCTR_BE), &cryptor)
+            guard status == CCCryptorStatus(kCCSuccess),
+                  let cryptor else {
+                throw failure("解密器创建失败")
+            }
+            defer { CCCryptorRelease(cryptor) }
+            func decryptRange(_ start: Int, _ length: Int) throws {
+                guard length > 0 else { return }
+                var output = [UInt8](repeating: 0, count: length)
+                var moved = 0
+                let updateStatus = data.withUnsafeBufferPointer {
+                    inputBuffer in
+                    output.withUnsafeMutableBufferPointer {
+                        outputBuffer in
+                        CCCryptorUpdate(
+                            cryptor,
+                            inputBuffer.baseAddress! + start,
+                            length,
+                            outputBuffer.baseAddress, length,
+                            &moved)
+                    }
+                }
+                guard updateStatus == CCCryptorStatus(kCCSuccess),
+                      moved == length else {
+                    throw failure("sample 解密失败")
+                }
+                data.replaceSubrange(
+                    start..<(start + length), with: output)
+            }
+            if let subsamples = sample.subsamples {
+                var position = 0
+                for sub in subsamples {
+                    position += sub.clear
+                    if sub.encrypted > 0 {
+                        guard position + sub.encrypted <= size
+                        else { throw failure("subsample 越界") }
+                        try decryptRange(
+                            offset + position, sub.encrypted)
+                        position += sub.encrypted
+                    }
+                }
+            } else {
+                try decryptRange(offset, size)
+            }
+        }
+
+        if let dfLaPayload, dfLaPayload.count > 4 {
+            var flac = Data("fLaC".utf8)
+            flac.append(contentsOf: dfLaPayload.dropFirst(4))
+            for index in 0..<count {
+                flac.append(contentsOf:
+                    data[offsets[index]..<(offsets[index]
+                        + sizes[index])])
+            }
+            return (flac, "flac")
+        }
+        if encaTypeOffset >= 0 {
+            var format = frmaFormat ?? "mp4a"
+            if format.count != 4
+                || !format.allSatisfy({ $0.isASCII }) {
+                format = "mp4a"
+            }
+            let formatBytes = [UInt8](format.utf8)
+            for index in 0..<4 {
+                data[encaTypeOffset + index] = formatBytes[index]
+            }
+            return (Data(data), format == "fLaC" ? "flac" : "m4a")
+        }
+        return (Data(data), "m4a")
+    }
+
+    private static func scanChildBox(
+        _ data: [UInt8], _ entry: MP4Box, _ type: String
+    ) -> Int {
+        var position = entry.content
+        while position + 8 <= entry.end {
+            if boxType(data, position + 4) == type {
+                let size = u32(data, position)
+                if size >= 8,
+                   Int64(position) + size <= Int64(entry.end) {
+                    return position
+                }
+            }
+            position += 1
+        }
+        return -1
+    }
+
+    private static func scanChildFormat(
+        _ data: [UInt8], _ entry: MP4Box, _ type: String
+    ) -> String? {
+        let position = scanChildBox(data, entry, type)
+        guard position >= 0, u32(data, position) >= 12
+        else { return nil }
+        return boxType(data, position + 8)
+    }
+
+    private static func scanChildPayload(
+        _ data: [UInt8], _ entry: MP4Box, _ type: String
+    ) -> [UInt8]? {
+        let position = scanChildBox(data, entry, type)
+        guard position >= 0 else { return nil }
+        let size = Int(u32(data, position))
+        return Array(data[(position + 8)..<(position + size)])
+    }
+
+    private static func scanTencIVSize(
+        _ data: [UInt8], _ entry: MP4Box
+    ) -> Int {
+        let position = scanChildBox(data, entry, "tenc")
+        guard position >= 0 else { return -1 }
+        let size = Int(u32(data, position))
+        let payload = position + 8
+        guard size >= 15 else { return -1 }
+        let version = Int(data[payload])
+        let ivOffset = payload + 6 + (version >= 1 ? 1 : 0)
+        guard ivOffset < position + size else { return -1 }
+        return Int(data[ivOffset])
+    }
+
+    private static func sampleOffsets(
+        _ data: [UInt8], stsc: MP4Box?, stco: MP4Box?,
+        sizes: [Int], mdat: MP4Box
+    ) -> [Int] {
+        func sequential() -> [Int] {
+            var offsets: [Int] = []
+            var position = mdat.content
+            for size in sizes {
+                offsets.append(position)
+                position += size
+            }
+            return offsets
+        }
+        guard let stsc, let stco else { return sequential() }
+        let is64 = stco.type == "co64"
+        let chunkCount = Int(u32(data, stco.content + 4))
+        guard chunkCount > 0, chunkCount <= 1_000_000 else {
+            return sequential()
+        }
+        var chunkOffsets: [Int] = []
+        for index in 0..<chunkCount {
+            let value = is64
+                ? u64(data, stco.content + 8 + index * 8)
+                : u32(data, stco.content + 8 + index * 4)
+            chunkOffsets.append(Int(value))
+        }
+        let entryCount = Int(u32(data, stsc.content + 4))
+        var offsets = [Int](repeating: 0, count: sizes.count)
+        var sampleIndex = 0
+        for chunk in 1...chunkCount where sampleIndex < sizes.count {
+            var perChunk = -1
+            for entry in 0..<entryCount {
+                let firstChunk = Int(
+                    u32(data, stsc.content + 8 + entry * 12))
+                if firstChunk <= chunk {
+                    perChunk = Int(u32(
+                        data, stsc.content + 8 + entry * 12 + 4))
+                }
+            }
+            guard perChunk > 0 else { return sequential() }
+            var position = chunkOffsets[chunk - 1]
+            for _ in 0..<perChunk where sampleIndex < sizes.count {
+                offsets[sampleIndex] = position
+                position += sizes[sampleIndex]
+                sampleIndex += 1
+            }
+        }
+        guard sampleIndex >= sizes.count else { return sequential() }
+        for index in sizes.indices {
+            if offsets[index] < 0
+                || offsets[index] + sizes[index] > data.count {
+                return sequential()
+            }
+        }
+        return offsets
+    }
+
+    private struct SencSample {
+        var iv: [UInt8]
+        var subsamples: [(clear: Int, encrypted: Int)]?
+    }
+
+    private static func parseSenc(
+        _ data: [UInt8], senc: MP4Box, count: Int,
+        ivSize: Int, hasSubsamples: Bool
+    ) -> [SencSample]? {
+        var out: [SencSample] = []
+        var position = senc.content + 8
+        for _ in 0..<count {
+            guard position + ivSize <= senc.end else { return nil }
+            var sample = SencSample(
+                iv: Array(data[position..<(position + ivSize)]),
+                subsamples: nil)
+            position += ivSize
+            if hasSubsamples {
+                guard position + 2 <= senc.end else { return nil }
+                let subCount = u16(data, position)
+                position += 2
+                var subs: [(clear: Int, encrypted: Int)] = []
+                for _ in 0..<subCount {
+                    guard position + 6 <= senc.end else {
+                        return nil
+                    }
+                    subs.append((
+                        clear: u16(data, position),
+                        encrypted: Int(u32(data, position + 2))))
+                    position += 6
+                }
+                sample.subsamples = subs
+            }
+            out.append(sample)
+        }
+        return out
+    }
+}

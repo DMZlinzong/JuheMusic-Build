@@ -498,6 +498,18 @@ final class LoginService: NSObject, ObservableObject {
                     self.statusDetail = nil
                 }
             }
+        case .qishui:
+            // v140：汽水扫码走 SodaLoginView（隐藏
+            // WKWebView 官方 SDK 页）——本服务只待命，
+            // 收割落盘后 sodaAcceptLoginSuccess 置成功态。
+            pollTask = Task {
+                await previous?.value
+                if Task.isCancelled { return }
+                await MainActor.run {
+                    self.state = .idle
+                    self.statusDetail = nil
+                }
+            }
         }
     }
 
@@ -1694,6 +1706,27 @@ final class LoginService: NSObject, ObservableObject {
         _ = await KugouClient.shared.refreshTokenOnce(
             auth: auth, session: session, force: true)
         return true
+    }
+
+    /// v140：汽水扫码登录成功（会话已由 SodaClient
+    /// 校验落盘）——置成功态触发登录页自动关闭 +
+    /// 全局提示，与其他平台同口径。
+    func sodaAcceptLoginSuccess() {
+        let previous = pollTask
+        pollTask = nil
+        previous?.cancel()
+        self.source = .qishui
+        let name = sessionStore.session(for: .qishui)?
+            .displayName ?? ""
+        Task { @MainActor in
+            self.state = .success
+            self.statusDetail = name.isEmpty
+                ? "汽水音乐登录成功"
+                : "汽水音乐登录成功（\(name)）"
+        }
+        AppNotice.shared.show(
+            name.isEmpty ? "汽水音乐登录成功"
+                : "汽水音乐登录成功：\(name)")
     }
 
     // MARK: - 工具

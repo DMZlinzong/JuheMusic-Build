@@ -14,6 +14,10 @@ struct SettingsView: View {
     @State private var kugouLikedProbeText = ""
     @State private var kugouLoginProbeText = ""
     @State private var kugouExpired = false
+    @State private var sodaAuthProbeText = ""
+    @State private var sodaLikedProbeText = ""
+    @State private var sodaLoginProbeText = ""
+    @State private var sodaExpired = false
     @State private var cacheCleared = false
     /// v133：退出确认——全仓清会话只有「退出」按钮
     /// 一处且无确认、紧挨「重新登录」，21:23 用户
@@ -87,6 +91,20 @@ struct SettingsView: View {
                                     .foregroundStyle(kugouExpired
                                         ? .red : .accentColor)
                                 }
+                                // v140：汽水过期（业务码
+                                // 1000016）红字重登；未过期
+                                // 留「重新登录」换会话。
+                                if source == .qishui {
+                                    Button(sodaExpired
+                                        ? "已过期，点此登录"
+                                        : "重新登录") {
+                                        loginSource = .qishui
+                                        showLoginSheet = true
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .foregroundStyle(sodaExpired
+                                        ? .red : .accentColor)
+                                }
                                 Button("退出") {
                                     pendingLogout = source
                                 }
@@ -120,6 +138,20 @@ struct SettingsView: View {
                         // 与码、手机号脱敏）。
                         Text(kugouLoginProbeText.isEmpty
                             ? "kg-login 暂无记录" : kugouLoginProbeText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        // v140：汽水探针三行（sq- 前缀，
+                        // 同默认隐藏口径，只记事件/码/首数）。
+                        Text(sodaAuthProbeText.isEmpty
+                            ? "sq-auth 暂无记录" : sodaAuthProbeText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(sodaLikedProbeText.isEmpty
+                            ? "sq-liked 暂无记录" : sodaLikedProbeText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(sodaLoginProbeText.isEmpty
+                            ? "sq-login 暂无记录" : sodaLoginProbeText)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .themedRowBackground()
@@ -214,6 +246,10 @@ struct SettingsView: View {
                             KugouClient.shared.noteLoginTap(
                                 "session cleared logout-confirm")
                         }
+                        if source == .qishui {
+                            SodaClient.shared.clearExpiredFlag()
+                            sodaExpired = false
+                        }
                         sessionStore.clear(source)
                     }
                     pendingLogout = nil
@@ -244,6 +280,11 @@ struct SettingsView: View {
             KugouClient.shared.lastLoginProbe
         kugouExpired =
             KugouClient.shared.kugouTokenExpiredFlag
+        // v140：汽水探针 + 过期标记同路刷新。
+        sodaAuthProbeText = SodaClient.shared.lastAuthProbe
+        sodaLikedProbeText = SodaClient.shared.lastLikedProbe
+        sodaLoginProbeText = SodaClient.shared.lastLoginProbe
+        sodaExpired = SodaClient.shared.expiredFlag
     }
 
     private func updateCacheSize() {

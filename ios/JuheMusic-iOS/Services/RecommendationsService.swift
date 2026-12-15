@@ -347,8 +347,11 @@ final class RecommendationsService: ObservableObject {
                 SHA256.hex(of: material).prefix(8))
             return "\(session.accountID)#\(fingerprint)"
         }
+        // v140：汽水槽内部取会话拼入（签名不变，
+        // 登录/退出/换号都作废缓存重拉）。
+        let soda = SessionStore.shared.session(for: .qishui)
         return "qq=\(slot(qq))|wy=\(slot(netease))"
-            + "|kg=\(slot(kugou))"
+            + "|kg=\(slot(kugou))|sq=\(slot(soda))"
     }
 
     /// 缓存失效入口：账号变化由 accountKey 不匹配自动处理。
@@ -1041,6 +1044,7 @@ final class RecommendationsService: ObservableObject {
                 $0.source == .netease && $0.sourceLabel == nil
             },
             "kg": songs.filter { $0.source == .kugou },
+            "sq": songs.filter { $0.source == .qishui },
         ]
     }
 
@@ -1049,6 +1053,7 @@ final class RecommendationsService: ObservableObject {
         case "qq": return "QQ"
         case "ne": return "网易"
         case "kg": return "酷狗"
+        case "sq": return "汽水"
         default: return slot
         }
     }
@@ -1071,7 +1076,7 @@ final class RecommendationsService: ObservableObject {
         neteaseSession: MusicSession?, kugouSession: MusicSession?
     ) async -> (published: Set<String>,
                 status: [String: LikedSlotStatus]) {
-        let ordered = ["qq", "ne", "kg"]
+        let ordered = ["qq", "ne", "kg", "sq"]
             .filter { slots.contains($0) }
         guard !ordered.isEmpty else { return ([], [:]) }
         let key = Self.accountKey(
@@ -1122,6 +1127,8 @@ final class RecommendationsService: ObservableObject {
             let sessionMissing = (slot == "qq" && qqSession == nil)
                 || (slot == "ne" && neteaseSession == nil)
                 || (slot == "kg" && kugouSession == nil)
+                || (slot == "sq" && SessionStore.shared
+                    .session(for: .qishui) == nil)
             if sessionMissing { continue }
             let result = await api.likedOnlyFeed(
                 qqSession: qqSession, neteaseSession: neteaseSession,
@@ -1166,6 +1173,8 @@ final class RecommendationsService: ObservableObject {
                                 && song.sourceLabel == nil
                         case "kg":
                             return song.source == .kugou
+                        case "sq":
+                            return song.source == .qishui
                         default:
                             return false
                         }
@@ -1255,7 +1264,7 @@ final class RecommendationsService: ObservableObject {
         let starts: [(slot: String, initial: LikedSlotStatus)] =
             await MainActor.run { () -> [(String, LikedSlotStatus)] in
                 var out: [(String, LikedSlotStatus)] = []
-                for slot in ["qq", "ne", "kg"] {
+                for slot in ["qq", "ne", "kg", "sq"] {
                     guard let slotStatus = status[slot] else {
                         continue
                     }
@@ -1423,7 +1432,7 @@ final class RecommendationsService: ObservableObject {
                   !loadInFlight, !favoritesRevalidationInFlight,
                   UIApplication.shared.applicationState == .active
             else { return nil }
-            let slots = ["qq", "ne", "kg"]
+            let slots = ["qq", "ne", "kg", "sq"]
                 .filter { favoritesPollPendingSlots.contains($0) }
             favoritesPollPendingSlots = []
             return (slots, context.api, context.qq,
@@ -1646,7 +1655,7 @@ final class RecommendationsService: ObservableObject {
                 let merged = favoritesPollPendingSlots
                     .union(changedSlots)
                 favoritesPollPendingSlots = []
-                return ["qq", "ne", "kg"]
+                return ["qq", "ne", "kg", "sq"]
                     .filter { merged.contains($0) }
             }
             // 指纹取回期间有 load/重验抢先开跑 → 不静默丢：

@@ -50,7 +50,11 @@ final class AudioSourceResolver {
                         allowDolby: allowDolby, session: session
                     )
                     // 只接受 http(s) 远程地址；缓存地址由第 1 步统一处理。
-                    guard source.isRemote else { continue }
+                    // v140：汽水加密歌解密回本地 file
+                    // （isFromCache=true）须放行，否则播放/
+                    // 下载两侧都跳过解密源、整曲播不了。
+                    guard source.isRemote || source.isFromCache
+                    else { continue }
                     return source
                 } catch {
                     // 取消异常绝不吞掉（与安卓 DownloadResolve 一致）。

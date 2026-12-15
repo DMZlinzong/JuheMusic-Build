@@ -283,6 +283,9 @@ struct HomeView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 searchGroupColumn(.kugou)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                // v140：汽水第四列（四列并排同口径）。
+                searchGroupColumn(.qishui)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(height: searchColumnsHeight)
             if !viewModel.isSearching, viewModel.totalSearchCount == 0,
@@ -525,6 +528,7 @@ struct HomeView: View {
         let neteaseCount = songs.filter { $0.source == .netease }.count
         let qqCount = songs.filter { $0.source == .qq }.count
         let kugouCount = songs.filter { $0.source == .kugou }.count
+        let qishuiCount = songs.filter { $0.source == .qishui }.count
         return VStack(alignment: .leading, spacing: 8) {
             Text("YOUR FAVORITES")
                 .font(.caption)
@@ -537,7 +541,7 @@ struct HomeView: View {
             Text("\(songs.count) 首歌曲")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            Text("网易云：\(neteaseCount) 首 · QQ音乐：\(qqCount) 首 · 酷狗：\(kugouCount) 首")
+            Text("网易云：\(neteaseCount) 首 · QQ音乐：\(qqCount) 首 · 酷狗：\(kugouCount) 首 · 汽水：\(qishuiCount) 首")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack(spacing: 10) {
@@ -850,7 +854,7 @@ struct RecommendationsSheetView: View {
     /// 该页显示空态文案，不再像 v134 那样整栏不出现；
     /// 酷狗未登录/拉取失败点进酷狗页看到空态，不报错。
     private var groups: [PlatformGroup] {
-        let sources: [MusicSource] = [.netease, .qq, .kugou]
+        let sources: [MusicSource] = [.netease, .qq, .kugou, .qishui]
         return sources.map { source in
             PlatformGroup(
                 source: source,
@@ -897,7 +901,7 @@ struct RecommendationsSheetView: View {
     /// - 切换不触发拉取，只换 selectedSource 重组视图。
     private var platformPicker: some View {
         HStack(spacing: 10) {
-            ForEach([MusicSource.netease, .qq, .kugou], id: \.self) { source in
+            ForEach([MusicSource.netease, .qq, .kugou, .qishui], id: \.self) { source in
                 let selected = selectedSource == source
                 Button {
                     selectedSource = source
@@ -930,6 +934,7 @@ struct RecommendationsSheetView: View {
         case .netease: return "网易云"
         case .qq: return "QQ音乐"
         case .kugou: return "酷狗"
+        case .qishui: return "汽水"
         }
     }
 

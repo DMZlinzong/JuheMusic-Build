@@ -9,6 +9,9 @@ enum MusicSource: String, Codable, CaseIterable, Identifiable {
     /// 酷狗音乐（rawValue "kg" 与 RecommendationsService 槽键、
     /// 安卓 sourceKey 口径一致）
     case kugou = "kg"
+    /// v140：汽水音乐（rawValue "qishui" 与安卓
+    /// sourceKey 口径一致；旧存量歌曲同键复活）。
+    case qishui = "qishui"
 
     var id: String { rawValue }
 
@@ -17,6 +20,7 @@ enum MusicSource: String, Codable, CaseIterable, Identifiable {
         case .qq: return "QQ音乐"
         case .netease: return "网易云音乐"
         case .kugou: return "酷狗音乐"
+        case .qishui: return "汽水音乐"
         }
     }
 }
@@ -182,9 +186,11 @@ struct AudioSource: Codable, Equatable {
 }
 
 
-// Match stored records from the retired source without converting them to another provider.
+// v140：汽水已加回第四平台，旧「退役过滤」撤销——
+// 存量 qishui 歌曲直接复活，不再被下载登记表/播放
+// 队列迁移路滤掉。
 enum LegacyMusicMigration {
     static func isRetiredSong(_ value: Any) -> Bool {
-        (value as? [String: Any])?["source"] as? String == "qishui"
+        false
     }
 }

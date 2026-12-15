@@ -49,6 +49,9 @@ struct QRLoginView: View {
                     neteaseBody
                 } else if loginService.source == .kugou {
                     kugouBody
+                } else if loginService.source == .qishui {
+                    // v140：汽水扫码登录（干净居中二维码）。
+                    SodaLoginView(loginService: loginService)
                 } else {
                     qrBody
                 }
@@ -56,7 +59,9 @@ struct QRLoginView: View {
             .navigationTitle(loginService.source == .netease
                              ? "网易云音乐登录"
                              : (loginService.source == .kugou
-                                ? "酷狗音乐登录" : "扫码登录"))
+                                ? "酷狗音乐登录"
+                                : (loginService.source == .qishui
+                                   ? "汽水音乐登录" : "扫码登录")))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
