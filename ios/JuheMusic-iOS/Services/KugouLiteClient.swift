@@ -43,6 +43,17 @@ final class KugouLiteClient {
     /// verify/authz/tracker。只存内存、不落盘（地址
     /// 带签名有时效）。lock 护（救援并行取址会并发写）。
     private var playCandidateStash: [String: [AudioSource]] = [:]
+    /// v154：换域变体定性拒缓存（换域 URL → 已拒，
+    /// 只存内存、不落盘、不进探针）。同一首歌
+    /// auth320 与 auth320-r 等重试程常回同一批
+    /// 候选/同一路径，换域结论（404/TLS 等定性
+    /// 拒）不会因换路由改变，重复预检只拖时长、
+    /// 刷探针。只缓存定性拒：不确定（超时/5xx）
+    /// 可能只是瞬时网络问题，不缓存、下一程可
+    /// 再试。lock 护（与 stash 同锁，临界区无
+    /// await）。签名 URL 有时效且键含完整签名，
+    /// 跨歌/跨天不会误命中；超 128 条整表清。
+    private var swapRejectCache: Set<String> = []
 
     /// v151：概念版 CDN 请求头——预检与 AVPlayer
     /// （AVURLAssetHTTPHeaderFieldsKey）共用同一套，
@@ -2185,8 +2196,18 @@ final class KugouLiteClient {
     /// DNS 类错误是 host 级的，同 host 其余候选
     /// 不必再逐条烧预检（err=-1200 类），
     /// selectSource 直接跳过并记 verdict=hostdead。
+    /// v154 超时缩短：原候选 8→5 秒、换域 https
+    /// 4 秒、换域 http 3 秒（调用方传 timeout）。
+    /// 死 host 多为 TLS/DNS 快速定性拒，真正拖
+    /// 长的是挂起型 host；缩短只把「等满」提前
+    /// 转不确定，判定口径不变——超时恒为不确定
+    /// 不是定性拒，正常 host 慢响应仍留 fallback
+    /// 兜底、播放器再以自身加载超时定音，不误杀。
+    /// probeTag 为换域标记（swap=原host scheme=），
+    /// 只记 host/scheme，不记路径/查询串/凭证。
     private func precheck(
-        _ candidate: PlayCandidate, route: String
+        _ candidate: PlayCandidate, route: String,
+        timeout: TimeInterval = 5, probeTag: String = ""
     ) async -> (verdict: PrecheckVerdict, hostDead: Bool) {
         if candidate.format == "ogg"
             || candidate.format == "opus" {
@@ -2197,7 +2218,7 @@ final class KugouLiteClient {
             return (.definitiveReject, false)
         }
         var request = URLRequest(url: candidate.url)
-        request.timeoutInterval = 8
+        request.timeoutInterval = timeout
         request.setValue(
             "bytes=0-2047", forHTTPHeaderField: "Range")
         for (key, value) in Self.playbackHeaders {
@@ -2243,6 +2264,7 @@ final class KugouLiteClient {
                 + " ext=\(candidate.format) http=\(http)"
                 + " ct=\(contentType) magic=\(magic)"
                 + " orig=\(candidate.origScheme)"
+                + probeTag
                 + " verdict=\(Self.verdictLabel(verdict))")
             return (verdict, false)
         } catch {
@@ -2264,6 +2286,7 @@ final class KugouLiteClient {
                 + " host=\(Self.probeHost(candidate.url))"
                 + " ext=\(candidate.format) err=\(code)"
                 + " orig=\(candidate.origScheme)"
+                + probeTag
                 + " verdict=\(Self.verdictLabel(verdict))")
             return (verdict, hostDead)
         }
@@ -2281,6 +2304,54 @@ final class KugouLiteClient {
 
     private static func probeHost(_ url: URL) -> String {
         String((url.host ?? "-").prefix(40))
+    }
+
+    /// v154 换域目标 host：只放代码/真机已实证
+    /// 的文件 CDN host。sharefs 系 v151 mobile 路
+    /// 预检 ok 出声、v152 笔记定版勿回退；其余
+    /// 代码里的 kugou.com 域名（gateway/trackercdn
+    /// 等）是 API/路由域、不是文件 CDN，同路径
+    /// 换过去无意义，不臆造未实证 host 凑数。
+    /// 假设待真机定音：①sharefs 全域名为
+    /// sharefs.kugou.com（既有注释只记 sharefs）；
+    /// ②tracker 候选路径/签名查询串换到 sharefs
+    /// 同路径仍有效（签名不绑 host）。探针
+    /// swap=原host host=sharefs.kugou.com 的
+    /// verdict/err/http 直接证实或证伪。
+    private static let swapHosts = ["sharefs.kugou.com"]
+
+    /// 同路径换域：只换 scheme/host，去端口与
+    /// userinfo，path/query/fragment 原样保留
+    /// （URLComponents 不重编码既有百分号编码，
+    /// 签名查询串逐字不变）。构造失败回 nil，
+    /// 调用方跳过该变体、不堵原候选路径。
+    private static func hostSwappedURL(
+        _ url: URL, host: String, scheme: String
+    ) -> URL? {
+        guard var components = URLComponents(
+            url: url, resolvingAgainstBaseURL: false)
+        else { return nil }
+        components.scheme = scheme
+        components.host = host
+        components.port = nil
+        components.user = nil
+        components.password = nil
+        return components.url
+    }
+
+    private func swapRejectCached(_ url: URL) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return swapRejectCache.contains(url.absoluteString)
+    }
+
+    private func cacheSwapReject(_ url: URL) {
+        lock.lock()
+        if swapRejectCache.count > 128 {
+            swapRejectCache.removeAll()
+        }
+        swapRejectCache.insert(url.absoluteString)
+        lock.unlock()
     }
 
     private static func magicLabel(
@@ -2327,14 +2398,51 @@ final class KugouLiteClient {
     /// 下一程，全程无整曲才用它）。同 host 定性
     /// 死（TLS -1200 类）后同 host 候选直接跳过
     /// 记 verdict=hostdead，不烧预检名额。
+    /// v154 换域重试（v153 真机「我走后·小米」：
+    /// cand=16 全程有候选、fs.youthandroid
+    /// err=-1200 TLS 死，mobile/web 本首零候选，
+    /// 全灭报 CDN）：原候选无整曲收时，同路径+
+    /// 同签名查询串换 swapHosts 逐个预检。名额 6
+    /// + host 多样化 + 死 host 跳过口径不变，换域
+    /// 是名额之外的独立阶段、至多 2 条 https。
+    /// 换域种子真值表（swapEligible + 收集条件）：
+    /// | trial | 不可播格式 | host 已是换域目标
+    ///   | 预检结果 | 作种子 |
+    /// | 是 | * | * | * | 否（试听不抢整曲程） |
+    /// | 否 | 是 | * | * | 否（格式病换域无用） |
+    /// | 否 | 否 | 是 | * | 否（换到自己无意义） |
+    /// | 否 | 否 | 否 | 整曲收 | 否（已回源） |
+    /// | 否 | 否 | 否 | 定性拒/hostdead/不确定
+    ///   | 是 |
+    /// 换域判定真值表：
+    /// | https 换域 | http 同 host 双试 | 处理 |
+    /// | 收 | 不试 | 立即回源，chain 记 swapok |
+    /// | 不确定 | 不试 | 记 swapFallback+stash，
+    ///   chain 记 swapmaybe，不堵下一程 |
+    /// | 定性拒 | 试（3 秒） | 见下行 |
+    /// | 定性拒 | 收 | 回源 chain 记 swaphttpok
+    ///   （预检实证通才收，播放器失败仍有候选
+    ///   重试+跨平台救援兜底） |
+    /// | 定性拒 | err=-1022 | ATS 挡（Info.plist
+    ///   只放行 login 域），探针 scheme=http
+    ///   err=-1022 定音；不作源/fallback/stash，
+    ///   不标 host 死（是 scheme 问题非 host 病） |
+    /// | 定性拒 | 其余拒/不确定 | 同上不作兜底，
+    ///   http 源播放器大概率 ATS 挡，拿它当
+    ///   fallback 只会堵住救援 |
+    /// fallback 优先级：原候选不确定整曲 >
+    /// https 换域不确定整曲 > 试听收（口径不变）。
+    /// swap 回值 -/ok/httpok/maybe/no 进程链
+    /// 后缀，探针链 480 字截断也留得住结论。
     private func selectSource(
         _ candidates: [PlayCandidate], song: Song,
         quality: AudioQuality, route: String
     ) async -> (accepted: AudioSource?,
                 fallback: AudioSource?,
-                stash: [AudioSource]) {
+                stash: [AudioSource],
+                swap: String) {
         guard !candidates.isEmpty else {
-            return (nil, nil, [])
+            return (nil, nil, [], "-")
         }
         func source(_ candidate: PlayCandidate) -> AudioSource {
             AudioSource(
@@ -2356,10 +2464,28 @@ final class KugouLiteClient {
                         .contains($0.format)
             }.map(source)
         }
+        func deduped(
+            _ sources: [AudioSource]
+        ) -> [AudioSource] {
+            var seen = Set<URL>()
+            return sources.filter {
+                seen.insert($0.url).inserted
+            }
+        }
+        func swapEligible(
+            _ candidate: PlayCandidate
+        ) -> Bool {
+            !candidate.trial
+                && !["ogg", "opus", "ape", "wma"]
+                    .contains(candidate.format)
+                && !KugouLiteClient.swapHosts.contains(
+                    candidate.url.host ?? "-")
+        }
         var fallback: PlayCandidate?
         var trialFallback: PlayCandidate?
         var rejected = Set<URL>()
         var deadHosts = Set<String>()
+        var swapSeeds: [PlayCandidate] = []
         for candidate in candidates.prefix(6) {
             if Task.isCancelled { break }
             let host = candidate.url.host ?? "-"
@@ -2369,6 +2495,9 @@ final class KugouLiteClient {
                     "play pre route=\(route) host=\(host)"
                     + " ext=\(candidate.format)"
                     + " verdict=hostdead")
+                if swapEligible(candidate) {
+                    swapSeeds.append(candidate)
+                }
                 continue
             }
             let result = await precheck(candidate, route: route)
@@ -2386,10 +2515,13 @@ final class KugouLiteClient {
                         [source(candidate)] + playableRest(
                             excluding: candidate,
                             rejected: rejected,
-                            deadHosts: deadHosts))
+                            deadHosts: deadHosts), "-")
             case .definitiveReject:
                 rejected.insert(candidate.url)
                 if result.hostDead { deadHosts.insert(host) }
+                if swapEligible(candidate) {
+                    swapSeeds.append(candidate)
+                }
             case .inconclusive:
                 if fallback == nil, !candidate.trial {
                     fallback = candidate
@@ -2397,16 +2529,140 @@ final class KugouLiteClient {
                           candidate.trial {
                     trialFallback = candidate
                 }
+                if swapEligible(candidate) {
+                    swapSeeds.append(candidate)
+                }
             }
         }
-        let chosen = fallback ?? trialFallback
+        // v154 换域阶段：种子按原候选序（已含
+        // host 多样化序），每种子逐个换域 host，
+        // https 实预检至多 2 条；同换域 URL 去重，
+        // 定性拒缓存命中只记 swapcached 不重预检。
+        var swapOutcome = "-"
+        var swapFallback: PlayCandidate?
+        var swapStash: [AudioSource] = []
+        var attemptedSwapURLs = Set<String>()
+        var httpsAttempts = 0
+        seedLoop: for seed in swapSeeds {
+            if Task.isCancelled { break }
+            let seedHost = seed.url.host ?? "-"
+            for swapHost in Self.swapHosts {
+                if httpsAttempts >= 2 { break seedLoop }
+                guard let httpsURL = Self.hostSwappedURL(
+                        seed.url, host: swapHost,
+                        scheme: "https"),
+                      attemptedSwapURLs.insert(
+                        httpsURL.absoluteString).inserted
+                else { continue }
+                let httpsCandidate = PlayCandidate(
+                    url: httpsURL, format: seed.format,
+                    origScheme: seed.origScheme,
+                    origin: seed.origin + "+swap",
+                    trial: false)
+                if swapRejectCached(httpsURL) {
+                    if swapOutcome == "-" {
+                        swapOutcome = "no"
+                    }
+                    noteAuthProbe(
+                        "play pre route=\(route)"
+                        + " host=\(swapHost)"
+                        + " ext=\(seed.format)"
+                        + " swap=\(seedHost)"
+                        + " scheme=https"
+                        + " verdict=swapcached")
+                    continue
+                }
+                httpsAttempts += 1
+                let httpsResult = await precheck(
+                    httpsCandidate, route: route,
+                    timeout: 4,
+                    probeTag: " swap=\(seedHost)"
+                        + " scheme=https")
+                switch httpsResult.verdict {
+                case .accept:
+                    return (source(httpsCandidate), nil,
+                            deduped(
+                                [source(httpsCandidate)]
+                                + playableRest(
+                                    excluding: seed,
+                                    rejected: rejected,
+                                    deadHosts: deadHosts)
+                                + swapStash), "ok")
+                case .inconclusive:
+                    if swapFallback == nil {
+                        swapFallback = httpsCandidate
+                    }
+                    swapStash.append(
+                        source(httpsCandidate))
+                    swapOutcome = "maybe"
+                case .definitiveReject:
+                    cacheSwapReject(httpsURL)
+                    if swapOutcome == "-" {
+                        swapOutcome = "no"
+                    }
+                    // http 双试：https 定性拒才试，
+                    // 探针 scheme=http + err/http
+                    // 区分 ATS 挡与 host/路径真拒。
+                    guard let httpURL =
+                            Self.hostSwappedURL(
+                                seed.url, host: swapHost,
+                                scheme: "http"),
+                          attemptedSwapURLs.insert(
+                            httpURL.absoluteString)
+                            .inserted
+                    else { continue }
+                    if swapRejectCached(httpURL) {
+                        noteAuthProbe(
+                            "play pre route=\(route)"
+                            + " host=\(swapHost)"
+                            + " ext=\(seed.format)"
+                            + " swap=\(seedHost)"
+                            + " scheme=http"
+                            + " verdict=swapcached")
+                        continue
+                    }
+                    let httpCandidate = PlayCandidate(
+                        url: httpURL, format: seed.format,
+                        origScheme: seed.origScheme,
+                        origin: seed.origin + "+swaphttp",
+                        trial: false)
+                    let httpResult = await precheck(
+                        httpCandidate, route: route,
+                        timeout: 3,
+                        probeTag: " swap=\(seedHost)"
+                            + " scheme=http")
+                    if httpResult.verdict == .accept {
+                        return (source(httpCandidate), nil,
+                                deduped(
+                                    [source(httpCandidate)]
+                                    + playableRest(
+                                        excluding: seed,
+                                        rejected: rejected,
+                                        deadHosts:
+                                            deadHosts)
+                                    + swapStash),
+                                "httpok")
+                    }
+                    if httpResult.verdict
+                        == .definitiveReject {
+                        cacheSwapReject(httpURL)
+                    }
+                }
+                if Task.isCancelled { break seedLoop }
+            }
+        }
+        let chosen = fallback ?? swapFallback
+            ?? trialFallback
         if let chosen {
             return (nil, source(chosen),
-                    [source(chosen)] + playableRest(
-                        excluding: chosen, rejected: rejected,
-                        deadHosts: deadHosts))
+                    deduped(
+                        [source(chosen)] + playableRest(
+                            excluding: chosen,
+                            rejected: rejected,
+                            deadHosts: deadHosts)
+                        + swapStash), swapOutcome)
         }
-        return (nil, nil, [])
+        return (nil, nil, [], swapOutcome)
     }
 
     /// v152 字段回填：收藏/存量条目 album_id 或
@@ -2552,6 +2808,10 @@ final class KugouLiteClient {
     /// | auth128/v5-128 | 音质链有 128 且首档
     ///   非 128 | 同上重试口径 |
     /// | 任一程 | 整曲预检收 | 立即回源+stash |
+    /// | 任一程 | 无整曲收且有换域种子 | 同路径
+    ///   换 sharefs https 预检（定性拒再 http
+    ///   双试），收立即回源、不确定记 fallback、
+    ///   全拒落下一程（v154，见 selectSource） |
     /// | 任一程 | 只有试听/不确定 | 记 fallback，
     ///   继续下一程找整曲 |
     /// | 全程 | 无整曲有 fallback | 回 fallback
@@ -2638,6 +2898,10 @@ final class KugouLiteClient {
         // 试听/不确定→首个记 fallback；无收→nil
         // 落下一程。程链摘要逐程记（候选数/结果），
         // 全灭探针靠它留完整链，不怕 chain 截断。
+        // v154：换域结论作后缀进程链（如
+        // auth320:2ok/swapok、auth320:2no/swapno），
+        // cand 只数服务端原候选、换域变体不掺数；
+        // 无换域时后缀为空、程链格式与 v153 同。
         func run(
             route: String,
             outcome: (candidates: [PlayCandidate],
@@ -2651,9 +2915,12 @@ final class KugouLiteClient {
             let picked = await selectSource(
                 candidates, song: song, quality: quality,
                 route: route)
+            let swapSuffix = picked.swap == "-"
+                ? "" : "/swap\(picked.swap)"
             if let source = picked.accepted {
                 chainSummary.append(
-                    "\(route):\(candidates.count)ok")
+                    "\(route):\(candidates.count)ok"
+                    + swapSuffix)
                 storePlayCandidates(
                     songID: rawSong.id, picked.stash)
                 noteAuthProbe(
@@ -2662,7 +2929,8 @@ final class KugouLiteClient {
             }
             if picked.fallback != nil {
                 chainSummary.append(
-                    "\(route):\(candidates.count)maybe")
+                    "\(route):\(candidates.count)maybe"
+                    + swapSuffix)
                 if fallback == nil {
                     fallback = picked.fallback
                     storePlayCandidates(
@@ -2670,7 +2938,8 @@ final class KugouLiteClient {
                 }
             } else {
                 chainSummary.append(
-                    "\(route):\(candidates.count)no")
+                    "\(route):\(candidates.count)no"
+                    + swapSuffix)
             }
             return nil
         }
@@ -2694,6 +2963,11 @@ final class KugouLiteClient {
             // 无候选或全定性拒才换路由重试一次；
             // 有 fallback（不确定/试听）不重复烧
             // 同程，落下一程（fallback 已留底）。
+            // v154 真值核对：程链尾 no / no/swapno
+            // 均以 no 结尾→重试；maybe / maybe/
+            // swapmaybe / ok* 均不以 no 结尾→不
+            // 重试（swapmaybe 必带 fallback、程链
+            // 必为 maybe 档，不会出现 no/swapmaybe）。
             let lastWasNo = chainSummary.last?
                 .hasSuffix("no") ?? false
             guard lastWasNo, !Task.isCancelled else {
@@ -2804,8 +3078,9 @@ final class KugouLiteClient {
         //   可能未生效，探针 vipday 定音） |
         // | 零候选+copyright 拒绝 | 版权/下架 |
         // | 零候选+login 拒绝 | 登录状态失效请重登 |
-        // | 有候选全被预检拒 | CDN/网络问题，
-        //   不报会员 |
+        // | 有候选全被预检拒（含 v154 换域
+        //   https/http 全拒） | CDN 节点故障，
+        //   不报会员，提示跨平台救援 |
         // | 零候选无明确拒绝 | 服务端未返回地址
         //   （带 other 码），会员/版权/下架保留
         //   为可能、不定性 |
@@ -2826,8 +3101,18 @@ final class KugouLiteClient {
                 "酷狗概念版未登录，请先登录后再播放（免费歌除外）")
         }
         if totalCandidates > 0 {
+            // v154：换域全灭仍属 CDN 类，文案说清
+            // 节点故障并提示救援。救援触发已核对
+            // （只读）：本抛错经 AudioSourceResolver
+            // 概念版单次尝试原样上抛 →
+            // PlaybackService.play catch →
+            // enterFailedState →
+            // noteFailureAndScheduleSkip 无条件
+            // scheduleCrossPlatformRescue（同歌
+            // 在途/已排队去重除外），失败路径能
+            // 触发救援，救援逻辑本身不改。
             throw KugouLiteError.message(
-                "酷狗概念版取到地址但连不上（CDN/网络问题），稍后重试")
+                "酷狗概念版取到地址但连不上（CDN 节点故障），正在其他平台找可播版本")
         }
         if kinds.contains("auth") {
             expiredFlag = true

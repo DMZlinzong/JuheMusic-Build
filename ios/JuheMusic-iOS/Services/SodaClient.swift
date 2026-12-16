@@ -1,6 +1,8 @@
 import CommonCrypto
 import CryptoKit
 import Foundation
+import UIKit
+import WebKit
 
 /// v140：汽水音乐客户端（第四平台，用户 2026-12-15
 /// 22:49 定版「ios 版本也按照安卓版本加上汽水音乐」）。
@@ -16,7 +18,11 @@ import Foundation
 /// SodaLoginView，轮询 3 秒、限流 code=7 退避
 /// 15→60 秒不重取码——安卓真机教训），业务接口纯
 /// HTTP（api.qishui.com PC 口径 + beta-luna 公开路
-/// 兜底）。会话 = Cookie 串存 Keychain（MusicSession
+/// 兜底）；v154 搜索首程例外：隐藏 WKWebView 跑
+/// 官方 sdk-glue/bdms 在页面上下文发搜索请求
+/// （本机签名，见 searchPage v154 注释），其余
+/// 十四程原生 HTTP 不变作回退。会话 = Cookie 串
+/// 存 Keychain（MusicSession
 /// .credential），剔除 passport_csrf_*；业务码
 /// 1000016 标过期（设置页红字重登），无续期接口。
 /// 所有 ID 按 String（>2^53，JSON 解析前大整数加引号
@@ -82,11 +88,14 @@ final class SodaClient {
     /// ct/cl/sc 约 190 字/程，960 只剩末五程。
     /// v153 上限 2600→3400：搜索再加四程（十四程），
     /// 首程不能被挤掉。
+    /// v154 上限 3400→4600：搜索再加 sign-web 四形
+    /// + init 段（共十八程），首程 sign-web 的
+    /// rt/sign 定音段不能被后续原生程挤掉。
     func noteAuthProbe(_ event: String) {
         let segment = stamp("sq-auth", event)
         var merged = lastAuthProbe.isEmpty
             ? segment : lastAuthProbe + " → " + segment
-        while merged.count > 3400 {
+        while merged.count > 4600 {
             var segments = merged.components(separatedBy: " → ")
             guard segments.count > 1 else { break }
             segments.removeFirst()
@@ -225,6 +234,10 @@ final class SodaClient {
         // 实参序一致（成员初始化器按声明序）。
         var contentType: String = ""
         var contentLength: Int64 = -1
+        // v154：sign-web 程探针形状（resource timing
+        // 抓到的最终 URL 签名参数名、cookie 注入数），
+        // 只记参数名不记值；原生程恒空。
+        var signNote: String = ""
     }
 
     private lazy var urlSession: URLSession = {
@@ -1634,9 +1647,120 @@ final class SodaClient {
     /// 一段 search/<route> http/code/len/parse/
     /// count/keys/cookie/dev/outcome（空体加
     /// ct/cl/sc）。
+    /// v154 本机签名程（用户问「iPhone 本机行不
+    /// 行」，父级定版攻此路）：十四程全灭定音原生
+    /// HTTP 无签名无路，但登录已实证隐藏 WKWebView
+    /// 跑官方 sdk-glue、bdms 钩 /passport 后确认步
+    /// 过关。本程同法：隐藏 WKWebView（挂 key
+    /// window、全尺寸、alpha 0.01 不吃触摸，与登录
+    /// 页同形）加载自备 HTML（baseURL
+    /// api.qishui.com，同源无 CORS），动态加载官方
+    /// sdk-glue 1.0.0.36 → _SdkGlueInit（self
+    /// aid/pageId 同登录 + bdms paths
+    /// ['/luna','/passport']，登录只钩 /passport，
+    /// 加 /luna 是本版实验点）→ 等 bdms.init 就绪
+    /// → ttwid check/register（同登录口径，失败
+    /// 不阻断）→ 页面上下文 fetch 搜索端点，让
+    /// bdms 钩子自动给请求签名。会话 cookie 先注入
+    /// WKHTTPCookieStore（.qishui.com），fetch
+    /// credentials=include；无会话时清 store 内
+    /// 会话 cookie 防旧登录残留冒充游客。响应文本
+    /// 回 Swift 走与原生程完全相同的分类/解析/
+    /// 胜程记忆。页面常驻复用（warm），翻页/复搜
+    /// 不重跑初始化；超时/内容进程死则拆页重建。
+    /// 四形置于程链首位（胜程在块内优先）：
+    /// sign-web-all（/luna/pc/search/all +
+    /// pcQuery + x-luna）→ sign-web-mixed
+    /// （/luna/pc/search/mixed + pcQuery，empty_
+    /// search 是设备维度拦、浏览器指纹最可能清）
+    /// → sign-web-track（web 参数形）→
+    /// sign-web-pc（pc 参数形 + x-luna）。其后原
+    /// 十四程顺序/形状/提示/兜底全不变。
+    /// 仍是假设：bdms Web 签名（msToken/a_bogus
+    /// 类）是否被 Luna 搜索认——v153 笔记 a_bogus
+    /// 手工带参实测不变，但 bdms 全量指纹+钩子
+    /// 签名从未在本机发过。探针定音：init 段记
+    /// ready 耗时/zt/bd/ttwid 码/bdms 键名/可见
+    /// cookie 名（只名不值）；每形段记 rt（resource
+    /// timing 是否抓到该 fetch 的最终 URL，不包装
+    /// fetch、bdms 环境与登录页同等干净）与 sign=
+    /// 最终 URL 实际出现的签名参数名（msToken/
+    /// a_bogus/X-Bogus/_signature/ms_token，只名
+    /// 不值）+ ckinj 注入数。rt=1 sign=none =
+    /// bdms 没给 /luna 加签名参；rt=0 = timing
+    /// 没抓到、sign 不可判（看 outcome 本身）；
+    /// sign 有名仍 empty/空体 = Luna 不认 Web
+    /// 签名；outcome=ok = 本机签名通。
+    /// 真值表（sign-web 门，逐行核）：
+    /// | 胜程 sign-web* | 冷却 | cookie 有无同上次 | 去向 |
+    /// | 是 | 任意 | 任意 | 跑（已实证通路） |
+    /// | 否 | 无/已过期 | 任意 | 跑 |
+    /// | 否 | 冷却中 | 同 | 跳过四形，探针
+    ///   search/sign-web outcome=skip-cooldown，
+    ///   原生程照常（胜程置首） |
+    /// | 否 | 冷却中 | 不同（登录态变了） | 跑 |
+    /// 真值表（冷却设置，四形跑完时判定）：
+    /// | 四形结果 | 冷却 |
+    /// | 任一 ok（提前回歌） | 清除 |
+    /// | 有响应回、无 ok、无真空证据、无 1000016 |
+    ///   置 10 分钟（签名被拒是确定性结果，翻页/
+    ///   复搜不重复付初始化+四 fetch 延迟） |
+    /// | 有真空证据（empty-ok-*） | 不置（通路活着，
+    ///   只是该词无结果） |
+    /// | 有 1000016 | 不置（重登后须立刻重试） |
+    /// | 全抛错（初始化/网络） | 不置（瞬态；
+    ///   runner 内 60 秒初始化失败缓存防连撞） |
+    /// 真值表（单形抛错）：初始化/超时/JS 异常抛错
+    /// → 该形 outcome=error-next err=-71xx，余下
+    /// sign-web 形 outcome=skip-web-dead 不再逐形
+    /// 重撞同一死页，原生程照常；取消 →
+    /// outcome=cancel 立即抛（同原生程）。
+    /// err 码：-7101 sdk-glue 加载失败、-7102
+    /// bdms 就绪超时、-7103 页面 fetch 异常、
+    /// -7104 fetch 超时拆页、-7105 无 key window
+    /// 挂不了页、-7106 _SdkGlueInit 缺失/抛错。
+    private struct SearchRoute {
+        var name: String
+        var url: String
+        var headers: [String: String]
+        var cookie: String?
+        var web: Bool = false
+    }
+
     private var lastSearchRouteName: String {
         get { defaults.string(forKey: "juhe.sq.searchRoute") ?? "" }
         set { defaults.set(newValue, forKey: "juhe.sq.searchRoute") }
+    }
+
+    // v154 sign-web 冷却（仅内存：重启 App 立刻可
+    // 重试，验收不被持久冷却挡；真值表见上）。
+    private var signWebCooldownUntil: Date?
+    private var signWebCooldownCookie = false
+
+    private func signWebShouldSkip(cookiePresent: Bool) -> Bool {
+        if lastSearchRouteName.hasPrefix("sign-web") {
+            return false
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let until = signWebCooldownUntil,
+              until > Date(),
+              signWebCooldownCookie == cookiePresent
+        else { return false }
+        return true
+    }
+
+    private func noteSignWebRejected(cookiePresent: Bool) {
+        lock.lock()
+        signWebCooldownUntil = Date().addingTimeInterval(600)
+        signWebCooldownCookie = cookiePresent
+        lock.unlock()
+    }
+
+    private func clearSignWebCooldown() {
+        lock.lock()
+        signWebCooldownUntil = nil
+        lock.unlock()
     }
 
     private func searchPage(
@@ -1687,88 +1811,200 @@ final class SodaClient {
         // 搜索同形；只差 helios/medusa 本身）。
         var lunaHeaders = pcGetHeaders()
         lunaHeaders["X-Luna-Is-Local-User"] = "0"
-        var routes: [(name: String, url: String,
-                      headers: [String: String],
-                      cookie: String?)] = [
-            ("halcyon-web",
-             Self.apiBase + "/luna/pc/search/track?"
-                + halcyonSearchQuery(
-                    keyword: keyword, cursor: cursor),
-             plain(Self.uaBrowser), cookie),
-            ("pc-all-luna",
-             Self.apiBase + "/luna/pc/search/all?"
-                + baseQuery + "&" + pcQuery(),
-             lunaHeaders, cookie),
-            ("all-android8478",
-             Self.apiBase + "/luna/search/all?"
-                + minQuery8478,
-             plain(Self.uaAndroidMin), cookie),
-            ("app8478",
-             Self.apiBase + "/luna/search/track?"
-                + fullQuery8478,
-             fullHeaders, cookie),
-            ("mixed-pc",
-             Self.apiBase + "/luna/pc/search/mixed?"
-                + baseQuery + "&" + pcQuery(),
-             plain(Self.uaPC), cookie),
-            ("android-min",
-             Self.apiBase + "/luna/search/track?" + minQuery,
-             plain(Self.uaAndroidMin), cookie),
-            ("app-full",
-             Self.apiBase + "/luna/search/track?" + fullQuery,
-             fullHeaders, cookie),
-            ("mixed-android",
-             Self.apiBase + "/luna/search/mixed?" + minQuery,
-             plain(Self.uaAndroidMin), cookie),
-            ("pc30",
-             Self.apiBase + "/luna/pc/search/track?"
-                + pc30SearchQuery(
-                    keyword: keyword, cursor: cursor),
-             pc30Headers, cookie),
-            ("web",
-             Self.apiBase + "/luna/pc/search/track?"
-                + baseQuery
-                + "&aid=386088&device_platform=web"
-                + "&channel=pc_web",
-             plain(Self.uaBrowser134), cookie),
-            ("pc-app",
-             Self.apiBase + "/luna/pc/search/track?"
-                + baseQuery + "&" + pcQuery(),
-             plain(Self.uaPC), cookie),
-            ("beta-mixed",
-             Self.betaBase + "/luna/search/mixed?" + minQuery,
-             plain(Self.uaAndroid), cookie),
+        // v154 sign-web 头：fetch 禁设 User-Agent/
+        // Cookie/Accept-Encoding（浏览器自带 Safari
+        // UA + 注入的 cookie），只给 Accept 与
+        // x-luna 自定义头（同源无预检问题）。
+        let webLunaHeaders: [String: String] = [
+            "Accept": "application/json",
+            "X-Luna-Background-Type": "foreground",
+            "X-Luna-Is-Background-Req": "0",
+            "X-Luna-Is-Local-User": "0",
+        ]
+        let webPlainHeaders = ["Accept": "application/json"]
+        var webRoutes: [SearchRoute] = [
+            SearchRoute(
+                name: "sign-web-all",
+                url: Self.apiBase + "/luna/pc/search/all?"
+                    + baseQuery + "&" + pcQuery(),
+                headers: webLunaHeaders, cookie: cookie,
+                web: true),
+            SearchRoute(
+                name: "sign-web-mixed",
+                url: Self.apiBase + "/luna/pc/search/mixed?"
+                    + baseQuery + "&" + pcQuery(),
+                headers: webPlainHeaders, cookie: cookie,
+                web: true),
+            SearchRoute(
+                name: "sign-web-track",
+                url: Self.apiBase + "/luna/pc/search/track?"
+                    + baseQuery
+                    + "&aid=386088&device_platform=web"
+                    + "&channel=pc_web",
+                headers: webPlainHeaders, cookie: cookie,
+                web: true),
+            SearchRoute(
+                name: "sign-web-pc",
+                url: Self.apiBase + "/luna/pc/search/track?"
+                    + baseQuery + "&" + pcQuery(),
+                headers: webLunaHeaders, cookie: cookie,
+                web: true),
+        ]
+        var routes: [SearchRoute] = [
+            SearchRoute(
+                name: "halcyon-web",
+                url: Self.apiBase + "/luna/pc/search/track?"
+                    + halcyonSearchQuery(
+                        keyword: keyword, cursor: cursor),
+                headers: plain(Self.uaBrowser),
+                cookie: cookie),
+            SearchRoute(
+                name: "pc-all-luna",
+                url: Self.apiBase + "/luna/pc/search/all?"
+                    + baseQuery + "&" + pcQuery(),
+                headers: lunaHeaders, cookie: cookie),
+            SearchRoute(
+                name: "all-android8478",
+                url: Self.apiBase + "/luna/search/all?"
+                    + minQuery8478,
+                headers: plain(Self.uaAndroidMin),
+                cookie: cookie),
+            SearchRoute(
+                name: "app8478",
+                url: Self.apiBase + "/luna/search/track?"
+                    + fullQuery8478,
+                headers: fullHeaders, cookie: cookie),
+            SearchRoute(
+                name: "mixed-pc",
+                url: Self.apiBase + "/luna/pc/search/mixed?"
+                    + baseQuery + "&" + pcQuery(),
+                headers: plain(Self.uaPC), cookie: cookie),
+            SearchRoute(
+                name: "android-min",
+                url: Self.apiBase + "/luna/search/track?"
+                    + minQuery,
+                headers: plain(Self.uaAndroidMin),
+                cookie: cookie),
+            SearchRoute(
+                name: "app-full",
+                url: Self.apiBase + "/luna/search/track?"
+                    + fullQuery,
+                headers: fullHeaders, cookie: cookie),
+            SearchRoute(
+                name: "mixed-android",
+                url: Self.apiBase + "/luna/search/mixed?"
+                    + minQuery,
+                headers: plain(Self.uaAndroidMin),
+                cookie: cookie),
+            SearchRoute(
+                name: "pc30",
+                url: Self.apiBase + "/luna/pc/search/track?"
+                    + pc30SearchQuery(
+                        keyword: keyword, cursor: cursor),
+                headers: pc30Headers, cookie: cookie),
+            SearchRoute(
+                name: "web",
+                url: Self.apiBase + "/luna/pc/search/track?"
+                    + baseQuery
+                    + "&aid=386088&device_platform=web"
+                    + "&channel=pc_web",
+                headers: plain(Self.uaBrowser134),
+                cookie: cookie),
+            SearchRoute(
+                name: "pc-app",
+                url: Self.apiBase + "/luna/pc/search/track?"
+                    + baseQuery + "&" + pcQuery(),
+                headers: plain(Self.uaPC), cookie: cookie),
+            SearchRoute(
+                name: "beta-mixed",
+                url: Self.betaBase + "/luna/search/mixed?"
+                    + minQuery,
+                headers: plain(Self.uaAndroid),
+                cookie: cookie),
         ]
         if cookie != nil {
-            routes.append(
-                ("android-min-guest",
-                 Self.apiBase + "/luna/search/track?"
+            routes.append(SearchRoute(
+                name: "android-min-guest",
+                url: Self.apiBase + "/luna/search/track?"
                     + minQuery,
-                 plain(Self.uaAndroidMin), nil))
-            routes.append(
-                ("mixed-pc-guest",
-                 Self.apiBase + "/luna/pc/search/mixed?"
+                headers: plain(Self.uaAndroidMin),
+                cookie: nil))
+            routes.append(SearchRoute(
+                name: "mixed-pc-guest",
+                url: Self.apiBase + "/luna/pc/search/mixed?"
                     + baseQuery + "&" + pcQuery(),
-                 plain(Self.uaPC), nil))
+                headers: plain(Self.uaPC), cookie: nil))
         }
-        // 胜程置首：分页/复搜不再逐程重撞死程。
+        // 胜程置首（块内）：sign-web 块恒在程链首位，
+        // 胜程是 sign-web 形则该形块内置首，是原生程
+        // 则原生块内置首（sign-web 冷却跳过时即全链
+        // 首位）；分页/复搜不逐程重撞死程。
         let winner = lastSearchRouteName
-        if !winner.isEmpty,
-           let index = routes.firstIndex(
-               where: { $0.name == winner }), index > 0 {
-            let route = routes.remove(at: index)
-            routes.insert(route, at: 0)
+        func winnerFirst(_ block: inout [SearchRoute]) {
+            if !winner.isEmpty,
+               let index = block.firstIndex(
+                   where: { $0.name == winner }), index > 0 {
+                let route = block.remove(at: index)
+                block.insert(route, at: 0)
+            }
         }
+        winnerFirst(&webRoutes)
+        winnerFirst(&routes)
+        // v154 冷却门（真值表见上）：跳过时只留一
+        // 段探针，原生程照常。
+        if signWebShouldSkip(cookiePresent: cookie != nil) {
+            // 翻页不重复刷 skip 段，首面一段定音。
+            if cursor == 0 {
+                noteAuthProbe(
+                    "search/sign-web cookie="
+                    + "\(cookie != nil ? 1 : 0) "
+                    + "outcome=skip-cooldown")
+            }
+            webRoutes = []
+        }
+        routes = webRoutes + routes
         let devFlag = deviceID.isEmpty ? 0 : 1
         var lastError: Error?
         var sawTrueEmpty = false
+        // v154 sign-web 块状态（冷却真值表见上）：
+        // webDead=某形抛错后余形跳过；webCompleted=
+        // 至少一形拿到 HTTP 响应；webTrueEmpty/
+        // webExpired 出现则不置冷却。
+        let webCount = routes.filter { $0.web }.count
+        var webDead = false
+        var webCompleted = false
+        var webTrueEmpty = false
+        var webExpired = false
+        func settleSignWebCooldown(webOk: Bool) {
+            guard webCount > 0 else { return }
+            if webOk {
+                clearSignWebCooldown()
+            } else if webCompleted, !webTrueEmpty,
+                      !webExpired {
+                noteSignWebRejected(
+                    cookiePresent: cookie != nil)
+            }
+        }
         for (routeIndex, route) in routes.enumerated() {
             let hasCookie = route.cookie != nil
+            if route.web, webDead {
+                noteAuthProbe(
+                    "search/\(route.name) cookie="
+                    + "\(hasCookie ? 1 : 0) dev=\(devFlag) "
+                    + "outcome=skip-web-dead")
+                continue
+            }
             do {
-                let resp = try await http(
-                    method: "GET", url: route.url,
-                    headers: route.headers, body: nil,
-                    cookie: route.cookie)
+                let resp: Resp
+                if route.web {
+                    resp = try await webSearchResp(route)
+                    if resp.http > 0 { webCompleted = true }
+                } else {
+                    resp = try await http(
+                        method: "GET", url: route.url,
+                        headers: route.headers, body: nil,
+                        cookie: route.cookie)
+                }
                 let songs = Self.parseSearchSongs(resp.json)
                 func probe(_ outcome: String) {
                     var extra = "cookie=\(hasCookie ? 1 : 0) "
@@ -1780,6 +2016,9 @@ final class SodaClient {
                             + " cl=\(resp.contentLength)"
                             + " sc=\(resp.setCookies.count)"
                     }
+                    if !resp.signNote.isEmpty {
+                        extra += " " + resp.signNote
+                    }
                     probeResp(
                         "search/\(route.name)", resp,
                         count: songs.count, keys: true,
@@ -1787,6 +2026,7 @@ final class SodaClient {
                 }
                 if let json = resp.json,
                    businessCode(json) == 1000016, hasCookie {
+                    if route.web { webExpired = true }
                     probe("expired-continue")
                     markExpired()
                     lastError = SodaFailure(
@@ -1796,6 +2036,7 @@ final class SodaClient {
                 }
                 if !songs.isEmpty {
                     probe("ok")
+                    settleSignWebCooldown(webOk: route.web)
                     lastSearchRouteName = route.name
                     if hasCookie, expiredFlag {
                         clearExpiredFlag()
@@ -1820,8 +2061,10 @@ final class SodaClient {
                    (200..<300).contains(resp.http), codeOk,
                    Self.hasResultGroups(resp.json) {
                     sawTrueEmpty = true
+                    if route.web { webTrueEmpty = true }
                     if routeIndex == routes.count - 1 {
                         probe("empty-ok-true")
+                        settleSignWebCooldown(webOk: false)
                         return []
                     }
                     probe("empty-ok-next")
@@ -1848,6 +2091,7 @@ final class SodaClient {
                         "search/\(route.name) outcome=cancel")
                     throw error
                 }
+                if route.web { webDead = true }
                 lastError = error
                 noteAuthProbe(
                     "search/\(route.name) cookie="
@@ -1856,12 +2100,56 @@ final class SodaClient {
                     + "err=\(probeErrorCode(error))")
             }
         }
+        settleSignWebCooldown(webOk: false)
         if sawTrueEmpty {
             noteAuthProbe("search outcome=empty-ok-fallback")
             return []
         }
         throw lastError ?? SodaFailure(
             code: 0, message: "汽水音乐搜索失败")
+    }
+
+    /// v154 sign-web 单形执行：runner 在 bdms 页面
+    /// 上下文 fetch，响应文本按原生程同口径解析成
+    /// Resp（分类/探针/胜程全复用 searchPage 循环）。
+    /// fresh 初始化探针段先于该形结果段落链；页面
+    /// 内轮换的会话 cookie 合并回存量会话（同原生
+    /// Set-Cookie 口径）。抛错码 -71xx 见上真值表。
+    private func webSearchResp(
+        _ route: SearchRoute
+    ) async throws -> Resp {
+        let result: SodaWebSearchResult
+        do {
+            result = try await SodaWebSearchRunner.shared
+                .fetch(
+                    url: route.url, headers: route.headers,
+                    cookie: route.cookie,
+                    sessionCookieNames: Self.sessionCookieNames)
+        } catch let error as SodaFailure
+            where error.code == -7103 || error.code == -7104 {
+            // 初始化已就绪、死在 fetch 本身，与初始化
+            // 失败（-7101/-7102/-7106）分开定音。
+            noteAuthProbe(
+                "search/sign-web page=ready "
+                + "outcome=fetch-fail err=\(error.code)")
+            throw error
+        }
+        if let initNote = result.initNote {
+            noteAuthProbe("search/sign-web " + initNote)
+        }
+        if !result.rotatedCookies.isEmpty {
+            mergeSessionCookies(result.rotatedCookies)
+        }
+        let data = Data(result.text.utf8)
+        let (json, parseNote) = Self.parseJSONBody(
+            data, encoding: "")
+        return Resp(
+            http: result.status, json: json, setCookies: [],
+            bodyLen: data.count, parseNote: parseNote,
+            contentType: result.contentType.lowercased(),
+            contentLength: -1,
+            signNote: result.signNote
+                + " ckinj=\(result.injectedCookies)")
     }
 
     /// 响应头形状探针形：只留类型 token 字符、
@@ -3876,4 +4164,648 @@ final class SodaClient {
         }
         return out
     }
+}
+
+/// v154 sign-web 单形结果：响应文本回 SodaClient
+/// 同口径解析；initNote 只在 fresh 初始化时有值；
+/// signNote 只记签名参数名；rotatedCookies 为页面
+/// 内轮换的会话 cookie（name=value，合并回存量
+/// 会话用，不进探针）。
+private struct SodaWebSearchResult {
+    var status: Int
+    var text: String
+    var contentType: String
+    var signNote: String
+    var initNote: String?
+    var injectedCookies: Int
+    var rotatedCookies: [String]
+}
+
+/// fetch 结果一次性续体盒：JS 完成 / Swift 超时 /
+/// 任务取消三路竞速，只许一路 resume（NSLock
+/// 守卫，三路线程不定）。
+private final class SodaWebSearchOnceBox {
+    private let lock = NSLock()
+    private var continuation:
+        CheckedContinuation<SodaWebSearchResult, Error>?
+    private var done = false
+
+    func install(
+        _ continuation:
+            CheckedContinuation<SodaWebSearchResult, Error>
+    ) {
+        lock.lock()
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    @discardableResult
+    func succeed(_ result: SodaWebSearchResult) -> Bool {
+        lock.lock()
+        guard !done, let continuation else {
+            lock.unlock()
+            return false
+        }
+        done = true
+        self.continuation = nil
+        lock.unlock()
+        continuation.resume(returning: result)
+        return true
+    }
+
+    @discardableResult
+    func fail(_ error: Error) -> Bool {
+        lock.lock()
+        guard !done, let continuation else {
+            lock.unlock()
+            return false
+        }
+        done = true
+        self.continuation = nil
+        lock.unlock()
+        continuation.resume(throwing: error)
+        return true
+    }
+}
+
+/// v154 本机签名执行器：隐藏 WKWebView 常驻复用，
+/// 官方 sdk-glue/bdms 在页面上下文给搜索 fetch
+/// 签名（初始化链与 SodaLoginView 登录页同口径，
+/// 唯一差异 bdms paths 加 '/luna'）。串行执行
+/// （mutex），翻页/复搜 warm 复用不重跑初始化；
+/// 初始化失败缓存 60 秒防逐形连撞；fetch 超时/
+/// JS 异常/内容进程终止拆页，下次重建。
+/// 探针只记事件/码/参数名，绝不记 cookie/token/
+/// 签名值（cookie 值只经 WKHTTPCookieStore 与
+/// rotatedCookies 回合并路径，不进日志）。
+@MainActor
+private final class SodaWebSearchRunner: NSObject,
+    WKNavigationDelegate {
+    static let shared = SodaWebSearchRunner()
+
+    private var webView: WKWebView?
+    private var ready = false
+    private var initFailure: (code: Int, at: Date)?
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    private override init() { super.init() }
+
+    func fetch(
+        url: String, headers: [String: String],
+        cookie: String?, sessionCookieNames: Set<String>
+    ) async throws -> SodaWebSearchResult {
+        await acquire()
+        do {
+            let result = try await fetchLocked(
+                url: url, headers: headers, cookie: cookie,
+                sessionCookieNames: sessionCookieNames)
+            release()
+            return result
+        } catch {
+            release()
+            throw error
+        }
+    }
+
+    // MARK: - 串行门
+    // 真值表：busy=否 → 占门直行；busy=是 → 入队
+    // 等待，release 时所有权直传队首（busy 不落
+    // 否）；等待中被取消 → 轮到时 fetchLocked 首检
+    // 取消抛 CancellationError 并释放，不发请求。
+
+    private func acquire() async {
+        if !busy {
+            busy = true
+            return
+        }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    private func release() {
+        if waiters.isEmpty {
+            busy = false
+        } else {
+            waiters.removeFirst().resume()
+        }
+    }
+
+    private func fetchLocked(
+        url: String, headers: [String: String],
+        cookie: String?, sessionCookieNames: Set<String>
+    ) async throws -> SodaWebSearchResult {
+        if Task.isCancelled { throw CancellationError() }
+        if let failure = initFailure,
+           Date().timeIntervalSince(failure.at) < 60 {
+            throw SodaClient.SodaFailure(
+                code: failure.code,
+                message: "汽水音乐本机签名初始化失败")
+        }
+        let webView = try ensureWebView()
+        let injected = await syncCookies(
+            cookie: cookie,
+            sessionCookieNames: sessionCookieNames)
+        var initNote: String?
+        if !ready {
+            do {
+                initNote = try await loadAndWaitReady(webView)
+            } catch let error as SodaClient.SodaFailure {
+                initFailure = (error.code, Date())
+                teardown()
+                throw error
+            }
+            // 取消不拆页：页面继续初始化，下次 fetch
+            // 接着轮询同一页状态。
+        }
+        var result: SodaWebSearchResult
+        do {
+            result = try await jsFetch(
+                webView, url: url, headers: headers)
+        } catch let error as SodaClient.SodaFailure
+            where error.code == -7103 || error.code == -7104 {
+            teardown()
+            throw error
+        }
+        result.initNote = initNote
+        result.injectedCookies = injected
+        if cookie != nil {
+            result.rotatedCookies = await harvestCookies(
+                sessionCookieNames: sessionCookieNames)
+        }
+        return result
+    }
+
+    // MARK: - 隐藏页挂载（同登录页：全尺寸垫底、
+    // alpha 0.01、不吃触摸，窗口尺寸与真机一致）
+
+    private func keyWindow() -> UIWindow? {
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+        return windows.first { $0.isKeyWindow } ?? windows.first
+    }
+
+    private func ensureWebView() throws -> WKWebView {
+        guard let window = keyWindow() else {
+            throw SodaClient.SodaFailure(
+                code: -7105,
+                message: "汽水音乐本机签名无可用窗口")
+        }
+        if let webView {
+            if webView.window == nil {
+                webView.removeFromSuperview()
+                webView.frame = window.bounds
+                window.addSubview(webView)
+            } else {
+                webView.frame = window.bounds
+            }
+            return webView
+        }
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default()
+        let webView = WKWebView(
+            frame: window.bounds, configuration: configuration)
+        webView.navigationDelegate = self
+        webView.isUserInteractionEnabled = false
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.alpha = 0.01
+        webView.accessibilityElementsHidden = true
+        webView.autoresizingMask = [
+            .flexibleWidth, .flexibleHeight,
+        ]
+        window.addSubview(webView)
+        self.webView = webView
+        ready = false
+        return webView
+    }
+
+    private func teardown() {
+        webView?.stopLoading()
+        webView?.removeFromSuperview()
+        webView?.navigationDelegate = nil
+        webView = nil
+        ready = false
+    }
+
+    // MARK: - WKNavigationDelegate
+    // 只许 api.qishui.com 主框架导航（自备页 baseURL
+    // 同域）；外跳一律取消，防 bdms/脚本把签名页
+    // 带走。页面被同域导航替换（path 非 "/"）或
+    // 内容进程终止 → ready 失效，下次 fetch 重建。
+
+    nonisolated func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        decisionHandler(
+            navigationAction.request.url?.host
+                == "api.qishui.com" ? .allow : .cancel)
+    }
+
+    nonisolated func webView(
+        _ webView: WKWebView, didFinish navigation: WKNavigation!
+    ) {
+        let path = webView.url?.path ?? ""
+        Task { @MainActor [weak self] in
+            guard let self, self.ready,
+                  !path.isEmpty, path != "/" else { return }
+            self.ready = false
+        }
+    }
+
+    nonisolated func webViewWebContentProcessDidTerminate(
+        _ webView: WKWebView
+    ) {
+        Task { @MainActor [weak self] in
+            self?.teardown()
+        }
+    }
+
+    // MARK: - Cookie 同步
+    // 真值表：有会话 → 存量 cookie 全量注入
+    // .qishui.com（覆盖 store 旧值，fetch 带当前
+    // 登录态）；无会话 → 删 store 内会话名 cookie
+    // （防旧登录残留冒充游客，ttwid 等设备 cookie
+    // 保留）。注入数回探针 ckinj 定音注入成败。
+
+    private func allCookies(
+        _ store: WKHTTPCookieStore
+    ) async -> [HTTPCookie] {
+        await withCheckedContinuation { continuation in
+            store.getAllCookies {
+                continuation.resume(returning: $0)
+            }
+        }
+    }
+
+    private func syncCookies(
+        cookie: String?, sessionCookieNames: Set<String>
+    ) async -> Int {
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        guard let cookie else {
+            for stale in await allCookies(store)
+            where stale.domain.hasSuffix("qishui.com")
+                && sessionCookieNames.contains(stale.name) {
+                await withCheckedContinuation {
+                    (continuation:
+                        CheckedContinuation<Void, Never>) in
+                    store.delete(stale) {
+                        continuation.resume()
+                    }
+                }
+            }
+            return 0
+        }
+        var injected = 0
+        let jar = SodaClient.parseCookieString(cookie)
+        for (name, value) in jar where !value.isEmpty {
+            guard let httpCookie = HTTPCookie(properties: [
+                .domain: ".qishui.com",
+                .path: "/",
+                .name: name,
+                .value: value,
+                .secure: "TRUE",
+                .expires: Date().addingTimeInterval(
+                    30 * 24 * 3600),
+            ]) else { continue }
+            await withCheckedContinuation {
+                (continuation: CheckedContinuation<Void, Never>) in
+                store.setCookie(httpCookie) {
+                    continuation.resume()
+                }
+            }
+            injected += 1
+        }
+        return injected
+    }
+
+    private func harvestCookies(
+        sessionCookieNames: Set<String>
+    ) async -> [String] {
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        return await allCookies(store)
+            .filter {
+                $0.domain.hasSuffix("qishui.com")
+                    && sessionCookieNames.contains($0.name)
+                    && !$0.value.isEmpty
+            }
+            .map { "\($0.name)=\($0.value)" }
+    }
+
+    // MARK: - 初始化（sdk-glue → _SdkGlueInit →
+    // bdms 就绪 → ttwid，同登录页口径；状态机在
+    // 页面 JS，Swift 200ms 轮询 __sodaState）
+
+    private func loadAndWaitReady(
+        _ webView: WKWebView
+    ) async throws -> String {
+        webView.loadHTMLString(
+            Self.pageHTML,
+            baseURL: URL(string: "https://api.qishui.com/"))
+        let deadline = Date().addingTimeInterval(25)
+        while Date() < deadline {
+            if Task.isCancelled { throw CancellationError() }
+            let rawState = try? await webView
+                .evaluateJavaScript("window.__sodaState||'boot'")
+            let state = (rawState ?? nil) as? String ?? "boot"
+            if state == "ready" {
+                ready = true
+                initFailure = nil
+                let rawInfo = try? await webView
+                    .evaluateJavaScript("window.__sodaInfo||''")
+                let info = (rawInfo ?? nil) as? String ?? ""
+                return "init=ready " + Self.sanitizeInfo(info)
+            }
+            if state.hasPrefix("err:") {
+                throw SodaClient.SodaFailure(
+                    code: Self.initErrorCode(state),
+                    message: "汽水音乐本机签名初始化失败")
+            }
+            try await Task.sleep(nanoseconds: 200_000_000)
+        }
+        throw SodaClient.SodaFailure(
+            code: -7102,
+            message: "汽水音乐本机签名初始化超时")
+    }
+
+    private static func initErrorCode(_ state: String) -> Int {
+        switch state {
+        case "err:sdk-load": return -7101
+        case "err:sdk-init": return -7106
+        default: return -7102
+        }
+    }
+
+    /// init 探针形状清洗：JS 侧只拼事件/码/键名，
+    /// Swift 侧再过滤字符集并封顶，双保险不让
+    /// 任何值进探针。
+    private static func sanitizeInfo(_ info: String) -> String {
+        let allowed = Set(
+            "abcdefghijklmnopqrstuvwxyz"
+            + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+            + "=._+- ")
+        let cleaned = String(
+            info.filter { allowed.contains($0) }.prefix(220))
+        return cleaned.isEmpty ? "ms=-" : cleaned
+    }
+
+    // MARK: - 页面上下文 fetch
+    // JS 侧 AbortController 12 秒、Swift 侧 15 秒
+    // 超时拆页、取消即抛（JS fetch 自行收尾，页面
+    // 保留 warm）。status=0 是 JS 网络异常形状，
+    // 不抛错、回 Resp 走 fail-next 分类，sign 形状
+    // 一并定音。
+
+    private func jsFetch(
+        _ webView: WKWebView, url: String,
+        headers: [String: String]
+    ) async throws -> SodaWebSearchResult {
+        let box = SodaWebSearchOnceBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<
+                    SodaWebSearchResult, Error>) in
+                box.install(continuation)
+                webView.callAsyncJavaScript(
+                    Self.fetchJS,
+                    arguments: ["url": url, "headers": headers],
+                    in: nil, in: .page
+                ) { result in
+                    switch result {
+                    case .success(let value):
+                        if let parsed = Self.parseFetchResult(
+                            value) {
+                            box.succeed(parsed)
+                        } else {
+                            box.fail(SodaClient.SodaFailure(
+                                code: -7103,
+                                message: "汽水音乐本机签名"
+                                    + "请求异常"))
+                        }
+                    case .failure:
+                        box.fail(SodaClient.SodaFailure(
+                            code: -7103,
+                            message: "汽水音乐本机签名请求异常"))
+                    }
+                }
+                Task { @MainActor in
+                    try? await Task.sleep(
+                        nanoseconds: 15_000_000_000)
+                    box.fail(SodaClient.SodaFailure(
+                        code: -7104,
+                        message: "汽水音乐本机签名请求超时"))
+                }
+            }
+        } onCancel: {
+            box.fail(CancellationError())
+        }
+    }
+
+    private static func parseFetchResult(
+        _ value: Any
+    ) -> SodaWebSearchResult? {
+        guard let dict = value as? [String: Any] else {
+            return nil
+        }
+        let status = (dict["status"] as? NSNumber)?.intValue ?? 0
+        let rt = (dict["rt"] as? NSNumber)?.intValue ?? 0
+        let params = Set(
+            ((dict["params"] as? String) ?? "")
+                .split(separator: ",").map(String.init))
+        let signNames = [
+            "msToken", "a_bogus", "X-Bogus",
+            "_signature", "ms_token",
+        ].filter { params.contains($0) }
+        var signNote = "rt=\(rt) sign="
+            + (signNames.isEmpty
+                ? "none" : signNames.joined(separator: "+"))
+        let jsError = (dict["err"] as? String) ?? ""
+        if !jsError.isEmpty {
+            let cleaned = String(
+                jsError.filter { $0.isLetter }.prefix(24))
+            signNote += " jserr="
+                + (cleaned.isEmpty ? "err" : cleaned)
+        }
+        return SodaWebSearchResult(
+            status: status,
+            text: (dict["text"] as? String) ?? "",
+            contentType: (dict["ct"] as? String) ?? "",
+            signNote: signNote, initNote: nil,
+            injectedCookies: 0, rotatedCookies: [])
+    }
+
+    /// 页面 fetch 体（callAsyncJavaScript 函数体，
+    /// url/headers 为注入参数）：fetch 前清 resource
+    /// timing，fetch 后读最终 URL 参数名（只名不值）
+    /// 判 bdms 是否给 /luna 加签名参；不包装 fetch，
+    /// bdms 环境与登录页同等干净。
+    private static let fetchJS = #"""
+    if (window.performance
+        && performance.clearResourceTimings) {
+      performance.clearResourceTimings();
+    }
+    var ctl = (window.AbortController
+      ? new AbortController() : null);
+    var timer = ctl
+      ? setTimeout(function(){ ctl.abort(); }, 12000) : 0;
+    function timingParams(){
+      try {
+        var entries = performance
+          .getEntriesByType('resource');
+        for (var i = entries.length - 1; i >= 0; i--) {
+          var name = entries[i].name || '';
+          if (name.indexOf('/search/') >= 0) {
+            var names = [];
+            new URL(name).searchParams
+              .forEach(function(v, k){ names.push(k); });
+            return {rt:1, params:names.join(',')};
+          }
+        }
+      } catch (e) {}
+      return {rt:0, params:''};
+    }
+    try {
+      var opts = {method:'GET', headers:headers,
+        credentials:'include', redirect:'follow'};
+      if (ctl) opts.signal = ctl.signal;
+      var r = await fetch(url, opts);
+      var text = await r.text();
+      if (timer) clearTimeout(timer);
+      var t = timingParams();
+      return {status:r.status, text:text,
+        ct:(r.headers.get('content-type') || ''),
+        rt:t.rt, params:t.params};
+    } catch (e) {
+      if (timer) clearTimeout(timer);
+      var t2 = timingParams();
+      return {status:0, text:'', ct:'',
+        err:String((e && e.name) || 'err'),
+        rt:t2.rt, params:t2.params};
+    }
+    """#
+
+    /// 签名页 HTML：动态加载官方 sdk-glue →
+    /// _SdkGlueInit（self aid/pageId 同登录实证值，
+    /// bdms paths 在登录 ['/passport'] 基础上加
+    /// '/luna'）→ 等 bdms.init 就绪 → ttwid
+    /// check/register（同登录口径，失败不阻断）
+    /// → ready。状态机写 window.__sodaState，
+    /// ready 形状写 window.__sodaInfo（只事件/码/
+    /// 键名，不记 cookie/token/签名值）。
+    private static let pageHTML = #"""
+    <!DOCTYPE html><html><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    </head><body>
+    <script>
+    (function(){
+    var t0=Date.now();
+    window.__sodaState='boot';
+    window.__sodaInfo='';
+    function setState(s){window.__sodaState=s;}
+    function zt(){return window.$SECURE_VERSION?1:0;}
+    function bd(){var m=window._sdkGlueVersionMap;
+      return (m&&m.bdmsVersion)?1:0;}
+    function finishReady(ttwidCode){
+      if(window.__sodaState==='ready')return;
+      var keys='none';
+      try{var ks=Object.keys(window.bdms||{});
+        if(ks.length)keys=ks.slice(0,16).join('+');}catch(e){}
+      var ck='none';
+      try{var names=document.cookie.split(';')
+        .map(function(p){return p.split('=')[0].trim();})
+        .filter(function(n){return n;});
+        if(names.length)ck=names.join('+').substring(0,80);
+      }catch(e){}
+      window.__sodaInfo='ms='+(Date.now()-t0)
+        +' zt='+zt()+' bd='+bd()
+        +' ttwid='+ttwidCode+' keys='+keys+' ck='+ck;
+      setState('ready');
+    }
+    function fetchJSON(url,opts){
+      opts=opts||{};
+      opts.credentials='include';
+      if(window.AbortController){
+        var ctl=new AbortController();
+        opts.signal=ctl.signal;
+        setTimeout(function(){ctl.abort();},8000);
+      }
+      return fetch(url,opts).then(function(r){return r.json();});
+    }
+    function ttwid(){
+      setState('ttwid');
+      var body={aid:386088,service:'api.qishui.com',
+        host:'https://api.qishui.com',unionHost:'',
+        union:false,needFid:false,fid:'',
+        migrate_priority:0};
+      fetchJSON('https://api.qishui.com/ttwid/check/',
+        {method:'POST',
+         headers:{'Content-Type':'application/json'},
+         body:JSON.stringify(body)})
+      .then(function(j){
+        if(j&&j.status_code>1001){
+          body.migrate_info=j.migrate_info;
+          return fetchJSON(
+            'https://api.qishui.com/ttwid/register/',
+            {method:'POST',
+             headers:{'Content-Type':'application/json'},
+             body:JSON.stringify(body)})
+            .then(function(j2){
+              finishReady(j2?j2.status_code:'?');});
+        }
+        finishReady(j?j.status_code:'?');
+      })
+      .catch(function(e){finishReady('err');});
+    }
+    function loadSdk(){
+      setState('sdk-loading');
+      var done=false;
+      var script=document.createElement('script');
+      script.charset='utf-8';
+      script.src='https://lf-headquarters-speed.yhgfb-cn-static.com'
+        +'/obj/rc-client-security/web/glue/1.0.0.36/sdk-glue.js';
+      var timer=setTimeout(function(){
+        if(done)return;done=true;
+        setState('err:sdk-load');
+      },20000);
+      script.onload=function(){
+        if(done)return;done=true;clearTimeout(timer);
+        if(typeof window._SdkGlueInit!=='function'){
+          setState('err:sdk-init');return;
+        }
+        setState('glue-init');
+        try{
+          window._SdkGlueInit({self:{aid:386088,pageId:24554},
+            bdms:{aid:386088,paths:['/luna','/passport']}});
+        }catch(e){
+          setState('err:sdk-init');return;
+        }
+        setState('bdms-wait');
+        var wait0=Date.now();
+        (function waitBdms(){
+          var loading=window._SdkGlueLoadingMap
+            &&window._SdkGlueLoadingMap.bdms;
+          if(window.bdms
+              &&typeof window.bdms.init==='function'
+              &&!loading){
+            ttwid();return;
+          }
+          if(Date.now()-wait0>20000){
+            setState('err:bdms-timeout');return;
+          }
+          setTimeout(waitBdms,100);
+        })();
+      };
+      script.onerror=function(){
+        if(done)return;done=true;clearTimeout(timer);
+        setState('err:sdk-load');
+      };
+      document.head.appendChild(script);
+    }
+    loadSdk();
+    })();
+    </script>
+    </body></html>
+    """#
 }

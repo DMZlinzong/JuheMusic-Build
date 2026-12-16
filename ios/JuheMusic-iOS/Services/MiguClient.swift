@@ -21,6 +21,15 @@ final class MiguClient {
     private let defaults = UserDefaults.standard
     private let lock = NSLock()
     private var lyricURLCache: [String: String] = [:]
+    /// v154：定性版权下架短时记忆（key=歌 id+版权 id+
+    /// 内容 id+登录有无，值=判死时刻，TTL 5 分钟）。
+    /// 只存「多程一致 440000+版权文案」的定性结论：
+    /// 外层 AudioSourceResolver 对咪咕仍按音质/Dolby
+    /// 多轮重试取址（不在本文件），无记忆时一首版权
+    /// 歌要把全部候选程重走数轮才抛错、拖慢跳歌与
+    /// 跨平台救援；有记忆后重试轮次立即同文案抛错。
+    /// 登录状态变化 key 即变，不误杀重登后的重试。
+    private var copyrightDeadCache: [String: Date] = [:]
     private var fingerprintCache: (value: String, at: Date)?
 
     // MARK: - 探针 mg-
@@ -530,9 +539,16 @@ final class MiguClient {
     /// music-get 协议事实，带真实 copyrightId，
     /// 不用 copyrightId=0 绕墙）→ LQ 低档。
     /// 任一程出 url 即播（含试听片段）；全程无 url
-    /// 按 cannotCode/dialog/440000 给明确文案，
-    /// 会员专属不绕墙。每程探针 route/tone/code/
-    /// cannot/url/dialog 摘要（截 30 字）。
+    /// 按 dialog/code 分类给明确文案（见 resolvePlayURL
+    /// 尾部真值表），会员专属不绕墙。每程探针
+    /// route/tone/code/cannot/url/dialog 摘要（截 30
+    /// 字）+ ref 分类，只记事件/码，不记 token。
+    /// v153 真机实证：部分歌各程 code=440000、
+    /// dialog=「应版权方要求，该内容已经无法提供」
+    /// url=0（pc/android/anon/listen-url 全同），
+    /// LQ code=444001 资源类型错误——版权下架是
+    /// 内容级真不能播，不是登录/会员问题，文案与
+    /// 判死都按此分清，不误报登录过期。
     private struct ListenRoute {
         let name: String
         let base: String
@@ -556,11 +572,116 @@ final class MiguClient {
             style: route.style)
     }
 
+    /// v154 单程拒绝分类（探针 ref= 与全灭文案共用）。
+    /// 真值表（按序首命中）：
+    /// code=440000 且 dialog 含「版权」+无法提供/
+    ///   下架/无法播放/不能播放 → copyright（定性
+    ///   版权下架，唯一可提前判死/入记忆类；v153
+    ///   实证文案「应版权方要求，该内容已经无法
+    ///   提供」命中；纯提版权无下架语义不判死）；
+    /// dialog 含「版权」+无法提供/下架/无法播放
+    ///   但 code 非 440000 → copyrightDialog
+    ///   （文案同版权下架，不判死、不入记忆；
+    ///   纯提版权无下架语义不算，防会员文案误判）；
+    /// dialog 含「下架/无法提供」→ removed；
+    /// code=290001 或 dialog 登录失效/过期/重新登录
+    ///   → expired；cannotCode 会员码或 dialog
+    ///   会员/白金/畅听 → vip；dialog 请/需要登录
+    ///   → login；code=444001 或 dialog 资源类型
+    ///   → resource（音质档位级，LQ 实证，不判歌死）；
+    /// code=440000 无文案 → refused；其余 → other。
+    private enum RefusalKind: String {
+        case copyright, copyrightDialog = "copyright-dialog"
+        case removed, expired, vip, login, resource
+        case refused, other, network, parse
+    }
+
+    private static func refusalKind(
+        code: String, cannotCode: String, dialog: String
+    ) -> RefusalKind {
+        let copyrightRemoved = dialog.contains("版权")
+            && (dialog.contains("无法提供")
+                || dialog.contains("下架")
+                || dialog.contains("无法播放")
+                || dialog.contains("不能播放"))
+        if code == "440000", copyrightRemoved {
+            return .copyright
+        }
+        if copyrightRemoved { return .copyrightDialog }
+        if dialog.contains("下架")
+            || dialog.contains("无法提供") {
+            return .removed
+        }
+        if code == "290001"
+            || dialog.contains("登录已失效")
+            || dialog.contains("登录失效")
+            || dialog.contains("登录过期")
+            || dialog.contains("重新登录") {
+            return .expired
+        }
+        if ["440013", "440022", "440014"].contains(cannotCode)
+            || dialog.contains("会员")
+            || dialog.contains("白金")
+            || dialog.contains("畅听") {
+            return .vip
+        }
+        if dialog.contains("请登录")
+            || dialog.contains("需要登录")
+            || dialog.contains("未登录") {
+            return .login
+        }
+        if code == "444001"
+            || dialog.contains("资源类型") {
+            return .resource
+        }
+        if code == "440000" { return .refused }
+        return .other
+    }
+
+    private func copyrightDeadKey(
+        song: Song, token: String?
+    ) -> String {
+        "\(song.id)|\(song.miguCopyrightId ?? "")"
+            + "|\(song.miguContentId ?? "")"
+            + "|\(token == nil ? 0 : 1)"
+    }
+
+    private func copyrightDeadHit(
+        song: Song, token: String?
+    ) -> Bool {
+        let key = copyrightDeadKey(song: song, token: token)
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        copyrightDeadCache = copyrightDeadCache.filter {
+            now.timeIntervalSince($0.value) < 300
+        }
+        return copyrightDeadCache[key] != nil
+    }
+
+    private func markCopyrightDead(
+        song: Song, token: String?
+    ) {
+        let key = copyrightDeadKey(song: song, token: token)
+        lock.lock()
+        copyrightDeadCache[key] = Date()
+        lock.unlock()
+    }
+
     func resolvePlayURL(
         song: Song, session: MusicSession?,
         quality: AudioQuality
     ) async throws -> AudioSource {
         let token = session?.credential
+        // v154：定性版权下架 5 分钟内同登录状态直接
+        // 同文案抛错（外层多轮重试快速失败，救援/
+        // 跳歌不被无谓程数拖住；抛错类型与全程走完
+        // 一致，PlaybackService 照常触发严格救援）。
+        if copyrightDeadHit(song: song, token: token) {
+            noteAuthProbe("play fail kind=copyright cached=1")
+            throw MiguError.message(
+                "咪咕版权下架，这首歌在咪咕已无法播放")
+        }
         let pc = "https://app.c.nf.migu.cn/MIGUM3.0/strategy/pc/listen/v1.0"
         let legacy = "https://app.c.nf.migu.cn/MIGUM2.0/v2.0/content/listen-url"
         var routes: [ListenRoute] = []
@@ -601,16 +722,41 @@ final class MiguClient {
         var sawVIP = false
         var saw440000 = false
         var sawExpired = false
-        var lastDialog = ""
+        var sawLogin = false
+        var sawRemoved = false
+        var sawCopyrightDialog = false
+        var sawResource = false
+        var networkCount = 0
+        var parseCount = 0
+        var triedCount = 0
+        var copyrightCount = 0
+        var copyrightRouteNames: Set<String> = []
+        var allTriedCopyright = true
+        var lastOtherDialog = ""
+        var codeChain: [String] = []
         for route in routes {
+            triedCount += 1
             let json: [String: Any]
             do {
                 json = try await listen(song: song, route: route)
             } catch {
                 if error is CancellationError { throw error }
+                // 传输/解析失败只记分类，不记原始错误串
+                // （防 URL/凭证类信息进探针）。
+                let text = error.localizedDescription
+                let kind: RefusalKind =
+                    text.contains("响应不可解析")
+                    ? .parse : .network
+                if kind == .parse {
+                    parseCount += 1
+                } else {
+                    networkCount += 1
+                }
+                allTriedCopyright = false
+                codeChain.append(kind.rawValue)
                 noteAuthProbe(
                     "play route=\(route.name) tone=\(route.tone) "
-                    + "err=\(String(error.localizedDescription.prefix(40)))")
+                    + "ref=\(kind.rawValue) url=0")
                 continue
             }
             let code = Self.str(json, "code")
@@ -632,11 +778,15 @@ final class MiguClient {
                 ? "-"
                 : String(dialog.prefix(30))
                     .replacingOccurrences(of: " ", with: "_")
+            let kind = Self.refusalKind(
+                code: code, cannotCode: cannotCode,
+                dialog: dialog)
             noteAuthProbe(
                 "play route=\(route.name) tone=\(route.tone) "
                 + "code=\(code.isEmpty ? "-" : code) "
                 + "cannot=\(cannotCode.isEmpty ? "-" : cannotCode) "
                 + "url=\(urlText.isEmpty ? 0 : 1) "
+                + "ref=\(urlText.isEmpty ? kind.rawValue : "ok") "
                 + "dialog=\(dialogProbe)")
             if !urlText.isEmpty,
                let url = Song.normalizedCoverURL(urlText) {
@@ -652,41 +802,161 @@ final class MiguClient {
                     quality: quality, isDolby: false,
                     isFromCache: false, cacheKey: nil)
             }
-            if ["440013", "440022", "440014"]
-                .contains(cannotCode)
-                || dialog.contains("会员")
-                || dialog.contains("白金") {
-                sawVIP = true
-            }
+            codeChain.append(code.isEmpty ? "-" : code)
             if code == "440000" { saw440000 = true }
-            if code == "290001" { sawExpired = true }
-            if !dialog.isEmpty { lastDialog = dialog }
+            switch kind {
+            case .copyright:
+                copyrightCount += 1
+                copyrightRouteNames.insert(route.name)
+            case .copyrightDialog:
+                sawCopyrightDialog = true
+                allTriedCopyright = false
+            case .removed:
+                sawRemoved = true
+                allTriedCopyright = false
+            case .expired:
+                // anon 探针程无 token，其登录类文案不
+                // 代表会话状态，不计（防误报登录过期）。
+                if route.token != nil || token == nil {
+                    sawExpired = true
+                }
+                allTriedCopyright = false
+            case .vip:
+                sawVIP = true
+                allTriedCopyright = false
+            case .login:
+                if route.token != nil || token == nil {
+                    sawLogin = true
+                }
+                allTriedCopyright = false
+            case .resource:
+                sawResource = true
+                allTriedCopyright = false
+            case .refused:
+                if !dialog.isEmpty {
+                    lastOtherDialog = dialog
+                }
+                allTriedCopyright = false
+            case .other:
+                if !dialog.isEmpty {
+                    lastOtherDialog = dialog
+                }
+                allTriedCopyright = false
+            case .network, .parse:
+                allTriedCopyright = false
+            }
+            // v154 提前判死真值表（防误杀）：
+            // 已试程全部 copyright（440000+版权文案
+            // 一致）且 ≥2 程且跨 ≥2 种程名
+            // （pc/android/anon/listen-url 至少两种，
+            // 同程名换音质不算独立证据）→ 定性版权
+            // 下架，余程不再发（LQ 只会回 444001）；
+            // 任一程非 copyright（会员/网络/其他码）
+            // → 不判死，走完全程再分类；
+            // 单程 copyright → 不判死，继续试余程。
+            if allTriedCopyright, copyrightCount >= 2,
+               copyrightRouteNames.count >= 2 {
+                markCopyrightDead(song: song, token: token)
+                noteAuthProbe(
+                    "play fail kind=copyright "
+                    + "tried=\(triedCount)/\(routes.count) "
+                    + "codes=\(codeChain.joined(separator: ",")) "
+                    + "early=1")
+                throw MiguError.message(
+                    "咪咕版权下架，这首歌在咪咕已无法播放")
+            }
         }
-        // 全程无 url 真值表（不裸码）：
-        // 登录失效 > 会员专属 > 440000 拒绝 > 服务端文案。
+        // v154 全程无 url 文案真值表（不裸码，码只进
+        // 探针；版权优先于登录/会员，防误报登录过期）：
+        // 任一程 copyright/copyrightDialog
+        //   → 咪咕版权下架（全程一致定性时入 5 分钟
+        //     记忆；混合程只报文案不入记忆）；
+        // removed → 已下架；expired（290001/失效文案）
+        //   → 登录失效；login → 需要登录；
+        // vip → 会员专属（未登录/已登录分文案）；
+        // other dialog → 服务端原话；
+        // 440000 无文案 → 拒绝且未说明原因（不猜会员）；
+        // resource 且无传输失败 → 资源类型错误；
+        // 有 network → 网络失败（resource 只是 LQ 档
+        //   位信息，不掩盖高档位网络未知）；
+        // parse → 响应异常；其余 → 未返回地址。
+        // 抛错一律 MiguError.message：MusicSourceAPI
+        // 原样上抛，PlaybackService.enterFailedState
+        // 无条件 noteFailureAndScheduleSkip（2 秒跳
+        // 下一首 + 后台严格跨平台救援补播），版权
+        // 下架属真不能播、照常触发救援，不被吞。
+        let summary = "tried=\(triedCount)/\(routes.count) "
+            + "codes=\(codeChain.joined(separator: ","))"
+        if copyrightCount > 0 || sawCopyrightDialog {
+            if allTriedCopyright, copyrightCount >= 2,
+               copyrightRouteNames.count >= 2 {
+                markCopyrightDead(song: song, token: token)
+            }
+            noteAuthProbe(
+                "play fail kind=copyright \(summary)")
+            throw MiguError.message(
+                "咪咕版权下架，这首歌在咪咕已无法播放")
+        }
+        if sawRemoved {
+            noteAuthProbe("play fail kind=removed \(summary)")
+            throw MiguError.message(
+                "咪咕这首歌已下架，无法播放")
+        }
         if sawExpired {
+            noteAuthProbe("play fail kind=expired \(summary)")
             throw MiguError.message(
                 "咪咕登录已失效，请重新登录后再播")
         }
+        if sawLogin {
+            noteAuthProbe("play fail kind=login \(summary)")
+            throw MiguError.message(
+                "咪咕这首歌需要登录后播放，请先登录咪咕账号")
+        }
         if sawVIP {
+            noteAuthProbe("play fail kind=vip \(summary)")
             throw MiguError.message(
                 token == nil
                     ? "咪咕这首歌需要会员，请先登录咪咕账号"
-                    : "咪咕这首歌需要会员，当前账号无法播放整曲")
+                    : "咪咕这首歌需要会员专属权益，"
+                        + "当前账号无法播放整曲")
+        }
+        if !lastOtherDialog.isEmpty {
+            noteAuthProbe("play fail kind=other \(summary)")
+            throw MiguError.message(
+                "咪咕无法播放：\(lastOtherDialog)")
         }
         if saw440000 {
+            noteAuthProbe("play fail kind=refused \(summary)")
             throw MiguError.message(
-                token == nil
-                    ? "咪咕拒绝取址：这首歌可能需要登录或会员，"
-                        + "或已下架"
-                    : "咪咕拒绝取址：这首歌可能需要会员/畅听"
-                        + "权益未生效，或已下架；请在咪咕官方"
-                        + " App 确认权益后重试")
+                "咪咕拒绝播放这首歌，服务端未说明原因"
+                    + "（可能已下架或权益未生效）")
         }
+        if sawResource, networkCount == 0, parseCount == 0 {
+            noteAuthProbe("play fail kind=resource \(summary)")
+            throw MiguError.message(
+                "咪咕该播放资源不可用（资源类型错误），"
+                    + "这首歌暂时无法播放")
+        }
+        if networkCount > 0 {
+            noteAuthProbe("play fail kind=network \(summary)")
+            throw MiguError.message(
+                "咪咕网络请求失败，请检查网络后重试")
+        }
+        if parseCount > 0 {
+            noteAuthProbe("play fail kind=parse \(summary)")
+            throw MiguError.message(
+                "咪咕服务端响应异常，请稍后重试")
+        }
+        if sawResource {
+            noteAuthProbe("play fail kind=resource \(summary)")
+            throw MiguError.message(
+                "咪咕该播放资源不可用（资源类型错误），"
+                    + "这首歌暂时无法播放")
+        }
+        noteAuthProbe("play fail kind=unknown \(summary)")
         throw MiguError.message(
-            lastDialog.isEmpty
-                ? "咪咕未返回播放地址（可能已下架）"
-                : "咪咕无法播放：\(lastDialog)")
+            "咪咕未返回播放地址，这首歌暂时无法播放"
+                + "（可能已下架）")
     }
 
     func lyrics(
