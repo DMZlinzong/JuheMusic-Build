@@ -769,7 +769,9 @@ final class PlaybackService: NSObject, ObservableObject {
             let asset = AVURLAsset(
                 url: url,
                 options: [
-                    AVURLAssetHTTPHeaderFieldsKey:
+                    // Xcode 26 SDK 已无此常量符号，用其
+                    // 原始键名字符串（值即键名本身）。
+                    "AVURLAssetHTTPHeaderFieldsKey":
                         KugouLiteClient.playbackHeaders,
                 ])
             item = AVPlayerItem(asset: asset)
