@@ -15469,6 +15469,17 @@ def main():
             print(f"icons: {len(sizes)} files from {src} -> {OUT}")
             return
         except ImportError:
+            # macOS CI 无 Pillow 时用系统 sips 缩放
+            import shutil
+            import subprocess
+            if shutil.which("sips"):
+                for px in sizes:
+                    subprocess.run(
+                        ["sips", "-z", str(px), str(px), src,
+                         "--out", os.path.join(OUT, f"icon-{px}.png")],
+                        check=True, capture_output=True)
+                print(f"icons: {len(sizes)} files via sips -> {OUT}")
+                return
             if all(os.path.exists(os.path.join(OUT, f"icon-{px}.png"))
                    for px in sizes):
                 print(f"icons: keep committed PNGs in {OUT} (no Pillow)")
