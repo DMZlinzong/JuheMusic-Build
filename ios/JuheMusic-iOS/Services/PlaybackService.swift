@@ -126,6 +126,13 @@ final class PlaybackService: NSObject, ObservableObject {
     /// 中途失败两路观察者，同代次只记一次（一次浮窗、
     /// 一次计数、一次调度），防双弹双跳。
     private var failureNotedGeneration = 0
+    /// v151：概念版候选重试记账——同一 playGeneration
+    /// 内 item 加载失败先按 KugouLiteClient 候选序
+    /// 换下一候选（backupUrl 等）重试，至多 3 次；
+    /// 候选尽/非概念版才走失败汇合（浮窗+救援+跳歌）。
+    /// 新一发 play 代次变化即重置计数。
+    private var candidateRetryGeneration = 0
+    private var candidateRetryCount = 0
     /// v149 跨平台严格兜底（用户主聊天定版）：
     /// 无法播放先切下一首正常播、不卡等搜索；后台
     /// 严格按歌名+歌手+版本在其他五平台找可播版；
@@ -238,7 +245,9 @@ final class PlaybackService: NSObject, ObservableObject {
             currentQualityText = source.isFromCache
                 ? "本地缓存"
                 : Self.qualityText(for: source.quality)
-            startItem(url: source.url, song: song, startAt: startAt)
+            startItem(
+                url: source.url, song: song, startAt: startAt,
+                generation: generation)
             await loadLyrics(for: song, generation: generation)
         } catch {
             guard generation == playGeneration else { return }
@@ -333,7 +342,7 @@ final class PlaybackService: NSObject, ObservableObject {
             for: song)
         guard let candidate else {
             AppNotice.shared.show(
-                "「\(song.title)」其他平台无严格匹配可播版本")
+                "「\(KugouLiteClient.strippedAudioExtension(song.title))」其他平台无严格匹配可播版本")
             return
         }
         let candidateKey = Self.rescueKey(candidate)
@@ -387,7 +396,11 @@ final class PlaybackService: NSObject, ObservableObject {
         let order: [MusicSource] = [
             .kugouLite, .migu, .netease, .qq, .kugou, .qishui,
         ].filter { $0 != song.source }
-        let keyword = song.title + " " + song.artist
+        // v151：存量歌名带 .mp3 后缀时搜索词先清洗，
+        // 否则各平台搜不到严格匹配（真机实证）。
+        let keyword = KugouLiteClient
+            .strippedAudioExtension(song.title)
+            + " " + song.artist
         var bySource: [MusicSource: [Song]] = [:]
         await withTaskGroup(
             of: (MusicSource, [Song]).self
@@ -451,7 +464,13 @@ final class PlaybackService: NSObject, ObservableObject {
     private static func titleParts(
         _ title: String
     ) -> (base: String, tags: Set<String>) {
-        let lower = title.lowercased()
+        // v151：归一先剥音频后缀——「阿拉斯加海湾
+        // .mp3」与「阿拉斯加海湾」须同 base（此前
+        // 只去标点留 mp3 三字母，严格匹配必 miss）。
+        // 真值表：「歌.mp3」→歌；「歌（Live）.flac」
+        // → base 歌 + tags{live}；「Mr. Big」不变。
+        let lower = KugouLiteClient
+            .strippedAudioExtension(title).lowercased()
         var tags = Set<String>()
         for (word, tag) in versionTags where lower.contains(word) {
             tags.insert(tag)
@@ -729,8 +748,34 @@ final class PlaybackService: NSObject, ObservableObject {
 
     // MARK: - 内部
 
-    private func startItem(url: URL, song: Song, startAt: TimeInterval) {
-        let item = AVPlayerItem(url: url)
+    /// v151 播放器层真值表（概念版，v150 取址全绿
+    /// 播不出后补）：
+    /// | item 状态 | 候选 | 动作 |
+    /// | failed | stash 有下一候选且本代次重试<3 |
+    ///   探针记 playerfail 后同代次换候选重试，
+    ///   不弹浮窗、不触发救援、不记失败计数 |
+    /// | failed | 候选尽/重试满/非概念版 | 原失败
+    ///   汇合（浮窗+救援+2 秒跳歌） |
+    /// | readyToPlay | — | 清失败计数与候选重试计数 |
+    /// 概念版 asset 带与预检同款 UA/Referer 头
+    /// （裸 AVPlayerItem 无头，CDN 防盗链时必挂；
+    /// 其余平台不动，避免回归）。
+    private func startItem(
+        url: URL, song: Song, startAt: TimeInterval,
+        generation: Int
+    ) {
+        let item: AVPlayerItem
+        if song.source == .kugouLite, url.isFileURL == false {
+            let asset = AVURLAsset(
+                url: url,
+                options: [
+                    AVURLAssetHTTPHeaderFieldsKey:
+                        KugouLiteClient.playbackHeaders,
+                ])
+            item = AVPlayerItem(asset: asset)
+        } else {
+            item = AVPlayerItem(url: url)
+        }
         pendingSeek = startAt > 0 ? startAt : nil
         statusObservation?.invalidate()
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
@@ -746,6 +791,48 @@ final class PlaybackService: NSObject, ObservableObject {
                     // 失败直接丢弃，不给用户的新歌记跳。
                     guard self.player.currentItem === observed
                     else { return }
+                    // v151：探针记 player error
+                    // domain/code + scheme/host/ext
+                    // （不记完整 URL/凭证），概念版
+                    // 落 kgl-auth 探针与其余取址程同链。
+                    let nsError = observed.error as NSError?
+                    let probeLine =
+                        "play playerfail domain="
+                        + "\(nsError?.domain ?? "-")"
+                        + " code=\(nsError?.code ?? 0)"
+                        + " scheme=\(url.scheme ?? "-")"
+                        + " host=\(String((url.host ?? "-").prefix(40)))"
+                        + " ext=\(url.pathExtension.lowercased())"
+                    if song.source == .kugouLite {
+                        KugouLiteClient.shared
+                            .noteAuthProbe(probeLine)
+                        if self.candidateRetryGeneration
+                            != generation {
+                            self.candidateRetryGeneration =
+                                generation
+                            self.candidateRetryCount = 0
+                        }
+                        if generation == self.playGeneration,
+                           self.candidateRetryCount < 3,
+                           let next = KugouLiteClient.shared
+                            .nextPlayCandidate(
+                                songID: song.id, after: url) {
+                            self.candidateRetryCount += 1
+                            KugouLiteClient.shared
+                                .noteAuthProbe(
+                                    "play retry n="
+                                    + "\(self.candidateRetryCount)"
+                                    + " host="
+                                    + String(
+                                        (next.url.host ?? "-")
+                                            .prefix(40)))
+                            self.startItem(
+                                url: next.url, song: song,
+                                startAt: startAt,
+                                generation: generation)
+                            return
+                        }
+                    }
                     self.isPlaying = false
                     // v32（BUG 1）：item 加载失败同样进显著失败态（与
                     // 取址失败一致），不只写底部诊断小字。
@@ -778,6 +865,7 @@ final class PlaybackService: NSObject, ObservableObject {
                 // 的）都从干净态起步，不继承上一首失败。
                 self.autoSkipStreak = 0
                 self.failureNotedGeneration = 0
+                self.candidateRetryCount = 0
                 if let seek = self.pendingSeek {
                     self.pendingSeek = nil
                     self.player.seek(to: CMTime(seconds: seek, preferredTimescale: 600))
@@ -891,6 +979,25 @@ final class PlaybackService: NSObject, ObservableObject {
                     ] as? Error
                     let message = error?.localizedDescription
                         ?? "未知播放错误"
+                    // v151：中途失败同记 domain/code
+                    // + host/ext（概念版落 kgl 探针）。
+                    if song.source == .kugouLite {
+                        let nsError = error as NSError?
+                        let itemURL = (item.asset
+                            as? AVURLAsset)?.url
+                        KugouLiteClient.shared
+                            .noteAuthProbe(
+                                "play midfail domain="
+                                + "\(nsError?.domain ?? "-")"
+                                + " code=\(nsError?.code ?? 0)"
+                                + " host="
+                                + String(
+                                    (itemURL?.host ?? "-")
+                                        .prefix(40))
+                                + " ext="
+                                + (itemURL?.pathExtension
+                                    .lowercased() ?? "-"))
+                    }
                     PlaybackDiagnosticCenter.shared.record(
                         "播放器错误（\(song.source.displayName)）：\(message)"
                     )

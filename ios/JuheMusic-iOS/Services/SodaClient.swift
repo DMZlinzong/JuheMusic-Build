@@ -1494,24 +1494,52 @@ final class SodaClient {
         return collected
     }
 
-    /// v147 汽水搜索多程兜底（真机 v145：Web 免签路
-    /// HTTP 200 空体、其余 sq 全 ok——搜索是唯一纯 Web
-    /// 上下文路）。v150 探针定音：每程一段
-    /// search/<route> http/code/len/parse/count/keys/
-    /// cookie/outcome，三程全留（链长已放宽），不再
-    /// 只剩末程 web-guest。真值表：
+    /// v151 汽水搜索空体根因与多程兜底。
+    /// 实证 v150：web/pc-app/web-guest 三程全
+    /// http=200 code=-1 len=0 parse=fail first=empty
+    /// cookie=1/1/0，而 sq-liked/reco/daily/me/
+    /// playlist 全 ok——cookie/设备/网络/解析层无罪，
+    /// 死的是端点本身：三程全是未签名
+    /// /luna/pc/search/track 的变体（换 UA/query/
+    /// cookie 都救不了）。
+    /// 离线对照（协议事实，独立实现）：开源
+    /// mygo-music-soda catalog-core 明说公开搜索路对
+    /// 「只仿设备」的客户端回空体或 empty_search
+    /// 信封，PC 搜索须带 x-helios/x-medusa 原生签名
+    /// （iOS 无签名器，不伪造）；其 track 搜索主路是
+    /// App 端 GET /luna/search/track + 安卓客户端
+    /// 参数组 + com.luna.music UA，签名 PC 路只是
+    /// 兜底。安卓 SODA-PROTOCOL §搜索同列此路为
+    /// 「安卓版兜底（music-lib）」，iOS 此前从未
+    /// 实现——这就是缺口。device_id/iid 用自有注册
+    /// 值（不抄开源硬编码设备标识），cdid 每程新
+    /// UUID，_rticket/注册时间为当前时刻。
+    /// 程序：app（安卓端点+cookie）→ app-guest
+    /// （有 cookie 时才加，过期/被拦时免登录重试）
+    /// → web → pc-app → beta-app（beta-luna 同安卓
+    /// 参数，候选未实证、探针定音）→ web-guest
+    /// （有 cookie 时才加）。无 cookie 时 app/web
+    /// 本就是 guest，不重复发。
+    /// 真值表（逐程）：
     /// | 程结果 | outcome | 去向 |
-    /// | 出歌>0 | ok | 回歌（业务码非过期不拦） |
+    /// | 出歌>0 | ok | 回歌；带 cookie 成功清过期标 |
     /// | 1000016 且带 cookie | expired-continue |
-    ///   标过期、记 lastError、下一程 guest |
-    /// | 2xx+显式码0/200+出歌0，非末程 |
-    ///   empty-ok-next | 下一程（防空壳短路兜底） |
-    /// | 同上，末程 | empty-ok-true | 回真空 [] |
-    /// | 空体 len=0/不可解析/业务失败/出歌0 |
+    ///   标过期、记 lastError、下一程 |
+    /// | extra.empty_search=真 | empty-search-next |
+    ///   服务端拦设备、非真空，记错、下一程 |
+    /// | 2xx+(显式码0/200 或无码)+有 result_groups+出歌0 |
+    ///   empty-ok-next（末程 empty-ok-true） |
+    ///   记真空证据、续查兜底；全程无歌但有真空
+    ///   证据回 []（empty-ok-fallback），不抛错 |
+    /// | 2xx+显式码0/200+无 result_groups+出歌0 |
+    ///   empty-shell-next | 空壳不算真空、下一程 |
+    /// | 空体 len=0/不可解析/业务失败 |
     ///   fail-next | 记 lastError、下一程 |
     /// | 网络错 | error-next | 记 lastError、下一程 |
     /// | 取消 | cancel | 立即抛、不换程 |
-    /// 全程失败抛 lastError（末程错或过期错）。
+    /// 全程失败且无真空证据抛 lastError。探针每程
+    /// 一段 search/<route> http/code/len/parse/
+    /// count/keys/cookie/dev/outcome。
     private func searchPage(
         keyword: String, cursor: Int, session: MusicSession?
     ) async throws -> [Song] {
@@ -1522,22 +1550,55 @@ final class SodaClient {
             + "&search_method=input&debug_params=&from_search_id="
             + "&search_scene="
         let cookie = cookie(of: session)
-        let routes: [(name: String, url: String,
-                      headers: [String: String], cookie: String?)] = [
+        let appQuery = androidSearchQuery(
+            keyword: keyword, cursor: cursor)
+        let appHeaders: [String: String] = [
+            "User-Agent": Self.uaAndroidApp,
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip, deflate",
+            "Content-Type":
+                "application/json; charset=UTF-8",
+        ]
+        var routes: [(name: String, url: String,
+                      headers: [String: String],
+                      cookie: String?)] = [
+            ("app",
+             Self.apiBase + "/luna/search/track?" + appQuery,
+             appHeaders, cookie),
+        ]
+        if cookie != nil {
+            routes.append(
+                ("app-guest",
+                 Self.apiBase + "/luna/search/track?"
+                    + appQuery,
+                 appHeaders, nil))
+        }
+        routes.append(
             ("web",
              Self.apiBase + "/luna/pc/search/track?" + baseQuery
                 + "&aid=386088&device_platform=web&channel=pc_web",
-             headers(ua: Self.uaBrowser), cookie),
+             headers(ua: Self.uaBrowser), cookie))
+        routes.append(
             ("pc-app",
              Self.apiBase + "/luna/pc/search/track?" + baseQuery
                 + "&" + pcQuery(),
-             pcGetHeaders(), cookie),
-            ("web-guest",
-             Self.apiBase + "/luna/pc/search/track?" + baseQuery
-                + "&aid=386088&device_platform=web&channel=pc_web",
-             headers(ua: Self.uaBrowser), nil),
-        ]
+             pcGetHeaders(), cookie))
+        routes.append(
+            ("beta-app",
+             Self.betaBase + "/luna/search/track?" + appQuery,
+             appHeaders, cookie))
+        if cookie != nil {
+            routes.append(
+                ("web-guest",
+                 Self.apiBase + "/luna/pc/search/track?"
+                    + baseQuery
+                    + "&aid=386088&device_platform=web"
+                    + "&channel=pc_web",
+                 headers(ua: Self.uaBrowser), nil))
+        }
+        let devFlag = deviceID.isEmpty ? 0 : 1
         var lastError: Error?
+        var sawTrueEmpty = false
         for (routeIndex, route) in routes.enumerated() {
             let hasCookie = route.cookie != nil
             do {
@@ -1551,12 +1612,11 @@ final class SodaClient {
                         "search/\(route.name)", resp,
                         count: songs.count, keys: true,
                         extra: "cookie=\(hasCookie ? 1 : 0) "
+                            + "dev=\(devFlag) "
                             + "outcome=\(outcome)")
                 }
                 if let json = resp.json,
                    businessCode(json) == 1000016, hasCookie {
-                    // v149：过期不抛死——标记后继续
-                    // guest 程出歌，全程失败才抛过期。
                     probe("expired-continue")
                     markExpired()
                     lastError = SodaFailure(
@@ -1566,21 +1626,39 @@ final class SodaClient {
                 }
                 if !songs.isEmpty {
                     probe("ok")
+                    if hasCookie, expiredFlag {
+                        clearExpiredFlag()
+                    }
                     return songs
                 }
+                if Self.isEmptySearch(resp.json) {
+                    probe("empty-search-next")
+                    lastError = SodaFailure(
+                        code: businessCode(resp.json),
+                        message: "汽水音乐搜索被服务端拦截"
+                            + "（empty_search）")
+                    continue
+                }
+                // App 端响应可能无显式业务码（mygo 只认
+                // result_groups 形状）：无码+有
+                // result_groups 同算真空证据，无码+无
+                // result_groups 仍走 fail-next。
+                let explicit = explicitBusinessCode(resp.json)
+                let codeOk = explicit == 0 || explicit == 200
+                    || (explicit == nil
+                        && Self.hasResultGroups(resp.json))
                 if resp.json != nil,
-                   (200..<300).contains(resp.http),
-                   let explicit = explicitBusinessCode(resp.json),
-                   explicit == 0 || explicit == 200 {
-                    // v149：成功空结果只在最后一程才认
-                    // 真空——web 路缺上下文时也回 code=0
-                    // 空壳，提前 return 会短路 pc-app 兜底
-                    // （真机搜索拉起失败同形）。
-                    if routeIndex == routes.count - 1 {
-                        probe("empty-ok-true")
-                        return []
+                   (200..<300).contains(resp.http), codeOk {
+                    if Self.hasResultGroups(resp.json) {
+                        sawTrueEmpty = true
+                        if routeIndex == routes.count - 1 {
+                            probe("empty-ok-true")
+                            return []
+                        }
+                        probe("empty-ok-next")
+                    } else {
+                        probe("empty-shell-next")
                     }
-                    probe("empty-ok-next")
                     continue
                 }
                 probe("fail-next")
@@ -1598,12 +1676,125 @@ final class SodaClient {
                 lastError = error
                 noteAuthProbe(
                     "search/\(route.name) cookie="
-                    + "\(hasCookie ? 1 : 0) outcome=error-next "
+                    + "\(hasCookie ? 1 : 0) dev=\(devFlag) "
+                    + "outcome=error-next "
                     + "err=\(probeErrorCode(error))")
             }
         }
+        if sawTrueEmpty {
+            noteAuthProbe("search outcome=empty-ok-fallback")
+            return []
+        }
         throw lastError ?? SodaFailure(
             code: 0, message: "汽水音乐搜索失败")
+    }
+
+    private static let uaAndroidApp =
+        "com.luna.music/100198030 (Linux; U; Android 15; "
+        + "zh_CN; ABR-AL80; Build/V417IR;tt-ok/3.12.13.19)"
+
+    /// App 端搜索参数组（mygo androidSearchParams /
+    /// music-lib 安卓兜底同口径，协议事实独立实现）：
+    /// 参数按 key 排序后编码（同 URLSearchParams.sort
+    /// 线形）；device_id/iid 自有注册值，cdid 新
+    /// UUID；diversion_* 为抓包原值（已含 % 编码，
+    /// 再编码一次与开源线形一致）。
+    private func androidSearchQuery(
+        keyword: String, cursor: Int
+    ) -> String {
+        let now = Date().timeIntervalSince1970
+        let pairs: [(String, String)] = [
+            ("_rticket", "\(Int64(now * 1000))"),
+            ("ac", "wifi"),
+            ("aid", "386088"),
+            ("android_device_type", "default"),
+            ("app_name", "luna"),
+            ("battery", "0.99"),
+            ("brightness", "0.08"),
+            ("cdid", UUID().uuidString.lowercased()),
+            ("channel", "xiaomi_8478_64"),
+            ("charge", "0"),
+            ("count", "20"),
+            ("cursor", "\(cursor)"),
+            ("device_brand", "HUAWEI"),
+            ("device_id", deviceID),
+            ("device_model", "ABR-AL80"),
+            ("device_platform", "android"),
+            ("device_type", "ABR-AL80"),
+            ("diversion_category_level_one",
+             "%E5%8E%82%E5%95%86%E5%95%86%E5%BA%97"
+                + "-%E8%87%AA%E7%84%B6"),
+            ("diversion_category_level_two",
+             "Xiaomi%E5%95%86%E5%BA%97-%E8%87%AA%E7%84%B6"),
+            ("diversion_channel_name", "xiaomi_8478_64"),
+            ("dpi", "480"),
+            ("font_size", "1.00"),
+            ("hybrid_version_code", "100198030"),
+            ("iid", installID),
+            ("is_car_play", "0"),
+            ("is_teen_mode", "0"),
+            ("language", "zh"),
+            ("luna_apk_type", "normal_apk"),
+            ("luna_first_launch_apk_type", "normal_apk"),
+            ("luna_register_time", "\(Int64(now))"),
+            ("manifest_version_code", "100198030"),
+            ("need_personal_recommend", "1"),
+            ("network_speed", "10156"),
+            ("os", "android"),
+            ("os_api", "35"),
+            ("os_version", "15"),
+            ("output_device_type", "Phone"),
+            ("package", "com.luna.music"),
+            ("q", keyword),
+            ("resolution", "1080*1920"),
+            ("save_power", "0"),
+            ("sim_region", "cn"),
+            ("ssmix", "a"),
+            ("tz_name", "Asia/Shanghai"),
+            ("tz_offset", "28800"),
+            ("update_version_code", "100198030"),
+            ("version_code", "100198030"),
+            ("version_name", "19.8.0"),
+            ("volume", "1.00"),
+        ]
+        return pairs.sorted { $0.0 < $1.0 }
+            .map { "\(Self.urlEncode($0.0))=\(Self.urlEncode($0.1))" }
+            .joined(separator: "&")
+    }
+
+    /// empty_search 信封（顶层/data 内层 extra）：
+    /// 服务端拦设备标记，不是真空结果。
+    private static func isEmptySearch(
+        _ json: [String: Any]?
+    ) -> Bool {
+        guard let json else { return false }
+        let extras = [json["extra"] as? [String: Any],
+                      (json["data"] as? [String: Any])?["extra"]
+                        as? [String: Any]]
+        for extra in extras {
+            guard let extra else { continue }
+            if (extra["empty_search"] as? Bool) == true
+                || intValue(extra["empty_search"]) == 1 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// result_groups 存在（顶层/data 内层）才算
+    /// 搜索真空证据；无此键的 code=0 是空壳。
+    private static func hasResultGroups(
+        _ json: [String: Any]?
+    ) -> Bool {
+        guard let json else { return false }
+        if json["result_groups"] is [[String: Any]] {
+            return true
+        }
+        if let data = json["data"] as? [String: Any],
+           data["result_groups"] is [[String: Any]] {
+            return true
+        }
+        return false
     }
 
     /// 搜索结果解析加宽：result_groups 顶层/data 内层，

@@ -37,7 +37,14 @@ final class AudioSourceResolver {
         // v149：汽水取址忽略 quality/dolby，6 次同参
         // 重试只会放大限流/整文件重下——只试一次，
         // 候选流切换在 SodaClient 内做。
-        if song.source == .qishui {
+        // v151：概念版同理——resolvePlayURL 忽略
+        // dolby、auto/exhigh 同为 320→128 链，内部
+        // 已走 auth→v5→legacy 全程 + 候选预检；外层
+        // 6 次重走只会把失败拖成 6 倍时长才触发
+        // 救援/跳歌。真值表：kgl 成功→回源；kgl
+        // 失败→离线兜底或抛错（一次定音）。
+        if song.source == .qishui
+            || song.source == .kugouLite {
             do {
                 return try await api.resolveURL(
                     song: song, quality: quality,

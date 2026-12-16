@@ -45,10 +45,13 @@ final class MiguClient {
         return "\(prefix) \(formatter.string(from: Date())) \(event)"
     }
 
-    private func chain(_ current: String, _ segment: String) -> String {
+    private func chain(
+        _ current: String, _ segment: String,
+        limit: Int = 480
+    ) -> String {
         var merged = current.isEmpty
             ? segment : current + " → " + segment
-        while merged.count > 480 {
+        while merged.count > limit {
             var segments = merged.components(separatedBy: " → ")
             guard segments.count > 1 else { break }
             segments.removeFirst()
@@ -61,7 +64,11 @@ final class MiguClient {
         lastAuthProbe = chain(lastAuthProbe, stamp("mg-auth", event))
     }
     func noteLikedProbe(_ event: String) {
-        lastLikedProbe = stamp("mg-liked", event)
+        // v151：收藏多程兜底，探针改链式（同 mg-auth），
+        // likedSongs 起手清链，一轮全程形状可回读。
+        lastLikedProbe = chain(
+            lastLikedProbe, stamp("mg-liked", event),
+            limit: 1600)
     }
     func noteLoginProbe(_ event: String) {
         lastLoginProbe = chain(lastLoginProbe, stamp("mg-login", event))
@@ -201,21 +208,47 @@ final class MiguClient {
     // MARK: - 歌曲解析
 
     static func parseSong(_ item: [String: Any]) -> Song? {
-        let contentID = str(item, "contentId")
-        let copyrightID = str(item, "copyrightId")
-        let title = str(item, "songName")
+        // v151 真值表（别名只放宽、不放松守卫）：
+        // content/copyright/title 三者任一别名命中且非空
+        //   → 成歌；任一全空 → nil（搜索口径不变）。
+        // 歌单旧形状（musicListContent contentList 等）
+        // 字段名与搜索形状可能不同，故补别名。
+        func firstStr(_ keys: [String]) -> String {
+            for key in keys {
+                let value = str(item, key)
+                if !value.isEmpty { return value }
+            }
+            return ""
+        }
+        let contentID = firstStr(["contentId", "contentID"])
+        let copyrightID = firstStr(["copyrightId", "copyrightID"])
+        let title = firstStr(
+            ["songName", "name", "title", "songTitle"])
         guard !contentID.isEmpty, !copyrightID.isEmpty,
               !title.isEmpty else { return nil }
         var artist = ""
         if let singers = item["singerList"] as? [[String: Any]] {
             artist = singers
-                .map { str($0, "name") }
+                .map {
+                    let name = str($0, "name")
+                    return name.isEmpty
+                        ? str($0, "singerName") : name
+                }
                 .filter { !$0.isEmpty }
                 .joined(separator: " / ")
         }
-        if artist.isEmpty { artist = str(item, "singerName") }
-        let album = str(item, "album")
-        let duration = Double(str(item, "duration")) ?? 0
+        if artist.isEmpty,
+           let singers = item["singers"] as? [String] {
+            artist = singers
+                .filter { !$0.isEmpty }
+                .joined(separator: " / ")
+        }
+        if artist.isEmpty {
+            artist = firstStr(["singerName", "artist", "singer"])
+        }
+        let album = firstStr(["album", "albumName"])
+        let duration = Double(
+            firstStr(["duration", "length"])) ?? 0
         var cover = ""
         for key in ["img3", "img2", "img1", "img", "cover"] {
             cover = str(item, key)
@@ -250,8 +283,13 @@ final class MiguClient {
             return []
         }
         if let dict = value as? [String: Any] {
+            // v151：补歌单形状键（contentList 为开源
+            // musicListContent 事实形状，余为同族候选）；
+            // 原键序在前，搜索命中路径不变。
             for key in ["contents", "list", "songs", "items",
-                        "data", "result"] {
+                        "data", "result", "contentList",
+                        "songList", "musicList", "songItems",
+                        "records", "rows"] {
                 if let nested = dict[key] {
                     let found = deepSongItems(
                         nested, depth: depth + 1)
@@ -543,109 +581,521 @@ final class MiguClient {
 
     // MARK: - 收藏
 
-    private func findLikedPlaylistID(
-        token: String
-    ) async throws -> String {
-        if let cached = defaults.string(
-            forKey: "juhe.mg.likedPlaylistId"), !cached.isEmpty {
-            return cached
+    // v151 收藏多程兜底。真机实证（v150）：登录/search/
+    // token 轮换均 ok，home-page 只回 code,data,info 且
+    // 全树无 playlistId/actionUrl → 根因在「我喜欢歌单
+    // 定位」一程：id 键名/嵌套形状与 v147 假设不符
+    // （已实测排除登录与搜索）。开源协议事实：旧歌单 id
+    // 键名为 musicListId、歌单歌曲 contentList[]
+    // （musicListContent.do）、resourceinfo type=2021
+    // 只回歌单元数据。安卓口径（apk-work juhe-phone
+    // MiguApi/Migu.java 已核）：开源无可靠咪咕收藏
+    // 服务端协议，安卓收藏走本地账本、不拉服务端
+    // 「我喜欢」；iOS 本版仍按多候选键名+多端点兜底
+    // 尝试服务端拉取，探针只记键名/路径/计数，
+    // 不记值与凭证。若真机全程无候选无歌，应按安卓
+    // 口径改本地账本（需上层拍板，不在本文件内）。
+    //
+    // 真值表（任一程出歌即成功，顺序即优先级）：
+    // 缓存 id 出歌>0            → 成功 route=cached
+    // 缓存 id 出歌=0            → 清缓存，继续下程
+    // home/list 候选标题含喜欢  → 先试该候选，出歌成功
+    //                              并缓存其 id
+    // 候选无标题命中            → 按序试（≤6 个），出歌
+    //                              成功；仅当全程只有一个
+    //                              候选时才缓存 id，防错绑
+    // home 内喜欢上下文直嵌歌曲 → 成功 route=home-embed
+    // 直拉端点出歌>0            → 成功 route=direct-*
+    // 全部无歌但有歌单接口
+    //   code=000000 空回        → 空收藏成功 count=0
+    // 全部无歌且无空回证据      → 抛错，探针留每程形状
+
+    private struct PlaylistCandidate {
+        let id: String
+        let titleHit: Bool
+        let strong: Bool
+        let path: String
+        let key: String
+        let order: Int
+        var rank: Int {
+            switch (titleHit, strong) {
+            case (true, true): return 0
+            case (true, false): return 1
+            case (false, true): return 2
+            case (false, false): return 3
+            }
         }
-        guard let url = Self.makeURL(
-            "https://app.c.nf.migu.cn/pc/user/home-page/v2.0",
-            query: []) else {
-            throw MiguError.message("咪咕主页地址无效")
+    }
+
+    private static func isLikedTitle(_ text: String) -> Bool {
+        if text.contains("喜欢") || text.contains("收藏") {
+            return true
         }
-        let json = try await jsonRequest(
-            method: "GET", url: url, token: token)
-        // 深搜：含「喜欢」上下文的 playlistId/actionUrl 优先，
-        // 否则第一个 playlistId。字段路径待真机样本核对。
-        var likedID = ""
-        var firstID = ""
-        func walk(_ value: Any, context: String, depth: Int) {
-            guard depth <= 8 else { return }
+        let lower = text.lowercased()
+        return lower.contains("favorite")
+            || lower.contains("favourite")
+            || lower.contains("my like")
+            || lower.contains("liked")
+    }
+
+    /// 深搜歌单候选：强键名直接收，弱键名（id/resId 等）
+    /// 须有喜欢标题或歌单伴随字段（曲数/歌单名）才收，
+    /// 防把歌曲/歌手 id 误当歌单。path 只含键名与下标。
+    private static func playlistCandidates(
+        _ json: [String: Any]
+    ) -> [PlaylistCandidate] {
+        let strongKeys = [
+            "playlistId", "musicListId", "musiclistId",
+            "playListId", "sheetId", "listId",
+        ]
+        let weakKeys = ["id", "resId", "resourceId"]
+        let titleKeys = [
+            "title", "name", "playlistName", "musicListName",
+            "listName", "sheetName", "subTitle", "desc",
+        ]
+        let urlKeys = [
+            "actionUrl", "linkUrl", "jumpUrl", "h5Url",
+            "url", "scheme",
+        ]
+        let companionKeys = [
+            "musicNum", "songCount", "count", "totalCount",
+            "musicListName", "playlistName", "sheetName",
+        ]
+        var found: [PlaylistCandidate] = []
+        var order = 0
+        func record(
+            _ id: String, _ titleHit: Bool, _ strong: Bool,
+            _ path: String, _ key: String
+        ) {
+            let trimmed = id.trimmingCharacters(
+                in: .whitespaces)
+            guard !trimmed.isEmpty, trimmed != "0" else {
+                return
+            }
+            order += 1
+            found.append(PlaylistCandidate(
+                id: trimmed, titleHit: titleHit,
+                strong: strong, path: path, key: key,
+                order: order))
+        }
+        func walk(
+            _ value: Any, _ path: String,
+            _ contextHit: Bool, _ depth: Int
+        ) {
+            guard depth <= 9 else { return }
             if let dict = value as? [String: Any] {
-                let title = Self.str(dict, "title")
-                    + Self.str(dict, "name")
-                    + Self.str(dict, "playlistName")
-                let ctx = context + title
-                var candidate = Self.str(dict, "playlistId")
-                if candidate.isEmpty {
-                    let action = Self.str(dict, "actionUrl")
-                    if let range = action.range(
-                        of: "playlistId=") {
-                        candidate = String(
-                            action[range.upperBound...]
-                                .prefix(while: {
-                                    $0.isNumber || $0.isLetter
-                                }))
+                let title = titleKeys
+                    .map { str(dict, $0) }
+                    .joined(separator: " ")
+                let hit = contextHit || isLikedTitle(title)
+                let hasCompanion = companionKeys.contains {
+                    dict[$0] != nil
+                }
+                // 歌曲条目本身不产候选（防 contentId 邻居
+                // 弱键误收）；强键在歌曲上亦无意义。
+                let isSong = !str(dict, "contentId").isEmpty
+                    && !str(dict, "copyrightId").isEmpty
+                if !isSong {
+                    for key in strongKeys {
+                        record(
+                            str(dict, key), hit, true,
+                            path, key)
+                    }
+                    if hit || hasCompanion {
+                        for key in weakKeys {
+                            record(
+                                str(dict, key), hit, false,
+                                path, key)
+                        }
+                    }
+                    for key in urlKeys {
+                        let text = str(dict, key)
+                        guard text.contains("=") else {
+                            continue
+                        }
+                        for param in [
+                            "playlistId", "musicListId",
+                            "listId",
+                        ] {
+                            if let range = text.range(
+                                of: param + "=") {
+                                record(
+                                    String(text[
+                                        range.upperBound...]
+                                        .prefix(while: {
+                                            $0.isNumber
+                                                || $0.isLetter
+                                                || $0 == "_"
+                                                || $0 == "-"
+                                        })),
+                                    hit, true, path,
+                                    key + "?" + param)
+                            }
+                        }
+                        let lower = text.lowercased()
+                        if hit || lower.contains("playlist")
+                            || lower.contains("musiclist")
+                            || lower.contains("like")
+                            || lower.contains("favorite"),
+                           let range = text.range(of: "id=") {
+                            record(
+                                String(text[
+                                    range.upperBound...]
+                                    .prefix(while: {
+                                        $0.isNumber
+                                            || $0.isLetter
+                                            || $0 == "_"
+                                            || $0 == "-"
+                                    })),
+                                hit, false, path, key + "?id")
+                        }
                     }
                 }
-                if !candidate.isEmpty {
-                    if firstID.isEmpty { firstID = candidate }
-                    if ctx.contains("喜欢"), likedID.isEmpty {
-                        likedID = candidate
+                for key in dict.keys.sorted() {
+                    if let nested = dict[key] {
+                        walk(
+                            nested, path + "." + key, hit,
+                            depth + 1)
                     }
-                }
-                for nested in dict.values {
-                    walk(nested, context: ctx, depth: depth + 1)
                 }
             } else if let array = value as? [Any] {
-                for nested in array {
-                    walk(nested, context: context, depth: depth + 1)
+                for (index, nested) in array.enumerated() {
+                    walk(
+                        nested, path + "[\(index)]",
+                        contextHit, depth + 1)
                 }
             }
         }
-        walk(json, context: "", depth: 0)
-        let found = likedID.isEmpty ? firstID : likedID
-        guard !found.isEmpty else {
-            noteAuthProbe(
-                "home-page no playlistId keys="
-                + json.keys.sorted().joined(separator: ","))
-            throw MiguError.message(
-                "咪咕未返回我喜欢歌单，收藏同步失败")
-        }
-        defaults.set(found, forKey: "juhe.mg.likedPlaylistId")
+        walk(json, "$", false, 0)
+        var seen = Set<String>()
         return found
+            .sorted {
+                $0.rank != $1.rank
+                    ? $0.rank < $1.rank
+                    : $0.order < $1.order
+            }
+            .filter { seen.insert($0.id).inserted }
+    }
+
+    /// 喜欢上下文内直嵌的歌曲数组（home 页可能直接带
+    /// 「我喜欢」模块歌曲）；无喜欢上下文不收，防推荐
+    /// 歌曲冒充收藏。
+    private static func embeddedLikedSongs(
+        _ json: [String: Any]
+    ) -> [Song] {
+        var result: [Song] = []
+        func walk(
+            _ value: Any, _ contextHit: Bool, _ depth: Int
+        ) {
+            guard depth <= 9, result.isEmpty else { return }
+            if let dict = value as? [String: Any] {
+                let title = [
+                    "title", "name", "playlistName",
+                    "musicListName", "listName", "sheetName",
+                ].map { str(dict, $0) }
+                    .joined(separator: " ")
+                let hit = contextHit || isLikedTitle(title)
+                if hit {
+                    let items = deepSongItems(dict)
+                    let songs = items.compactMap(parseSong)
+                    if !songs.isEmpty {
+                        result = songs
+                        return
+                    }
+                }
+                for nested in dict.values {
+                    walk(nested, hit, depth + 1)
+                    if !result.isEmpty { return }
+                }
+            } else if let array = value as? [Any] {
+                for nested in array {
+                    walk(nested, contextHit, depth + 1)
+                    if !result.isEmpty { return }
+                }
+            }
+        }
+        walk(json, false, 0)
+        var seen = Set<String>()
+        return result.filter { seen.insert($0.id).inserted }
+    }
+
+    /// 形状探针：code + 顶层键 + data 内层键（只键名，
+    /// 截断防链溢出），不记任何值。
+    private static func shapeProbe(
+        _ label: String, _ json: [String: Any]
+    ) -> String {
+        func keysText(_ dict: [String: Any]) -> String {
+            let keys = dict.keys.sorted()
+            var text = keys.prefix(24).joined(separator: ",")
+            if keys.count > 24 {
+                text += ",+\(keys.count - 24)"
+            }
+            return text
+        }
+        var dataText = "none"
+        if let data = json["data"] as? [String: Any] {
+            dataText = "{\(keysText(data))}"
+        } else if let data = json["data"] as? [Any] {
+            dataText = "arr\(data.count)"
+        } else if json["data"] != nil {
+            dataText = "scalar"
+        }
+        return "\(label) code=\(str(json, "code")) "
+            + "keys=[\(keysText(json))] data=\(dataText)"
+    }
+
+    private static func candidateProbe(
+        _ label: String, _ candidates: [PlaylistCandidate]
+    ) -> String {
+        let shown = candidates.prefix(6).map {
+            "\($0.path):\($0.key)"
+                + ($0.titleHit ? ":hit" : "")
+                + ($0.strong ? "" : ":weak")
+        }.joined(separator: ";")
+        return "\(label) cand=\(candidates.count)"
+            + (shown.isEmpty ? "" : " [\(shown)]")
+    }
+
+    /// 按歌单 id 拉歌：先现行 my/playlist/song，空回再试
+    /// 旧 musicListContent（musicListId 参数，contentList
+    /// 形状）。回 (歌曲, 是否有 code=000000 空回证据)。
+    private func fetchPlaylistSongs(
+        token: String, playlistID: String, label: String
+    ) async throws -> (songs: [Song], emptyOK: Bool) {
+        var emptyOK = false
+        let routes: [(String, String, String)] = [
+            ("my-song",
+             "https://app.c.nf.migu.cn/resource/h5/my/playlist/song/v1.0",
+             "playlistId"),
+            ("list-content",
+             "https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/musicListContent.do",
+             "musicListId"),
+        ]
+        for (route, base, idKey) in routes {
+            var songs: [Song] = []
+            var seen = Set<String>()
+            var page = 1
+            while page <= 20 {
+                guard let url = Self.makeURL(base, query: [
+                    ("pageNo", String(page)),
+                    ("pageSize", "100"),
+                    (idKey, playlistID),
+                ]) else { break }
+                let json = try await jsonRequest(
+                    method: "GET", url: url, token: token)
+                if Self.str(json, "code") == "000000" {
+                    emptyOK = true
+                }
+                let items = Self.deepSongItems(json)
+                var added = 0
+                for item in items {
+                    guard let song = Self.parseSong(item),
+                          !seen.contains(song.id) else {
+                        continue
+                    }
+                    seen.insert(song.id)
+                    songs.append(song)
+                    added += 1
+                }
+                if page == 1 {
+                    noteLikedProbe(
+                        "\(label)/\(route) "
+                        + "code=\(Self.str(json, "code")) "
+                        + "items=\(items.count) "
+                        + "songs=\(songs.count)")
+                }
+                if added == 0 || items.count < 100 { break }
+                page += 1
+            }
+            if !songs.isEmpty {
+                return (songs, emptyOK)
+            }
+        }
+        return ([], emptyOK)
     }
 
     func likedSongs(session: MusicSession) async throws
         -> (songs: [Song], total: Int, claimName: String) {
         guard let token = session.credential, !token.isEmpty
         else { throw MiguError.message("咪咕未登录") }
+        lastLikedProbe = ""
+        noteLikedProbe("start")
+        var sawEmptyOK = false
+        var triedIDs = Set<String>()
+        var totalCandidates = 0
+        func finish(
+            _ songs: [Song], _ route: String
+        ) -> (songs: [Song], total: Int, claimName: String) {
+            // v148：不重打伪时间，无真实时间留 nil 走
+            // 组装层首次见面打戳持久化。
+            noteLikedProbe(
+                "ok count=\(songs.count) route=\(route)")
+            return (songs, songs.count, "我喜欢的音乐")
+        }
         do {
-            let playlistID = try await findLikedPlaylistID(
-                token: token)
-            var songs: [Song] = []
-            var seen = Set<String>()
-            var page = 1
-            while page <= 20 {
-                guard let url = Self.makeURL(
-                    "https://app.c.nf.migu.cn/resource/h5/my/playlist/song/v1.0",
-                    query: [
+            // 程 1：缓存 id。
+            if let cached = defaults.string(
+                forKey: "juhe.mg.likedPlaylistId"),
+               !cached.isEmpty {
+                triedIDs.insert(cached)
+                let fetched = try await fetchPlaylistSongs(
+                    token: token, playlistID: cached,
+                    label: "cached")
+                if !fetched.songs.isEmpty {
+                    return finish(fetched.songs, "cached")
+                }
+                sawEmptyOK = sawEmptyOK || fetched.emptyOK
+                defaults.removeObject(
+                    forKey: "juhe.mg.likedPlaylistId")
+                noteLikedProbe("cached empty, cleared")
+            }
+            // 程 2/3：home-page + 我的歌单列表候选端点，
+            // 每程深搜候选并逐个试拉；home 另查直嵌歌曲。
+            let listRoutes: [(String, String, Bool)] = [
+                ("home2",
+                 "https://app.c.nf.migu.cn/pc/user/home-page/v2.0",
+                 true),
+                ("my-list",
+                 "https://app.c.nf.migu.cn/resource/h5/my/playlist/v1.0",
+                 false),
+                ("my-playlist",
+                 "https://app.c.nf.migu.cn/pc/user/my-playlist/v1.0",
+                 false),
+                ("playlist-list",
+                 "https://app.c.nf.migu.cn/pc/user/playlist/list/v1.0",
+                 false),
+                ("home1",
+                 "https://app.c.nf.migu.cn/pc/user/home-page/v1.0",
+                 true),
+            ]
+            for (label, base, isHome) in listRoutes {
+                guard let url = Self.makeURL(base, query: [
+                    ("pageNo", "1"), ("pageSize", "100"),
+                ]) else { continue }
+                let json: [String: Any]
+                do {
+                    json = try await jsonRequest(
+                        method: "GET", url: url, token: token)
+                } catch {
+                    if error is CancellationError {
+                        throw error
+                    }
+                    noteLikedProbe(
+                        "\(label) err "
+                        + String(
+                            error.localizedDescription
+                                .prefix(60)))
+                    continue
+                }
+                noteLikedProbe(Self.shapeProbe(label, json))
+                let candidates = Self.playlistCandidates(json)
+                    .filter { !triedIDs.contains($0.id) }
+                totalCandidates += candidates.count
+                noteLikedProbe(
+                    Self.candidateProbe(label, candidates))
+                for candidate in candidates.prefix(6) {
+                    triedIDs.insert(candidate.id)
+                    let fetched = try await fetchPlaylistSongs(
+                        token: token,
+                        playlistID: candidate.id,
+                        label: label)
+                    if !fetched.songs.isEmpty {
+                        if candidate.titleHit
+                            || totalCandidates == 1 {
+                            defaults.set(
+                                candidate.id,
+                                forKey:
+                                    "juhe.mg.likedPlaylistId")
+                        }
+                        return finish(
+                            fetched.songs,
+                            label + ":"
+                                + (candidate.titleHit
+                                    ? "hit" : "cand"))
+                    }
+                    sawEmptyOK = sawEmptyOK || fetched.emptyOK
+                }
+                // 候选全空后才收直嵌歌曲：候选拉全量
+                // 优先，直嵌可能只是预览片段。
+                if isHome {
+                    let embedded = Self.embeddedLikedSongs(json)
+                    if !embedded.isEmpty {
+                        return finish(embedded, label + "-embed")
+                    }
+                }
+                // 首程 home2 已出喜欢候选却全空时仍继续
+                // 后程；无候选更要继续（v150 即此形）。
+            }
+            // 程 4：收藏歌曲直拉候选端点（无歌单 id）。
+            let directRoutes: [(String, String)] = [
+                ("direct-my-song",
+                 "https://app.c.nf.migu.cn/resource/h5/my/playlist/song/v1.0"),
+                ("direct-like",
+                 "https://app.c.nf.migu.cn/pc/user/like-song/v1.0"),
+                ("direct-my-like",
+                 "https://app.c.nf.migu.cn/resource/h5/my/like/song/v1.0"),
+            ]
+            for (label, base) in directRoutes {
+                var songs: [Song] = []
+                var seen = Set<String>()
+                var page = 1
+                while page <= 20 {
+                    guard let url = Self.makeURL(base, query: [
                         ("pageNo", String(page)),
                         ("pageSize", "100"),
-                        ("playlistId", playlistID),
                     ]) else { break }
-                let json = try await jsonRequest(
-                    method: "GET", url: url, token: token)
-                let items = Self.deepSongItems(json)
-                var added = 0
-                for item in items {
-                    guard let song = Self.parseSong(item),
-                          !seen.contains(song.id) else { continue }
-                    seen.insert(song.id)
-                    songs.append(song)
-                    added += 1
+                    let json: [String: Any]
+                    do {
+                        json = try await jsonRequest(
+                            method: "GET", url: url,
+                            token: token)
+                    } catch {
+                        if error is CancellationError {
+                            throw error
+                        }
+                        noteLikedProbe(
+                            "\(label) err "
+                            + String(
+                                error.localizedDescription
+                                    .prefix(60)))
+                        break
+                    }
+                    if page == 1 {
+                        noteLikedProbe(
+                            Self.shapeProbe(label, json))
+                        // 直拉空回不作空收藏证据：
+                        // 端点可能不存在/需 id。
+                    }
+                    let items = Self.deepSongItems(json)
+                    var added = 0
+                    for item in items {
+                        guard let song = Self.parseSong(item),
+                              !seen.contains(song.id) else {
+                            continue
+                        }
+                        seen.insert(song.id)
+                        songs.append(song)
+                        added += 1
+                    }
+                    if added == 0 || items.count < 100 {
+                        break
+                    }
+                    page += 1
                 }
-                if added == 0 || items.count < 100 { break }
-                page += 1
+                noteLikedProbe("\(label) songs=\(songs.count)")
+                if !songs.isEmpty {
+                    return finish(songs, label)
+                }
             }
-            // v148：同汽水，不再重打 now-i 伪时间；无真实
-            // 时间留 nil 走组装层首次见面打戳持久化。
-            noteLikedProbe("ok count=\(songs.count)")
-            return (songs, songs.count, "我喜欢的音乐")
+            if sawEmptyOK {
+                return finish([], "empty-ok")
+            }
+            throw MiguError.message(
+                "咪咕未返回我喜欢歌单，收藏同步失败")
         } catch {
-            noteLikedProbe("fail \(error.localizedDescription)")
+            if error is CancellationError { throw error }
+            noteLikedProbe(
+                "fail \(error.localizedDescription)")
             throw error
         }
     }
