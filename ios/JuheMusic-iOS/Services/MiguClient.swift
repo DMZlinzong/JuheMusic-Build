@@ -1161,6 +1161,15 @@ final class MiguClient {
     /// songs>=total>0 → 停；页数上限 50 防死循环。
     /// 每页探针 items/added/songs/total，路由收尾
     /// 记封面命中 cover=n/total 与命中键。
+    /// v153 步长修正：v152 真机 p1/p2 各 50、p3 空
+    /// total=169 停在 100——服务端偏移按请求的
+    /// pageSize 算 offset=(pageNo-1)*100，封顶回 50
+    /// 漏 [50,100) 与 [150,169)。pageSize 改 50
+    /// 与封顶一致，偏移连续；首頁 items 在 [10,50)
+    /// 且未达 total 说明封顶更小，以 items 为步长
+    /// 清空重拉一次（cap-restart），防同病跳段。
+    /// 真值表：items=0 不重启；达 total 不重启；
+    /// 解析丢歌 items=49 重启 size=49 仍连续。
     private func fetchPlaylistSongs(
         token: String, playlistID: String, label: String
     ) async throws -> (songs: [Song], emptyOK: Bool) {
@@ -1178,10 +1187,12 @@ final class MiguClient {
             var seen = Set<String>()
             var total = 0
             var page = 1
-            while page <= 50 {
+            var pageSize = 50
+            var capRestarted = false
+            while page <= 100 {
                 guard let url = Self.makeURL(base, query: [
                     ("pageNo", String(page)),
-                    ("pageSize", "100"),
+                    ("pageSize", String(pageSize)),
                     (idKey, playlistID),
                 ]) else { break }
                 let json = try await jsonRequest(
@@ -1204,9 +1215,24 @@ final class MiguClient {
                 }
                 noteLikedProbe(
                     "\(label)/\(route) p\(page) "
+                    + "size=\(pageSize) "
                     + "code=\(Self.str(json, "code")) "
                     + "items=\(items.count) added=\(added) "
                     + "songs=\(pairs.count) total=\(total)")
+                if page == 1, !capRestarted,
+                   items.count >= 10,
+                   items.count < pageSize,
+                   total == 0 || pairs.count < total {
+                    capRestarted = true
+                    pageSize = items.count
+                    pairs = []
+                    seen = []
+                    page = 1
+                    noteLikedProbe(
+                        "\(label)/\(route) cap-restart "
+                        + "size=\(pageSize) total=\(total)")
+                    continue
+                }
                 if added == 0 { break }
                 if total > 0, pairs.count >= total { break }
                 page += 1
@@ -1351,10 +1377,12 @@ final class MiguClient {
                 var seen = Set<String>()
                 var total = 0
                 var page = 1
-                while page <= 50 {
+                while page <= 100 {
                     guard let url = Self.makeURL(base, query: [
                         ("pageNo", String(page)),
-                        ("pageSize", "100"),
+                        // v153：同主路步长修正，pageSize
+                        // 与服务端封顶 50 一致防跳段。
+                        ("pageSize", "50"),
                     ]) else { break }
                     let json: [String: Any]
                     do {
@@ -1396,7 +1424,7 @@ final class MiguClient {
                     // 不认 items<pageSize（服务端封顶
                     // 50/页会截断 166 首收藏）。
                     noteLikedProbe(
-                        "\(label) p\(page) "
+                        "\(label) p\(page) size=50 "
                         + "items=\(items.count) "
                         + "added=\(added) "
                         + "songs=\(pairs.count) "

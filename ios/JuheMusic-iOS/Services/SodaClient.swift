@@ -80,11 +80,13 @@ final class SodaClient {
     /// 480 会把首程挤掉、只剩末程无法定音。
     /// v152 上限 960→2600：搜索扩到十程、空体段带
     /// ct/cl/sc 约 190 字/程，960 只剩末五程。
+    /// v153 上限 2600→3400：搜索再加四程（十四程），
+    /// 首程不能被挤掉。
     func noteAuthProbe(_ event: String) {
         let segment = stamp("sq-auth", event)
         var merged = lastAuthProbe.isEmpty
             ? segment : lastAuthProbe + " → " + segment
-        while merged.count > 2600 {
+        while merged.count > 3400 {
             var segments = merged.components(separatedBy: " → ")
             guard segments.count > 1 else { break }
             segments.removeFirst()
@@ -1558,13 +1560,57 @@ final class SodaClient {
     ///   维度拦，track 空体是签名门形状。匿名/
     ///   机房 IP 不能定音真机带 cookie 结果，
     ///   只证明端点形状与拦法分工。
+    /// v153 原生签名路调研结论（2026-12-16 查
+    /// GitHub）：真签名 x-helios/x-medusa 在 iOS
+    /// 内无独立实现——汽水系开源（music-lib/
+    /// libresoda AGPL、qishui-api MIT、Halcyon/
+    /// HotDownloader Apache-2.0、mygo-music-qishui、
+    /// Folia）全部靠官方桌面端原生组件
+    /// bdms.node/metasecml 逐请求生成（签名与
+    /// URL+body 绑定、静态头不可复用），或远程
+    /// 签名服务；该组件为官方闭源二进制、不可
+    /// 再分发、iOS 无等效环境。抖音六神纯算法
+    /// （yasminefolo/reverse-engineering-is-over，
+    /// 无许可证）是抖音安卓 v38.1、需设备/会话
+    /// 常量且 aid 不符；armxe/tiktok-api（无
+    /// 许可证）只有 TikTok 四神、无 helios/
+    /// medusa；a_bogus 是抖音 Web 签名，无证据
+    /// Luna 搜索认它（libresoda 实测 web 端带
+    /// a_bogus 结果不变）。故不伪造签名，改带
+    /// 四种此前从未发过的协议形状同包探针：
+    /// - halcyon-web：Halcyon（Apache-2.0）声称
+    ///   2026-11 实测「登录后解锁 PC 搜索」形：
+    ///   pc 3.0 参数组只加 q/cursor/search_method
+    ///   （无 count/search_id/debug 三件）+ 浏览
+    ///   器 UA + cookie。v152 pc30 是 LunaPC UA
+    ///   且带空 search_id/debug，未发过此形。
+    /// - pc-all-luna：现行综合搜索端点
+    ///   /luna/pc/search/all（libresoda 协议事实：
+    ///   2026-11 起综合搜索迁此，带签名才回完整
+    ///   result_groups）+ pcQuery + x-luna 三头
+    ///   （搜索此前从未带 x-luna 头，收藏/推荐
+    ///   正常路都带）。
+    /// - all-android8478：/luna/search/all +
+    ///   安卓极简参数但 aid=8478（libresoda 安卓
+    ///   参数 aid 为 8478；v152 安卓各程 aid 全
+    ///   是 PC 的 386088，aid 与 package 不符）。
+    /// - app8478：安卓全参数组 aid 改 8478 其余
+    ///   同 app-full。
+    /// 本机匿名探针（无 cookie、2026-12-16）：
+    /// pc-all-luna/all-android8478 回
+    /// empty_search=1（进搜索逻辑、设备维度拦），
+    /// halcyon-web/track-android8478 空体（签名
+    /// 门形状）；匿名不能定音真机带 cookie。
     /// 程序（带 cookie 优先，胜程记忆置首）：
-    /// mixed-pc → android-min → app-full（身份
-    /// 持久化修正版）→ mixed-android → pc30 →
-    /// web(Chrome134) → pc-app 平头 → beta-mixed
-    /// →（有 cookie 时）android-min-guest →
-    /// mixed-pc-guest。无 cookie 时前段本就是
-    /// guest，不重复发。
+    /// halcyon-web → pc-all-luna →
+    /// all-android8478 → app8478 → mixed-pc →
+    /// android-min → app-full → mixed-android →
+    /// pc30 → web(Chrome134) → pc-app 平头 →
+    /// beta-mixed →（有 cookie 时）
+    /// android-min-guest → mixed-pc-guest。
+    /// 无 cookie 时前段本就是 guest，不重复发。
+    /// 全灭仍抛 lastError，搜索列提示与严格
+    /// 匹配兜底不变。
     /// 真值表（逐程）：
     /// | 程结果 | outcome | 去向 |
     /// | 出歌>0 | ok | 回歌、记胜程；带 cookie
@@ -1606,8 +1652,14 @@ final class SodaClient {
         let minQuery = androidMinSearchQuery(
             keyword: keyword, cursor: cursor,
             searchID: searchID)
+        // v153：安卓 aid=8478 变体（见上注释）。
+        let minQuery8478 = androidMinSearchQuery(
+            keyword: keyword, cursor: cursor,
+            searchID: searchID, aid: "8478")
         let fullQuery = androidSearchQuery(
             keyword: keyword, cursor: cursor)
+        let fullQuery8478 = androidSearchQuery(
+            keyword: keyword, cursor: cursor, aid: "8478")
         // 安卓平头：UA+Accept(+Cookie)，无 x-luna、
         // 无 Content-Type（SodaApi.headers 同形）。
         func plain(_ ua: String) -> [String: String] {
@@ -1630,9 +1682,31 @@ final class SodaClient {
             "Content-Type":
                 "application/json; charset=utf-8",
         ]
+        // v153 pc-all-luna 头：LunaPC UA + x-luna
+        // 三头（Is-Local-User=0，libresoda 签名
+        // 搜索同形；只差 helios/medusa 本身）。
+        var lunaHeaders = pcGetHeaders()
+        lunaHeaders["X-Luna-Is-Local-User"] = "0"
         var routes: [(name: String, url: String,
                       headers: [String: String],
                       cookie: String?)] = [
+            ("halcyon-web",
+             Self.apiBase + "/luna/pc/search/track?"
+                + halcyonSearchQuery(
+                    keyword: keyword, cursor: cursor),
+             plain(Self.uaBrowser), cookie),
+            ("pc-all-luna",
+             Self.apiBase + "/luna/pc/search/all?"
+                + baseQuery + "&" + pcQuery(),
+             lunaHeaders, cookie),
+            ("all-android8478",
+             Self.apiBase + "/luna/search/all?"
+                + minQuery8478,
+             plain(Self.uaAndroidMin), cookie),
+            ("app8478",
+             Self.apiBase + "/luna/search/track?"
+                + fullQuery8478,
+             fullHeaders, cookie),
             ("mixed-pc",
              Self.apiBase + "/luna/pc/search/mixed?"
                 + baseQuery + "&" + pcQuery(),
@@ -1820,12 +1894,13 @@ final class SodaClient {
     /// searchTracksOnce android 程逐项同形，
     /// 参数序同安卓拼接序）。
     private func androidMinSearchQuery(
-        keyword: String, cursor: Int, searchID: String
+        keyword: String, cursor: Int, searchID: String,
+        aid: String = "386088"
     ) -> String {
         "q=" + Self.urlEncode(keyword)
             + "&cursor=\(cursor)&count=20&search_id="
             + searchID
-            + "&search_method=input&aid=386088"
+            + "&search_method=input&aid=" + aid
             + "&app_name=luna&device_platform=android"
             + "&version_name=19.8.0"
             + "&version_code=100198030"
@@ -1857,6 +1932,28 @@ final class SodaClient {
             + "&cursor=\(cursor)&search_id="
             + "&search_method=input&debug_params="
             + "&from_search_id=&search_scene="
+    }
+
+    /// v153 Halcyon（Apache-2.0）PC 搜索形：
+    /// pc 3.0 参数组只加 q/cursor/search_method，
+    /// 无 count/search_id/debug/from/scene；
+    /// device/iid/fp 用自有注册值，独立实现。
+    private func halcyonSearchQuery(
+        keyword: String, cursor: Int
+    ) -> String {
+        "aid=386088&app_name=luna_pc&region=cn"
+            + "&geo_region=cn&os_region=cn&sim_region="
+            + "&device_id=" + Self.urlEncode(deviceID)
+            + "&cdid=&iid=" + Self.urlEncode(installID)
+            + "&version_name=3.0.0&version_code=30000000"
+            + "&channel=official&build_mode=master"
+            + "&network_carrier=&ac=wifi"
+            + "&tz_name=Asia%2FShanghai&resolution="
+            + "&device_platform=windows&device_type=Windows"
+            + "&os_version=Windows%2011"
+            + "&fp=" + Self.urlEncode(deviceID)
+            + "&q=" + Self.urlEncode(keyword)
+            + "&cursor=\(cursor)&search_method=input"
     }
 
     /// 安卓全参数程的持久化设备身份：cdid 与
@@ -1895,13 +1992,14 @@ final class SodaClient {
     /// 复用（v152）；diversion_* 为抓包原值
     /// （已含 % 编码，再编码一次与开源线形一致）。
     private func androidSearchQuery(
-        keyword: String, cursor: Int
+        keyword: String, cursor: Int,
+        aid: String = "386088"
     ) -> String {
         let now = Date().timeIntervalSince1970
         let pairs: [(String, String)] = [
             ("_rticket", "\(Int64(now * 1000))"),
             ("ac", "wifi"),
-            ("aid", "386088"),
+            ("aid", aid),
             ("android_device_type", "default"),
             ("app_name", "luna"),
             ("battery", "0.99"),
