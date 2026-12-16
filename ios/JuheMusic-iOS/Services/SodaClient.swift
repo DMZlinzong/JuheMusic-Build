@@ -78,11 +78,13 @@ final class SodaClient {
     /// 丢最旧段，最新段永不丢）。v150 上限 480→960：
     /// 搜索三程/播放 luna+seo+cache 每程一段带 keys，
     /// 480 会把首程挤掉、只剩末程无法定音。
+    /// v152 上限 960→2600：搜索扩到十程、空体段带
+    /// ct/cl/sc 约 190 字/程，960 只剩末五程。
     func noteAuthProbe(_ event: String) {
         let segment = stamp("sq-auth", event)
         var merged = lastAuthProbe.isEmpty
             ? segment : lastAuthProbe + " → " + segment
-        while merged.count > 960 {
+        while merged.count > 2600 {
             var segments = merged.components(separatedBy: " → ")
             guard segments.count > 1 else { break }
             segments.removeFirst()
@@ -214,6 +216,13 @@ final class SodaClient {
         // http=200 body 巨大却 code=-1（json==nil），
         // 数据回来了是解析层没认出来。
         var parseNote: String = ""
+        // v152：响应头形状（只记类型/声明长度，
+        // 不记值内容）——空体时判「服务端主动回
+        // 200+cl=0 拦设备」vs「传输层截断」。
+        // 声明序在 parseNote 后，与 Resp(...) 调用
+        // 实参序一致（成员初始化器按声明序）。
+        var contentType: String = ""
+        var contentLength: Int64 = -1
     }
 
     private lazy var urlSession: URLSession = {
@@ -268,10 +277,22 @@ final class SodaClient {
         if !setCookies.isEmpty {
             mergeSessionCookies(setCookies)
         }
+        var contentType = ""
+        if let fields = httpResponse?.allHeaderFields {
+            for (key, value) in fields
+            where (key as? String)?.lowercased()
+                == "content-type" {
+                contentType = (value as? String ?? "")
+                    .lowercased()
+            }
+        }
         return Resp(
             http: httpResponse?.statusCode ?? 0,
             json: json, setCookies: setCookies,
-            bodyLen: data.count, parseNote: parseNote)
+            bodyLen: data.count, parseNote: parseNote,
+            contentType: contentType,
+            contentLength:
+                httpResponse?.expectedContentLength ?? -1)
     }
 
     /// v143：响应体多策略解析。真机 v142 歌单详情
@@ -1494,52 +1515,84 @@ final class SodaClient {
         return collected
     }
 
-    /// v151 汽水搜索空体根因与多程兜底。
-    /// 实证 v150：web/pc-app/web-guest 三程全
-    /// http=200 code=-1 len=0 parse=fail first=empty
-    /// cookie=1/1/0，而 sq-liked/reco/daily/me/
-    /// playlist 全 ok——cookie/设备/网络/解析层无罪，
-    /// 死的是端点本身：三程全是未签名
-    /// /luna/pc/search/track 的变体（换 UA/query/
-    /// cookie 都救不了）。
-    /// 离线对照（协议事实，独立实现）：开源
-    /// mygo-music-soda catalog-core 明说公开搜索路对
-    /// 「只仿设备」的客户端回空体或 empty_search
-    /// 信封，PC 搜索须带 x-helios/x-medusa 原生签名
-    /// （iOS 无签名器，不伪造）；其 track 搜索主路是
-    /// App 端 GET /luna/search/track + 安卓客户端
-    /// 参数组 + com.luna.music UA，签名 PC 路只是
-    /// 兜底。安卓 SODA-PROTOCOL §搜索同列此路为
-    /// 「安卓版兜底（music-lib）」，iOS 此前从未
-    /// 实现——这就是缺口。device_id/iid 用自有注册
-    /// 值（不抄开源硬编码设备标识），cdid 每程新
-    /// UUID，_rticket/注册时间为当前时刻。
-    /// 程序：app（安卓端点+cookie）→ app-guest
-    /// （有 cookie 时才加，过期/被拦时免登录重试）
-    /// → web → pc-app → beta-app（beta-luna 同安卓
-    /// 参数，候选未实证、探针定音）→ web-guest
-    /// （有 cookie 时才加）。无 cookie 时 app/web
-    /// 本就是 guest，不重复发。
+    /// v152 汽水搜索再攻（v151 app 全参数程真机仍
+    /// 无结果，用户 09:03 报）。
+    /// 逐项对拍（出处见回报对拍表）：
+    /// - 安卓 bridge.soda SodaApi.searchTracksOnce
+    ///   （本机 apk-work/juhe-phone/v14q/soda-src，
+    ///   V18.61 真机 pc-web 空体后定版三程）：
+    ///   pc-web→pc-app→android 极简参数，全部
+    ///   headers(UA,cookie) 平头（UA+Accept+Cookie，
+    ///   无 x-luna、无 Content-Type），android 程
+    ///   UA 为 com.luna.music/100198030 (Linux; U;
+    ///   Android 15; Build/AP3A.240905.015)、参数仅
+    ///   q/cursor/count/search_id/search_method/
+    ///   aid/app_name/device_platform/version_name/
+    ///   version_code/channel/package/device_id/iid，
+    ///   device/iid 与 iOS 同为桌面 device_register
+    ///   持久化值。iOS v151 从未发过这一形。
+    /// - qishui-api（MIT）qishuiClient.js
+    ///   pcSearchParams/searchMixed：PC 搜索另有
+    ///   /luna/pc/search/mixed 端点（iOS 从未发过），
+    ///   参数组为 3.0.0/30000000/Windows 11、无
+    ///   count、search_id 可空，头为 LunaPC/3.0.0
+    ///   UA + Content-Type（可选 x-helios/x-medusa
+    ///   签名，iOS 无签名器不伪造）。
+    /// - music-lib（AGPL，只看协议事实）：安卓全
+    ///   参数程 UA 含 zh_CN_#Hans（v151 漏 _#Hans）、
+    ///   cdid/device/iid 为同一真实设备三件套且
+    ///   luna_register_time 为固定过去时刻（v151
+    ///   cdid 每程新 UUID、register_time=当前时刻，
+    ///   等于每次搜索都是刚注册的新设备）；PC web
+    ///   UA 为 Chrome/134（v151 用 120）；安卓程头
+    ///   只有 UA+content-type（无 Accept）。
+    /// - mygo-music-soda（MIT）现行版无搜索实现，
+    ///   v151 注释所称 mygo catalog-core 安卓搜索
+    ///   口径在现行仓无此物，注释出处更正为
+    ///   music-lib 协议事实。
+    /// - 本机匿名探针（自有注册设备、无 cookie、
+    ///   机房 IP，2026-12-16）：track 各程全
+    ///   http=200 len=0 ct=application/json cl=0；
+    ///   mixed 各程回 JSON extra.empty_search=1
+    ///   （len=133）——mixed 能进搜索逻辑、被设备
+    ///   维度拦，track 空体是签名门形状。匿名/
+    ///   机房 IP 不能定音真机带 cookie 结果，
+    ///   只证明端点形状与拦法分工。
+    /// 程序（带 cookie 优先，胜程记忆置首）：
+    /// mixed-pc → android-min → app-full（身份
+    /// 持久化修正版）→ mixed-android → pc30 →
+    /// web(Chrome134) → pc-app 平头 → beta-mixed
+    /// →（有 cookie 时）android-min-guest →
+    /// mixed-pc-guest。无 cookie 时前段本就是
+    /// guest，不重复发。
     /// 真值表（逐程）：
     /// | 程结果 | outcome | 去向 |
-    /// | 出歌>0 | ok | 回歌；带 cookie 成功清过期标 |
+    /// | 出歌>0 | ok | 回歌、记胜程；带 cookie
+    ///   成功清过期标 |
     /// | 1000016 且带 cookie | expired-continue |
     ///   标过期、记 lastError、下一程 |
     /// | extra.empty_search=真 | empty-search-next |
     ///   服务端拦设备、非真空，记错、下一程 |
-    /// | 2xx+(显式码0/200 或无码)+有 result_groups+出歌0 |
+    /// | 2xx+显式码0/200+有 result_groups+出歌0 |
     ///   empty-ok-next（末程 empty-ok-true） |
     ///   记真空证据、续查兜底；全程无歌但有真空
     ///   证据回 []（empty-ok-fallback），不抛错 |
-    /// | 2xx+显式码0/200+无 result_groups+出歌0 |
+    /// | 2xx+出歌0 但无显式码或无 result_groups |
     ///   empty-shell-next | 空壳不算真空、下一程 |
     /// | 空体 len=0/不可解析/业务失败 |
-    ///   fail-next | 记 lastError、下一程 |
+    ///   fail-next | 记 lastError、下一程；探针带
+    ///   ct/cl/sc 响应头形状判拦设备 vs 截断 |
     /// | 网络错 | error-next | 记 lastError、下一程 |
     /// | 取消 | cancel | 立即抛、不换程 |
     /// 全程失败且无真空证据抛 lastError。探针每程
     /// 一段 search/<route> http/code/len/parse/
-    /// count/keys/cookie/dev/outcome。
+    /// count/keys/cookie/dev/outcome（空体加
+    /// ct/cl/sc）。
+    private var lastSearchRouteName: String {
+        get { defaults.string(forKey: "juhe.sq.searchRoute") ?? "" }
+        set { defaults.set(newValue, forKey: "juhe.sq.searchRoute") }
+    }
+
     private func searchPage(
         keyword: String, cursor: Int, session: MusicSession?
     ) async throws -> [Song] {
@@ -1550,51 +1603,87 @@ final class SodaClient {
             + "&search_method=input&debug_params=&from_search_id="
             + "&search_scene="
         let cookie = cookie(of: session)
-        let appQuery = androidSearchQuery(
+        let minQuery = androidMinSearchQuery(
+            keyword: keyword, cursor: cursor,
+            searchID: searchID)
+        let fullQuery = androidSearchQuery(
             keyword: keyword, cursor: cursor)
-        let appHeaders: [String: String] = [
+        // 安卓平头：UA+Accept(+Cookie)，无 x-luna、
+        // 无 Content-Type（SodaApi.headers 同形）。
+        func plain(_ ua: String) -> [String: String] {
+            ["User-Agent": ua, "Accept": "application/json",
+             "Accept-Encoding": "gzip, deflate"]
+        }
+        // music-lib 安卓全参数程头：UA+content-type
+        // （无 Accept）；Accept-Encoding 保留
+        // gzip/deflate 防 br（v143 口径）。
+        let fullHeaders: [String: String] = [
             "User-Agent": Self.uaAndroidApp,
-            "Accept": "application/json",
             "Accept-Encoding": "gzip, deflate",
             "Content-Type":
                 "application/json; charset=UTF-8",
         ]
+        // qishui-api pcHeaders：旧 UA + Content-Type。
+        let pc30Headers: [String: String] = [
+            "User-Agent": Self.uaPCOld,
+            "Accept-Encoding": "gzip, deflate",
+            "Content-Type":
+                "application/json; charset=utf-8",
+        ]
         var routes: [(name: String, url: String,
                       headers: [String: String],
                       cookie: String?)] = [
-            ("app",
-             Self.apiBase + "/luna/search/track?" + appQuery,
-             appHeaders, cookie),
+            ("mixed-pc",
+             Self.apiBase + "/luna/pc/search/mixed?"
+                + baseQuery + "&" + pcQuery(),
+             plain(Self.uaPC), cookie),
+            ("android-min",
+             Self.apiBase + "/luna/search/track?" + minQuery,
+             plain(Self.uaAndroidMin), cookie),
+            ("app-full",
+             Self.apiBase + "/luna/search/track?" + fullQuery,
+             fullHeaders, cookie),
+            ("mixed-android",
+             Self.apiBase + "/luna/search/mixed?" + minQuery,
+             plain(Self.uaAndroidMin), cookie),
+            ("pc30",
+             Self.apiBase + "/luna/pc/search/track?"
+                + pc30SearchQuery(
+                    keyword: keyword, cursor: cursor),
+             pc30Headers, cookie),
+            ("web",
+             Self.apiBase + "/luna/pc/search/track?"
+                + baseQuery
+                + "&aid=386088&device_platform=web"
+                + "&channel=pc_web",
+             plain(Self.uaBrowser134), cookie),
+            ("pc-app",
+             Self.apiBase + "/luna/pc/search/track?"
+                + baseQuery + "&" + pcQuery(),
+             plain(Self.uaPC), cookie),
+            ("beta-mixed",
+             Self.betaBase + "/luna/search/mixed?" + minQuery,
+             plain(Self.uaAndroid), cookie),
         ]
         if cookie != nil {
             routes.append(
-                ("app-guest",
+                ("android-min-guest",
                  Self.apiBase + "/luna/search/track?"
-                    + appQuery,
-                 appHeaders, nil))
-        }
-        routes.append(
-            ("web",
-             Self.apiBase + "/luna/pc/search/track?" + baseQuery
-                + "&aid=386088&device_platform=web&channel=pc_web",
-             headers(ua: Self.uaBrowser), cookie))
-        routes.append(
-            ("pc-app",
-             Self.apiBase + "/luna/pc/search/track?" + baseQuery
-                + "&" + pcQuery(),
-             pcGetHeaders(), cookie))
-        routes.append(
-            ("beta-app",
-             Self.betaBase + "/luna/search/track?" + appQuery,
-             appHeaders, cookie))
-        if cookie != nil {
+                    + minQuery,
+                 plain(Self.uaAndroidMin), nil))
             routes.append(
-                ("web-guest",
-                 Self.apiBase + "/luna/pc/search/track?"
-                    + baseQuery
-                    + "&aid=386088&device_platform=web"
-                    + "&channel=pc_web",
-                 headers(ua: Self.uaBrowser), nil))
+                ("mixed-pc-guest",
+                 Self.apiBase + "/luna/pc/search/mixed?"
+                    + baseQuery + "&" + pcQuery(),
+                 plain(Self.uaPC), nil))
+        }
+        // 胜程置首：分页/复搜不再逐程重撞死程。
+        let winner = lastSearchRouteName
+        if !winner.isEmpty,
+           let index = routes.firstIndex(
+               where: { $0.name == winner }), index > 0 {
+            let route = routes.remove(at: index)
+            routes.insert(route, at: 0)
         }
         let devFlag = deviceID.isEmpty ? 0 : 1
         var lastError: Error?
@@ -1608,12 +1697,19 @@ final class SodaClient {
                     cookie: route.cookie)
                 let songs = Self.parseSearchSongs(resp.json)
                 func probe(_ outcome: String) {
+                    var extra = "cookie=\(hasCookie ? 1 : 0) "
+                        + "dev=\(devFlag) "
+                        + "outcome=\(outcome)"
+                    if resp.bodyLen == 0 {
+                        extra += " ct="
+                            + Self.headerShape(resp.contentType)
+                            + " cl=\(resp.contentLength)"
+                            + " sc=\(resp.setCookies.count)"
+                    }
                     probeResp(
                         "search/\(route.name)", resp,
                         count: songs.count, keys: true,
-                        extra: "cookie=\(hasCookie ? 1 : 0) "
-                            + "dev=\(devFlag) "
-                            + "outcome=\(outcome)")
+                        extra: extra)
                 }
                 if let json = resp.json,
                    businessCode(json) == 1000016, hasCookie {
@@ -1626,6 +1722,7 @@ final class SodaClient {
                 }
                 if !songs.isEmpty {
                     probe("ok")
+                    lastSearchRouteName = route.name
                     if hasCookie, expiredFlag {
                         clearExpiredFlag()
                     }
@@ -1639,26 +1736,30 @@ final class SodaClient {
                             + "（empty_search）")
                     continue
                 }
-                // App 端响应可能无显式业务码（mygo 只认
-                // result_groups 形状）：无码+有
-                // result_groups 同算真空证据，无码+无
-                // result_groups 仍走 fail-next。
+                // 真空须显式业务码 0/200 + result_groups
+                // 结构证据双齐（v152 收紧：无码+有
+                // groups 不再算真空，防拦设备空壳误判
+                // 无结果而不再换程）。
                 let explicit = explicitBusinessCode(resp.json)
                 let codeOk = explicit == 0 || explicit == 200
-                    || (explicit == nil
-                        && Self.hasResultGroups(resp.json))
                 if resp.json != nil,
-                   (200..<300).contains(resp.http), codeOk {
-                    if Self.hasResultGroups(resp.json) {
-                        sawTrueEmpty = true
-                        if routeIndex == routes.count - 1 {
-                            probe("empty-ok-true")
-                            return []
-                        }
-                        probe("empty-ok-next")
-                    } else {
-                        probe("empty-shell-next")
+                   (200..<300).contains(resp.http), codeOk,
+                   Self.hasResultGroups(resp.json) {
+                    sawTrueEmpty = true
+                    if routeIndex == routes.count - 1 {
+                        probe("empty-ok-true")
+                        return []
                     }
+                    probe("empty-ok-next")
+                    continue
+                }
+                if resp.json != nil,
+                   (200..<300).contains(resp.http) {
+                    probe("empty-shell-next")
+                    lastError = SodaFailure(
+                        code: businessCode(resp.json),
+                        message: "汽水音乐搜索返回空壳"
+                            + "（\(route.name)）")
                     continue
                 }
                 probe("fail-next")
@@ -1689,16 +1790,110 @@ final class SodaClient {
             code: 0, message: "汽水音乐搜索失败")
     }
 
+    /// 响应头形状探针形：只留类型 token 字符、
+    /// 封顶 40，空记 "-"（不记头值内容以外信息）。
+    static func headerShape(_ value: String) -> String {
+        let allowed = Set(
+            "abcdefghijklmnopqrstuvwxyz0123456789/;=.+-")
+        let cleaned = String(
+            value.lowercased().filter { allowed.contains($0) }
+                .prefix(40))
+        return cleaned.isEmpty ? "-" : cleaned
+    }
+
+    private static let uaBrowser134 =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        + "AppleWebKit/537.36 (KHTML, like Gecko) "
+        + "Chrome/134.0.0.0 Safari/537.36"
+    /// 安卓 bridge.soda android 程 UA 原形。
+    private static let uaAndroidMin =
+        "com.luna.music/100198030 (Linux; U; "
+        + "Android 15; Build/AP3A.240905.015)"
+    /// music-lib 安卓全参数程 UA 原形（含
+    /// zh_CN_#Hans，v151 漏写已补）。
     private static let uaAndroidApp =
         "com.luna.music/100198030 (Linux; U; Android 15; "
-        + "zh_CN; ABR-AL80; Build/V417IR;tt-ok/3.12.13.19)"
+        + "zh_CN_#Hans; ABR-AL80; Build/V417IR;"
+        + "tt-ok/3.12.13.19)"
 
-    /// App 端搜索参数组（mygo androidSearchParams /
-    /// music-lib 安卓兜底同口径，协议事实独立实现）：
-    /// 参数按 key 排序后编码（同 URLSearchParams.sort
-    /// 线形）；device_id/iid 自有注册值，cdid 新
-    /// UUID；diversion_* 为抓包原值（已含 % 编码，
-    /// 再编码一次与开源线形一致）。
+    /// 安卓极简搜索参数组（bridge.soda
+    /// searchTracksOnce android 程逐项同形，
+    /// 参数序同安卓拼接序）。
+    private func androidMinSearchQuery(
+        keyword: String, cursor: Int, searchID: String
+    ) -> String {
+        "q=" + Self.urlEncode(keyword)
+            + "&cursor=\(cursor)&count=20&search_id="
+            + searchID
+            + "&search_method=input&aid=386088"
+            + "&app_name=luna&device_platform=android"
+            + "&version_name=19.8.0"
+            + "&version_code=100198030"
+            + "&channel=xiaomi_8478_64"
+            + "&package=com.luna.music"
+            + "&device_id=" + Self.urlEncode(deviceID)
+            + "&iid=" + Self.urlEncode(installID)
+    }
+
+    /// qishui-api pcSearchParams 同形（3.0.0 组、
+    /// 无 count、search_id 空）；device/iid/fp 用
+    /// 自有注册值（qishui-api 默认随机 16 位数字、
+    /// 每进程一换，不抄其随机口径）。
+    private func pc30SearchQuery(
+        keyword: String, cursor: Int
+    ) -> String {
+        "aid=386088&app_name=luna_pc&region=cn"
+            + "&geo_region=cn&os_region=cn&sim_region="
+            + "&device_id=" + Self.urlEncode(deviceID)
+            + "&cdid=&iid=" + Self.urlEncode(installID)
+            + "&version_name=3.0.0&version_code=30000000"
+            + "&channel=official&build_mode=master"
+            + "&network_carrier=&ac=wifi"
+            + "&tz_name=Asia%2FShanghai&resolution="
+            + "&device_platform=windows&device_type=Windows"
+            + "&os_version=Windows%2011"
+            + "&fp=" + Self.urlEncode(deviceID)
+            + "&q=" + Self.urlEncode(keyword)
+            + "&cursor=\(cursor)&search_id="
+            + "&search_method=input&debug_params="
+            + "&from_search_id=&search_scene="
+    }
+
+    /// 安卓全参数程的持久化设备身份：cdid 与
+    /// luna_register_time 首次生成后落盘复用，
+    /// 不再每程新 UUID/当前时刻（v151 病灶：
+    /// 每次搜索都是刚注册的新设备）。
+    private var androidCDID: String {
+        if let saved = defaults.string(
+            forKey: "juhe.sq.androidCdid"), !saved.isEmpty {
+            return saved
+        }
+        let created = UUID().uuidString.lowercased()
+        defaults.set(created, forKey: "juhe.sq.androidCdid")
+        return created
+    }
+
+    private var androidRegisterTime: Int64 {
+        let saved = defaults.object(
+            forKey: "juhe.sq.androidRegisterTime") as? NSNumber
+        if let saved, saved.int64Value > 0 {
+            return saved.int64Value
+        }
+        let created = Int64(Date().timeIntervalSince1970)
+        defaults.set(
+            NSNumber(value: created),
+            forKey: "juhe.sq.androidRegisterTime")
+        return created
+    }
+
+    /// App 端全参数搜索组（music-lib 安卓兜底
+    /// sodaAndroidSearchParams 协议事实，AGPL
+    /// 只看不抄、独立实现）：参数按 key 排序后
+    /// 编码（同 Go url.Values.Encode 线形）；
+    /// device_id/iid 自有注册值（不抄开源硬编码
+    /// 设备三件套），cdid/register_time 持久化
+    /// 复用（v152）；diversion_* 为抓包原值
+    /// （已含 % 编码，再编码一次与开源线形一致）。
     private func androidSearchQuery(
         keyword: String, cursor: Int
     ) -> String {
@@ -1711,7 +1906,7 @@ final class SodaClient {
             ("app_name", "luna"),
             ("battery", "0.99"),
             ("brightness", "0.08"),
-            ("cdid", UUID().uuidString.lowercased()),
+            ("cdid", androidCDID),
             ("channel", "xiaomi_8478_64"),
             ("charge", "0"),
             ("count", "20"),
@@ -1736,7 +1931,7 @@ final class SodaClient {
             ("language", "zh"),
             ("luna_apk_type", "normal_apk"),
             ("luna_first_launch_apk_type", "normal_apk"),
-            ("luna_register_time", "\(Int64(now))"),
+            ("luna_register_time", "\(androidRegisterTime)"),
             ("manifest_version_code", "100198030"),
             ("need_personal_recommend", "1"),
             ("network_speed", "10156"),
@@ -2083,7 +2278,14 @@ final class SodaClient {
         _ item: [String: Any]
     ) -> [String: Any]? {
         if let entity = item["entity"] as? [String: Any] {
-            if entity["video"] != nil, entity["track"] == nil,
+            // v152：mixed 搜索组内含 playlist/video
+            // 条目（qishui-api normalizeMixedResource
+            // 按 entity 键分型）——无 track 时直接
+            // 弃，不落到条目本身 id+title 误认 track。
+            if (entity["video"] != nil
+                || entity["ugc_video"] != nil
+                || entity["playlist"] != nil),
+               entity["track"] == nil,
                entity["track_wrapper"] == nil {
                 return nil
             }

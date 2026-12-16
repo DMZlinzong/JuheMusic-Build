@@ -91,8 +91,17 @@ struct HomeView: View {
     /// 「搜索」钮激活、过滤框输入；只过滤已喜欢列表（本地
     /// 计算），与顶部全网搜索栏互不相干。
     @State private var favoritesFilterActive = false
-    /// v147：第三方平台分类（概念版+咪咕收藏筛选）。
-    @State private var favoritesThirdPartyOnly = false
+    /// v147 立、v152 持久化：第三方平台分类（概念版+
+    /// 咪咕收藏筛选）。改 @AppStorage 落 UserDefaults：
+    /// 同步/重拉/视图重建/冷启动都不重置，只用户点
+    /// 按钮、或定位正在播放清过滤时改（见
+    /// locateCurrentFavorite）。此前 @State 随视图
+    /// 重建回 false，刷新循环里按钮蓝灰翻正是它。
+    @AppStorage("juhe.home.favoritesThirdPartyOnly")
+    private var favoritesThirdPartyOnly = false
+    /// v152：上次已处理的会话身份签名——sessions
+    /// onChange 只在身份变化时重拉（见 body）。
+    @State private var lastSessionIdentity: String?
     @State private var favoritesFilterText = ""
     @FocusState private var favoritesFilterFocused: Bool
 
@@ -103,11 +112,33 @@ struct HomeView: View {
                 .onChange(of: viewModel.keyword) { _ in
                     viewModel.searchKeywordChanged()
                 }
-                // v21：登录态变化（登录成功/退出）后自动重拉推荐——v20 之前
-                // 只在首页出现与切音源时拉一次，在设置页登录完回到首页，
-                // 每日推荐/我喜欢永远不刷新。
-                .onChange(of: sessionStore.sessions) { _ in
+                // v21 立、v152 订正：登录态身份变化（登录/
+                // 退出/换号/换 provider）后自动重拉推荐；
+                // 纯令牌轮换（咪咕 pacmtoken 每次响应回写
+                // 会话）身份签名不变、不触发——此前任何
+                // sessions 变化都全量 load，与轮换互为因果
+                // 成自激循环。SessionStore 侧已不发布纯
+                // 轮换，此处比对是第二道闸。真值表同
+                // MusicSession.identitySignature。
+                .onChange(of: sessionStore.sessions) { newSessions in
+                    let identity = SessionStore.identitySignature(
+                        of: newSessions
+                    )
+                    guard identity != lastSessionIdentity else {
+                        return
+                    }
+                    lastSessionIdentity = identity
                     Task { await viewModel.loadRecommendations() }
+                }
+                .onAppear {
+                    // 首帧记基线：冷启动同步走 .task 的
+                    // loadRecommendations 一次，不靠 onChange。
+                    if lastSessionIdentity == nil {
+                        lastSessionIdentity =
+                            SessionStore.identitySignature(
+                                of: sessionStore.sessions
+                            )
+                    }
                 }
                 // v38（ITEM R4）：收藏态一变（播放页爱心乐观翻转、
                 // 写失败回滚、或 load 后整份重建）就把「收藏歌曲」

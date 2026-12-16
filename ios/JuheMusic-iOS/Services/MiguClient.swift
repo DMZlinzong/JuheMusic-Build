@@ -61,7 +61,11 @@ final class MiguClient {
     }
 
     func noteAuthProbe(_ event: String) {
-        lastAuthProbe = chain(lastAuthProbe, stamp("mg-auth", event))
+        // v152：取址多程探针一轮可达 7 程，链长放宽到
+        // 与收藏同级，防首程被截断看不到 440000 出处。
+        lastAuthProbe = chain(
+            lastAuthProbe, stamp("mg-auth", event),
+            limit: 1600)
     }
     func noteLikedProbe(_ event: String) {
         // v151：收藏多程兜底，探针改链式（同 mg-auth），
@@ -86,9 +90,38 @@ final class MiguClient {
 
     // MARK: - 传输
 
+    /// v152：请求头两套。current=iOS 现行（收藏/搜索
+    /// 已实证通，不动）；android=安卓 MiguApi.headers
+    /// 口径（桌面 UA/Referer /v5//Accept/test=00，
+    /// 出处 apk-work juhe-phone MiguApi.java，协议事实
+    /// 源 horizon0514/MiguWave），只作取址候选程，
+    /// 隔离验证 440000 是否头组差异所致。
+    enum HeaderStyle { case current, android }
+
     private static func baseHeaders(
-        token: String?
+        token: String?, style: HeaderStyle = .current
     ) -> [String: String] {
+        if style == .android {
+            var headers: [String: String] = [
+                "channel": "014X031", "subchannel": "014X031",
+                "platform": "H5", "version": "6.8.8",
+                "ua": "Android_migu", "appId": "1101000001",
+                "test": "00",
+                "Referer": "https://music.migu.cn/v5/",
+                "Origin": "https://music.migu.cn",
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "zh-CN,zh;q=0.9",
+                "User-Agent": "Mozilla/5.0 (Macintosh; "
+                    + "Intel Mac OS X 10_15_7) "
+                    + "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    + "Chrome/125.0 Safari/537.36",
+            ]
+            if let token, !token.isEmpty {
+                headers["pacmtoken"] = token
+                headers["Cookie"] = "pacmtoken=\(token)"
+            }
+            return headers
+        }
         var headers: [String: String] = [
             "channel": "014X031", "subchannel": "014X031",
             "platform": "H5", "version": "6.8.8",
@@ -109,13 +142,15 @@ final class MiguClient {
     /// 回 (data, http, 响应头 pacmtoken 轮换值)。
     private func rawRequest(
         method: String, url: URL, token: String?,
-        body: Data? = nil, contentType: String? = nil
+        body: Data? = nil, contentType: String? = nil,
+        style: HeaderStyle = .current
     ) async throws -> (Data, HTTPURLResponse?) {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         request.httpMethod = method
         request.httpBody = body
-        for (key, value) in Self.baseHeaders(token: token) {
+        for (key, value) in Self.baseHeaders(
+            token: token, style: style) {
             request.setValue(value, forHTTPHeaderField: key)
         }
         if let contentType {
@@ -141,9 +176,14 @@ final class MiguClient {
                         }
                     }
                 }
+                // v152：同值不写再加一层——与已存值相同
+                // 也不落盘（调用方 token 可能已过期一版，
+                // 并行请求轮换回同一新值时防重复写会话；
+                // 刷新循环本身归子任务 A，此处只节流）。
                 if !rotated.isEmpty, rotated != token,
                    var session = SessionStore.shared
-                       .session(for: .migu) {
+                       .session(for: .migu),
+                   session.credential != rotated {
                     session.credential = rotated
                     SessionStore.shared.save(session)
                     noteAuthProbe("token rotated")
@@ -187,11 +227,13 @@ final class MiguClient {
 
     private func jsonRequest(
         method: String, url: URL, token: String?,
-        body: Data? = nil, contentType: String? = nil
+        body: Data? = nil, contentType: String? = nil,
+        style: HeaderStyle = .current
     ) async throws -> [String: Any] {
         let (data, _) = try await rawRequest(
             method: method, url: url, token: token,
-            body: body, contentType: contentType)
+            body: body, contentType: contentType,
+            style: style)
         guard let json = (try? JSONSerialization.jsonObject(
             with: data)) as? [String: Any] else {
             throw MiguError.message(
@@ -207,7 +249,108 @@ final class MiguClient {
 
     // MARK: - 歌曲解析
 
+    /// v152 封面提取（只认有出处的形状，探针记命中键）：
+    /// 扁平 img3/img2/img1/cover（安卓 MiguApi.trackToSong
+    /// + music-lib MiguSongItem）；img（mxget ImgItem.img）；
+    /// 嵌套数组 imgItems[]/albumImgs[]/imgs[] 的 .img
+    /// （music-lib/mxget 歌单与搜索形状，收藏 my-song
+    /// 疑似此形——v151 收藏 50 首全无封面而扁平键已认，
+    /// 说明封面不在扁平位）；imgItem.img（mxget 歌单）；
+    /// largePic/mediumPic/smallPic（mxget SongPicResponse
+    /// 字段族）；末档 albumPic/picUrl/pic_url/imgurl/
+    /// albumImg/singerPic 为同族别名兜底（命中键进探针，
+    /// 真机若只命中别名即知形状，歌手图仅最后兜底）。
+    /// 归一照安卓 img()：//→https:、/相对→
+    /// d.musicapp.migu.cn（歌单封面 /data/oss/... 相对
+    /// 路径事实见 mireo-5in1-source 说明）、http→https；
+    /// 裸域名路径补 https://。尺寸参数不改写（无实证
+    /// 规则，改写可能 404）。
+    static func coverInfo(
+        _ item: [String: Any]
+    ) -> (url: URL?, key: String) {
+        func normalize(_ raw: String) -> URL? {
+            var text = raw.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            if text.hasPrefix("//") {
+                text = "https:" + text
+            } else if text.hasPrefix("/") {
+                text = "https://d.musicapp.migu.cn" + text
+            } else if text.lowercased().hasPrefix("http://") {
+                text = "https://" + text.dropFirst(7)
+            } else if !text.lowercased().hasPrefix("https://") {
+                // 裸 host/path 形态才补协议，纯文件名不猜。
+                guard text.contains("."),
+                      text.contains("/") else { return nil }
+                text = "https://" + text
+            }
+            guard let url = URL(string: text),
+                  let host = url.host, !host.isEmpty
+            else { return nil }
+            return url
+        }
+        for key in ["img3", "img2", "img1", "img", "cover",
+                    "largePic", "mediumPic", "smallPic"] {
+            if let url = normalize(str(item, key)) {
+                return (url, key)
+            }
+        }
+        for key in ["imgItems", "albumImgs", "imgs"] {
+            guard let array = item[key] as? [[String: Any]]
+            else { continue }
+            // 多尺寸时取 imgSizeType 数值最大者（无数值
+            // 取最后一个非空，尺寸序通常升序）。
+            var best: (score: Int, url: URL)?
+            for (index, entry) in array.enumerated() {
+                guard let url = normalize(str(entry, "img"))
+                else { continue }
+                let size = Int(str(entry, "imgSizeType")) ?? 0
+                let score = size > 0 ? size * 1000 + index : index
+                if best == nil || score >= best!.score {
+                    best = (score, url)
+                }
+            }
+            if let best { return (best.url, key + "[].img") }
+        }
+        if let imgItem = item["imgItem"] as? [String: Any],
+           let url = normalize(str(imgItem, "img")) {
+            return (url, "imgItem.img")
+        }
+        for key in ["albumPic", "picUrl", "pic_url",
+                    "imgurl", "albumImg", "singerPic"] {
+            if let url = normalize(str(item, key)) {
+                return (url, key)
+            }
+        }
+        return (nil, "")
+    }
+
+    /// 封面命中探针片段：cover=n/total keys=[键:数]，
+    /// 只键名不记 URL。
+    static func coverProbe(
+        _ pairs: [(song: Song, key: String)]
+    ) -> String {
+        var counts: [String: Int] = [:]
+        var hit = 0
+        for pair in pairs where pair.song.coverURL != nil {
+            hit += 1
+            counts[pair.key.isEmpty ? "?" : pair.key,
+                   default: 0] += 1
+        }
+        let keys = counts.keys.sorted()
+            .map { "\($0):\(counts[$0] ?? 0)" }
+            .joined(separator: ",")
+        return "cover=\(hit)/\(pairs.count)"
+            + (keys.isEmpty ? "" : " keys=[\(keys)]")
+    }
+
     static func parseSong(_ item: [String: Any]) -> Song? {
+        parseSongWithCover(item)?.song
+    }
+
+    static func parseSongWithCover(
+        _ item: [String: Any]
+    ) -> (song: Song, key: String)? {
         // v151 真值表（别名只放宽、不放松守卫）：
         // content/copyright/title 三者任一别名命中且非空
         //   → 成歌；任一全空 → nil（搜索口径不变）。
@@ -246,27 +389,29 @@ final class MiguClient {
         if artist.isEmpty {
             artist = firstStr(["singerName", "artist", "singer"])
         }
-        let album = firstStr(["album", "albumName"])
+        var album = firstStr(["album", "albumName"])
+        if album.isEmpty,
+           let albums = item["albums"] as? [[String: Any]] {
+            // music-lib 形状 albums[].name。
+            album = albums.map { str($0, "name") }
+                .first { !$0.isEmpty } ?? ""
+        }
         let duration = Double(
             firstStr(["duration", "length"])) ?? 0
-        var cover = ""
-        for key in ["img3", "img2", "img1", "img", "cover"] {
-            cover = str(item, key)
-            if !cover.isEmpty { break }
-        }
+        let cover = coverInfo(item)
         var song = Song(
             id: contentID, title: title,
             artist: artist.isEmpty ? "未知歌手" : artist,
             album: album.isEmpty ? nil : album,
             source: .migu, duration: duration,
-            coverURL: Song.normalizedCoverURL(cover))
+            coverURL: cover.url)
         song.miguContentId = contentID
         song.miguCopyrightId = copyrightID
         // v148：条目若带收藏时间字段取真值（无则 nil，
         // 组装层首次见面打戳兜底）。
         let favoriteTime = Song.extractFavoriteTime(from: [item])
         if favoriteTime > 0 { song.favoriteTime = favoriteTime }
-        return song
+        return (song, cover.key)
     }
 
     private static func deepSongItems(
@@ -316,11 +461,16 @@ final class MiguClient {
         for page in 1...10 {
             let songs = try await searchPage(
                 keyword: keyword, page: page)
+            var added = 0
             for song in songs where !seen.contains(song.id) {
                 seen.insert(song.id)
                 collected.append(song)
+                added += 1
             }
-            if songs.count < 20 { break }
+            // v152：服务端可能封顶每页回数（收藏实证
+            // pageSize=100 只回 50），终止只认无新增，
+            // 不认回数<请求数，防同病截断搜索。
+            if added == 0 { break }
         }
         return collected
     }
@@ -351,34 +501,59 @@ final class MiguClient {
             }
             items = Self.deepSongItems(dict)
         }
-        var out: [Song] = []
+        var pairs: [(song: Song, key: String)] = []
         var seen = Set<String>()
         for item in items {
-            guard let song = Self.parseSong(item),
-                  !seen.contains(song.id) else { continue }
-            seen.insert(song.id)
-            out.append(song)
+            guard let parsed = Self.parseSongWithCover(item),
+                  !seen.contains(parsed.song.id) else { continue }
+            seen.insert(parsed.song.id)
+            pairs.append(parsed)
         }
-        noteAuthProbe("search ok count=\(out.count)")
-        return out
+        noteAuthProbe(
+            "search ok count=\(pairs.count) "
+            + Self.coverProbe(pairs))
+        return pairs.map { $0.song }
     }
 
     // MARK: - 取址 / 歌词
 
+    /// v152 取址候选程。v151 实证：pc listen HQ/PQ
+    /// 均 code=440000 cannot=（顶层 code 拒绝、非
+    /// cannotCode 会员码），安卓同端点同参数
+    /// （MiguApi.fetchListen：PQ→HQ、resourceType 取
+    /// 搜索行值缺省 2、netType=01、scene 空）与 iOS
+    /// 差异只在头组（桌面 UA/Referer /v5//Accept/
+    /// test=00）与音质序。故候选程逐个隔离变量：
+    /// pc 现行头 → android 头组 → 匿名（去 token，
+    /// 免费/试听放行）→ 旧 listen-url 端点
+    /// （MIGUM2.0/v2.0/content/listen-url，mxget/
+    /// music-get 协议事实，带真实 copyrightId，
+    /// 不用 copyrightId=0 绕墙）→ LQ 低档。
+    /// 任一程出 url 即播（含试听片段）；全程无 url
+    /// 按 cannotCode/dialog/440000 给明确文案，
+    /// 会员专属不绕墙。每程探针 route/tone/code/
+    /// cannot/url/dialog 摘要（截 30 字）。
+    private struct ListenRoute {
+        let name: String
+        let base: String
+        let token: String?
+        let tone: String
+        let style: HeaderStyle
+    }
+
     private func listen(
-        song: Song, token: String?, toneFlag: String
+        song: Song, route: ListenRoute
     ) async throws -> [String: Any] {
-        guard let url = Self.makeURL(
-            "https://app.c.nf.migu.cn/MIGUM3.0/strategy/pc/listen/v1.0",
-            query: [
-                ("resourceType", "2"),
-                ("copyrightId", song.miguCopyrightId ?? ""),
-                ("contentId", song.miguContentId ?? song.id),
-                ("toneFlag", toneFlag), ("netType", "01"),
-                ("scene", ""),
-            ]) else { throw MiguError.message("咪咕取址地址无效") }
+        guard let url = Self.makeURL(route.base, query: [
+            ("resourceType", "2"),
+            ("copyrightId", song.miguCopyrightId ?? ""),
+            ("contentId", song.miguContentId ?? song.id),
+            ("toneFlag", route.tone), ("netType", "01"),
+            ("scene", ""),
+        ]) else { throw MiguError.message("咪咕取址地址无效") }
         return try await jsonRequest(
-            method: "GET", url: url, token: token)
+            method: "GET", url: url, token: route.token,
+            style: route.style)
     }
 
     func resolvePlayURL(
@@ -386,12 +561,59 @@ final class MiguClient {
         quality: AudioQuality
     ) async throws -> AudioSource {
         let token = session?.credential
-        let tones = token == nil || quality == .standard
-            ? ["PQ"] : ["HQ", "PQ"]
-        var lastMessage = "咪咕未返回播放地址"
-        for tone in tones {
-            let json = try await listen(
-                song: song, token: token, toneFlag: tone)
+        let pc = "https://app.c.nf.migu.cn/MIGUM3.0/strategy/pc/listen/v1.0"
+        let legacy = "https://app.c.nf.migu.cn/MIGUM2.0/v2.0/content/listen-url"
+        var routes: [ListenRoute] = []
+        // 程 1 现行 pc（登录高音质 HQ→PQ，余 PQ）。
+        if token != nil, quality != .standard {
+            routes.append(ListenRoute(
+                name: "pc", base: pc, token: token,
+                tone: "HQ", style: .current))
+        }
+        routes.append(ListenRoute(
+            name: "pc", base: pc, token: token,
+            tone: "PQ", style: .current))
+        // 程 2 安卓口径（头组+PQ→HQ 序）。
+        routes.append(ListenRoute(
+            name: "android", base: pc, token: token,
+            tone: "PQ", style: .android))
+        if quality != .standard {
+            routes.append(ListenRoute(
+                name: "android", base: pc, token: token,
+                tone: "HQ", style: .android))
+        }
+        // 程 3 匿名（已登录才有增量：去 token 试
+        // 免费/试听放行；未登录程 1 已是匿名）。
+        if token != nil {
+            routes.append(ListenRoute(
+                name: "anon", base: pc, token: nil,
+                tone: "PQ", style: .current))
+        }
+        // 程 4 旧 listen-url 端点（真实 copyrightId）。
+        routes.append(ListenRoute(
+            name: "listen-url", base: legacy, token: token,
+            tone: "PQ", style: .current))
+        // 程 5 LQ 低档（免费档优先放行同安卓思路）。
+        routes.append(ListenRoute(
+            name: "pc", base: pc, token: token,
+            tone: "LQ", style: .current))
+
+        var sawVIP = false
+        var saw440000 = false
+        var sawExpired = false
+        var lastDialog = ""
+        for route in routes {
+            let json: [String: Any]
+            do {
+                json = try await listen(song: song, route: route)
+            } catch {
+                if error is CancellationError { throw error }
+                noteAuthProbe(
+                    "play route=\(route.name) tone=\(route.tone) "
+                    + "err=\(String(error.localizedDescription.prefix(40)))")
+                continue
+            }
+            let code = Self.str(json, "code")
             let data = Self.obj(json, "data")
             let urlText = Self.str(data, "url")
             let lrcURL = Self.str(data, "lrcUrl")
@@ -403,13 +625,26 @@ final class MiguClient {
             let cannotCode = Self.str(data, "cannotCode")
             let auditions = Double(
                 Self.str(data, "auditionsLength")) ?? 0
-            let dialog = Self.str(
+            var dialog = Self.str(
                 Self.obj(data, "dialogInfo"), "text")
+            if dialog.isEmpty { dialog = Self.str(json, "info") }
+            let dialogProbe = dialog.isEmpty
+                ? "-"
+                : String(dialog.prefix(30))
+                    .replacingOccurrences(of: " ", with: "_")
+            noteAuthProbe(
+                "play route=\(route.name) tone=\(route.tone) "
+                + "code=\(code.isEmpty ? "-" : code) "
+                + "cannot=\(cannotCode.isEmpty ? "-" : cannotCode) "
+                + "url=\(urlText.isEmpty ? 0 : 1) "
+                + "dialog=\(dialogProbe)")
             if !urlText.isEmpty,
                let url = Song.normalizedCoverURL(urlText) {
-                noteAuthProbe(
-                    "play ok tone=\(tone)"
-                    + (auditions > 0 ? " trial=1" : ""))
+                if auditions > 0 {
+                    noteAuthProbe(
+                        "play trial route=\(route.name) "
+                        + "tone=\(route.tone)")
+                }
                 let ext = url.pathExtension.lowercased()
                 return AudioSource(
                     url: url, md5: nil,
@@ -417,20 +652,41 @@ final class MiguClient {
                     quality: quality, isDolby: false,
                     isFromCache: false, cacheKey: nil)
             }
-            if ["440013", "440022", "440014"].contains(cannotCode) {
-                lastMessage = dialog.isEmpty
-                    ? "咪咕这首歌需要会员（错误码 \(cannotCode)）"
-                    : dialog
-                noteAuthProbe(
-                    "play vip-only code=\(cannotCode) tone=\(tone)")
-                continue
+            if ["440013", "440022", "440014"]
+                .contains(cannotCode)
+                || dialog.contains("会员")
+                || dialog.contains("白金") {
+                sawVIP = true
             }
-            if !dialog.isEmpty { lastMessage = dialog }
-            noteAuthProbe(
-                "play empty tone=\(tone) code="
-                + "\(Self.str(json, "code")) cannot=\(cannotCode)")
+            if code == "440000" { saw440000 = true }
+            if code == "290001" { sawExpired = true }
+            if !dialog.isEmpty { lastDialog = dialog }
         }
-        throw MiguError.message(lastMessage)
+        // 全程无 url 真值表（不裸码）：
+        // 登录失效 > 会员专属 > 440000 拒绝 > 服务端文案。
+        if sawExpired {
+            throw MiguError.message(
+                "咪咕登录已失效，请重新登录后再播")
+        }
+        if sawVIP {
+            throw MiguError.message(
+                token == nil
+                    ? "咪咕这首歌需要会员，请先登录咪咕账号"
+                    : "咪咕这首歌需要会员，当前账号无法播放整曲")
+        }
+        if saw440000 {
+            throw MiguError.message(
+                token == nil
+                    ? "咪咕拒绝取址：这首歌可能需要登录或会员，"
+                        + "或已下架"
+                    : "咪咕拒绝取址：这首歌可能需要会员/畅听"
+                        + "权益未生效，或已下架；请在咪咕官方"
+                        + " App 确认权益后重试")
+        }
+        throw MiguError.message(
+            lastDialog.isEmpty
+                ? "咪咕未返回播放地址（可能已下架）"
+                : "咪咕无法播放：\(lastDialog)")
     }
 
     func lyrics(
@@ -441,8 +697,12 @@ final class MiguClient {
         lock.unlock()
         if lrcURL.isEmpty {
             let json = try await listen(
-                song: song, token: session?.credential,
-                toneFlag: "PQ")
+                song: song,
+                route: ListenRoute(
+                    name: "pc",
+                    base: "https://app.c.nf.migu.cn/MIGUM3.0/strategy/pc/listen/v1.0",
+                    token: session?.credential,
+                    tone: "PQ", style: .current))
             lrcURL = Self.str(Self.obj(json, "data"), "lrcUrl")
             if !lrcURL.isEmpty {
                 lock.lock()
@@ -564,6 +824,13 @@ final class MiguClient {
     }
 
     /// 冷启动校验/续期 pacmtoken（轮换在传输层回存）。
+    /// v152 畅听领取核对：安卓 Migu/MiguApi 无每日
+    /// 畅听领取接口（grep 畅听/checkin/claim 均无），
+    /// 开源仓（MiguWave/music-lib/mxget）亦无领取
+    /// 端点事实——「无限畅听」为官方 App 内登录领
+    /// 会员活动，无公开协议。故不臆造领取端点，
+    /// 冷启动只校验 token；440000 文案已引导用户
+    /// 在官方 App 确认权益。待真机/新协议事实再接。
     func validateTokenIfNeeded() async {
         guard let session = SessionStore.shared
                 .session(for: .migu),
@@ -856,9 +1123,44 @@ final class MiguClient {
             + (shown.isEmpty ? "" : " [\(shown)]")
     }
 
+    /// 收藏总数提取：顶层/data 内 total 类键
+    /// （total/totalCount/musicNum/songCount），
+    /// 只作分页终止参考，拿不到回 0 靠 added 判停。
+    private static func totalCount(
+        _ json: [String: Any]
+    ) -> Int {
+        let keys = ["total", "totalCount", "musicNum",
+                    "songCount", "totalNum"]
+        var scopes: [[String: Any]] = [json, obj(json, "data")]
+        if let data = json["data"] as? [String: Any] {
+            for value in data.values {
+                if let dict = value as? [String: Any] {
+                    scopes.append(dict)
+                }
+            }
+        }
+        for scope in scopes {
+            for key in keys {
+                if let value = Int(str(scope, key)),
+                   value > 0 {
+                    return value
+                }
+            }
+        }
+        return 0
+    }
+
     /// 按歌单 id 拉歌：先现行 my/playlist/song，空回再试
     /// 旧 musicListContent（musicListId 参数，contentList
     /// 形状）。回 (歌曲, 是否有 code=000000 空回证据)。
+    /// v152 分页：用户实证原平台 166 首只拉回 50——
+    /// pageSize=100 但服务端封顶 50/页，旧终止
+    /// items.count<100 首屏即停。改终止真值表：
+    /// added>0 且 (total=0 或 songs<total) → 继续翻页；
+    /// added=0（空页/服务端忽略 pageNo 重复页）→ 停；
+    /// songs>=total>0 → 停；页数上限 50 防死循环。
+    /// 每页探针 items/added/songs/total，路由收尾
+    /// 记封面命中 cover=n/total 与命中键。
     private func fetchPlaylistSongs(
         token: String, playlistID: String, label: String
     ) async throws -> (songs: [Song], emptyOK: Bool) {
@@ -872,10 +1174,11 @@ final class MiguClient {
              "musicListId"),
         ]
         for (route, base, idKey) in routes {
-            var songs: [Song] = []
+            var pairs: [(song: Song, key: String)] = []
             var seen = Set<String>()
+            var total = 0
             var page = 1
-            while page <= 20 {
+            while page <= 50 {
                 guard let url = Self.makeURL(base, query: [
                     ("pageNo", String(page)),
                     ("pageSize", "100"),
@@ -886,29 +1189,33 @@ final class MiguClient {
                 if Self.str(json, "code") == "000000" {
                     emptyOK = true
                 }
+                let pageTotal = Self.totalCount(json)
+                if pageTotal > 0 { total = pageTotal }
                 let items = Self.deepSongItems(json)
                 var added = 0
                 for item in items {
-                    guard let song = Self.parseSong(item),
-                          !seen.contains(song.id) else {
-                        continue
-                    }
-                    seen.insert(song.id)
-                    songs.append(song)
+                    guard let parsed =
+                            Self.parseSongWithCover(item),
+                          !seen.contains(parsed.song.id)
+                    else { continue }
+                    seen.insert(parsed.song.id)
+                    pairs.append(parsed)
                     added += 1
                 }
-                if page == 1 {
-                    noteLikedProbe(
-                        "\(label)/\(route) "
-                        + "code=\(Self.str(json, "code")) "
-                        + "items=\(items.count) "
-                        + "songs=\(songs.count)")
-                }
-                if added == 0 || items.count < 100 { break }
+                noteLikedProbe(
+                    "\(label)/\(route) p\(page) "
+                    + "code=\(Self.str(json, "code")) "
+                    + "items=\(items.count) added=\(added) "
+                    + "songs=\(pairs.count) total=\(total)")
+                if added == 0 { break }
+                if total > 0, pairs.count >= total { break }
                 page += 1
             }
-            if !songs.isEmpty {
-                return (songs, emptyOK)
+            if !pairs.isEmpty {
+                noteLikedProbe(
+                    "\(label)/\(route) "
+                    + Self.coverProbe(pairs))
+                return (pairs.map { $0.song }, emptyOK)
             }
         }
         return ([], emptyOK)
@@ -928,8 +1235,12 @@ final class MiguClient {
         ) -> (songs: [Song], total: Int, claimName: String) {
             // v148：不重打伪时间，无真实时间留 nil 走
             // 组装层首次见面打戳持久化。
+            let coverHit = songs.filter {
+                $0.coverURL != nil
+            }.count
             noteLikedProbe(
-                "ok count=\(songs.count) route=\(route)")
+                "ok count=\(songs.count) route=\(route) "
+                + "cover=\(coverHit)/\(songs.count)")
             return (songs, songs.count, "我喜欢的音乐")
         }
         do {
@@ -1036,10 +1347,11 @@ final class MiguClient {
                  "https://app.c.nf.migu.cn/resource/h5/my/like/song/v1.0"),
             ]
             for (label, base) in directRoutes {
-                var songs: [Song] = []
+                var pairs: [(song: Song, key: String)] = []
                 var seen = Set<String>()
+                var total = 0
                 var page = 1
-                while page <= 20 {
+                while page <= 50 {
                     guard let url = Self.makeURL(base, query: [
                         ("pageNo", String(page)),
                         ("pageSize", "100"),
@@ -1066,25 +1378,40 @@ final class MiguClient {
                         // 直拉空回不作空收藏证据：
                         // 端点可能不存在/需 id。
                     }
+                    let pageTotal = Self.totalCount(json)
+                    if pageTotal > 0 { total = pageTotal }
                     let items = Self.deepSongItems(json)
                     var added = 0
                     for item in items {
-                        guard let song = Self.parseSong(item),
-                              !seen.contains(song.id) else {
-                            continue
-                        }
-                        seen.insert(song.id)
-                        songs.append(song)
+                        guard let parsed =
+                                Self.parseSongWithCover(item),
+                              !seen.contains(parsed.song.id)
+                        else { continue }
+                        seen.insert(parsed.song.id)
+                        pairs.append(parsed)
                         added += 1
                     }
-                    if added == 0 || items.count < 100 {
+                    // v152：同 fetchPlaylistSongs 分页
+                    // 真值表，added=0 或达 total 才停，
+                    // 不认 items<pageSize（服务端封顶
+                    // 50/页会截断 166 首收藏）。
+                    noteLikedProbe(
+                        "\(label) p\(page) "
+                        + "items=\(items.count) "
+                        + "added=\(added) "
+                        + "songs=\(pairs.count) "
+                        + "total=\(total)")
+                    if added == 0 { break }
+                    if total > 0, pairs.count >= total {
                         break
                     }
                     page += 1
                 }
-                noteLikedProbe("\(label) songs=\(songs.count)")
-                if !songs.isEmpty {
-                    return finish(songs, label)
+                noteLikedProbe(
+                    "\(label) songs=\(pairs.count) "
+                    + Self.coverProbe(pairs))
+                if !pairs.isEmpty {
+                    return finish(pairs.map { $0.song }, label)
                 }
             }
             if sawEmptyOK {

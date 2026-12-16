@@ -54,6 +54,33 @@ struct MusicSession: Codable, Equatable {
         return expiresAt <= Date()
     }
 
+    /// v152：账号身份签名——只认「是谁、走哪条登录路」，
+    /// 不认凭证值本身。咪咕 pacmtoken 等令牌在每次响应
+    /// 里轮换并经 SessionStore.save 回写，若身份判定含
+    /// credential 值，轮换一次就被当成换号：主页全量
+    /// load 清屏重拉、重拉又轮换令牌，成自激循环（录屏
+    /// 全部喜欢计数跳变/闪加载中/筛选钮翻色）。
+    /// 真值表（同槽新旧会话比对）：
+    /// | 变化 | 签名 | 期望 |
+    /// | 同号同 provider 仅令牌轮换 | 不变 | 不发布、不重拉、不清屏 |
+    /// | 同号换 provider（如酷狗网页→短信） | 变 | 作废缓存重拉（v132 教训） |
+    /// | 换号 / 退出（有→无）/ 新登录（无→有） | 变 | 作废缓存重拉 |
+    /// | 同号同 provider 凭证由无到有 | 变 | 能力补齐，重拉一次 |
+    /// 凭证只记「有没有」、不记值；同号同 provider 的
+    /// 显式重登与后台轮换在 save 层不可区分，按轮换
+    /// 处理（不自动重拉，用户下拉可强制刷新）。
+    var identitySignature: String {
+        func present(_ value: String?) -> String {
+            (value?.isEmpty == false) ? "1" : "0"
+        }
+        return [
+            source.rawValue, accountID, provider ?? "",
+            server ?? "", present(credential),
+            present(kugouToken), present(qqEncryptUin),
+            present(qqMusicKey),
+        ].joined(separator: "|")
+    }
+
     /// 下载任务的 ownerKey（与安卓侧算法一致）。
     var ownerKey: String {
         switch source {
@@ -96,7 +123,13 @@ struct ServerAccountSession: Codable, Equatable {
 final class SessionStore: ObservableObject {
     static let shared = SessionStore()
 
+    /// v152：sessions 只作「身份快照」发布——纯令牌轮换
+    /// 不再触发 @Published（见 save），观察它的视图不会
+    /// 因轮换整页重绘。最新凭证存 liveSessions，
+    /// session(for:) 恒读最新值；sessions 里的 credential
+    /// 可能是轮换前的旧值，任何取凭证处不得直读它。
     @Published private(set) var sessions: [MusicSource: MusicSession] = [:]
+    private var liveSessions: [MusicSource: MusicSession] = [:]
     /// v26：服务器账号会话（与 sessions 并列，独立 Keychain 项）。
     @Published private(set) var serverAccount: ServerAccountSession?
 
@@ -115,6 +148,7 @@ final class SessionStore: ObservableObject {
         for source in MusicSource.allCases {
             if let session = loadFromKeychain(source: source) {
                 sessions[source] = session
+                liveSessions[source] = session
             }
         }
         serverAccount = loadServerAccountFromKeychain()
@@ -170,16 +204,28 @@ final class SessionStore: ObservableObject {
         }
     }
 
+    /// v152：整份会话字典的身份签名（各槽 identitySignature
+    /// 按音源序拼串）。HomeView 的 sessions onChange 用它
+    /// 比对新旧：签名不变 = 纯令牌轮换，不触发重拉。
+    static func identitySignature(
+        of sessions: [MusicSource: MusicSession]
+    ) -> String {
+        MusicSource.allCases.map { source in
+            sessions[source]?.identitySignature
+                ?? "\(source.rawValue)|-"
+        }.joined(separator: ";")
+    }
+
     func session(for source: MusicSource) -> MusicSession? {
         sessionsLock.lock()
         defer { sessionsLock.unlock() }
-        return sessions[source]
+        return liveSessions[source]
     }
 
     func isLoggedIn(_ source: MusicSource) -> Bool {
         sessionsLock.lock()
         defer { sessionsLock.unlock() }
-        guard let session = sessions[source] else { return false }
+        guard let session = liveSessions[source] else { return false }
         return !session.isExpired
     }
 
@@ -192,33 +238,48 @@ final class SessionStore: ObservableObject {
         // v16：读侧（DownloadService 的下载任务在后台线程调 session(for:)）
         // 也要加锁——v14 只修了写，读一直漏着；字典读写本身再加 sessionsLock。
         saveToKeychain(session)
+        // v152：先更新 liveSessions（凭证恒最新），仅身份
+        // 签名变化才发布 sessions 快照。纯令牌轮换（咪咕
+        // pacmtoken 每次响应回写）不发布 → 主页 onChange
+        // 不触发、观察视图不重绘，轮换循环在源头断开。
+        // 发布在锁外赋值：观察者回调里读 session(for:)
+        // 要拿同一把锁，持锁发布会自死锁。
+        let apply = { [weak self] in
+            guard let self else { return }
+            self.sessionsLock.lock()
+            let old = self.liveSessions[session.source]
+            self.liveSessions[session.source] = session
+            let identityChanged =
+                old?.identitySignature != session.identitySignature
+            let snapshot = identityChanged ? self.liveSessions : nil
+            self.sessionsLock.unlock()
+            if let snapshot { self.sessions = snapshot }
+        }
         if Thread.isMainThread {
-            sessionsLock.lock()
-            sessions[session.source] = session
-            sessionsLock.unlock()
+            apply()
         } else {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.sessionsLock.lock()
-                self.sessions[session.source] = session
-                self.sessionsLock.unlock()
-            }
+            Task { @MainActor in apply() }
         }
     }
 
     func clear(_ source: MusicSource) {
         deleteFromKeychain(source: source)
+        // v152：退出恒属身份变化（有→无）→ 发布新快照；
+        // 本就无会话时不发布，免无谓重绘。发布同 save
+        // 口径在锁外赋值。
+        let apply = { [weak self] in
+            guard let self else { return }
+            self.sessionsLock.lock()
+            let hadSession = self.liveSessions[source] != nil
+            self.liveSessions[source] = nil
+            let snapshot = hadSession ? self.liveSessions : nil
+            self.sessionsLock.unlock()
+            if let snapshot { self.sessions = snapshot }
+        }
         if Thread.isMainThread {
-            sessionsLock.lock()
-            sessions[source] = nil
-            sessionsLock.unlock()
+            apply()
         } else {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.sessionsLock.lock()
-                self.sessions[source] = nil
-                self.sessionsLock.unlock()
-            }
+            Task { @MainActor in apply() }
         }
     }
 

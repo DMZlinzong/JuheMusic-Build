@@ -240,10 +240,6 @@ final class RecommendationsService: ObservableObject {
     /// 不同即触发全量重验，触发前先把本 tick 指纹采纳为新
     /// 基线。账号键变化时整份重置。
     private var favoritesPollBaseline: [String: String] = [:]
-    /// v56：距上次全量重验的轮询 tick 数——攒满
-    /// favoritesPollBackstopInterval / favoritesPollInterval
-    /// 个 tick 触发一次无条件全量兜底；任一全量重验触发后清零。
-    private var favoritesPollTicksSinceFull = 0
     /// v56：前台指纹快轮询间隔（秒）——用户 2026-11-30 10:31
     /// 要求三平台同步尽量压缩到 2 秒（自切回聚合起算）。取代
     /// v46 连验阶梯（+3/+8/+15/+30/+60s）与 v47 的 30 秒心跳：
@@ -251,12 +247,10 @@ final class RecommendationsService: ObservableObject {
     /// 2 秒对三槽各做一次便宜指纹调用（见 favoritesFingerprints），
     /// 指纹一变立刻走既有全量重验发布，不再逐级等阶梯/心跳。
     private static let favoritesPollInterval: TimeInterval = 2
-    /// v56：快轮询的慢速全量兜底间隔（秒）——指纹判据（头部
-    /// ID 序 / 计数 / 更新时间）理论上仍可能漏检（等量换歌且
-    /// 头部与计数都不变），每 30 秒（15 个 tick）无条件全量
-    /// 重验一发兜底，与 v47 心跳同 cadence、但只是兜底不是
-    /// 主力。原阶梯与心跳链整段删除，不叠三套机制。
-    private static let favoritesPollBackstopInterval: TimeInterval = 30
+    /// v152：30 秒无条件全量兜底撤销——用户口径同步只在
+    /// 冷启动/手动/回前台各一次，周期性整份替换正是主页
+    /// 闪动源之一。指纹漏检（等量换歌且头部/计数不变）
+    /// 由回前台重验与手动下拉兜底，不再靠定时全量。
     /// v57：指纹触发待补跑槽——tick 探到某槽指纹变化、但当时
     /// 有全量 load / 重验在途（触发被让路）时把槽记在这里，
     /// load / 重验收尾由 drainPendingSlotRefresh 立刻补跑，
@@ -322,30 +316,29 @@ final class RecommendationsService: ObservableObject {
         }
     }
 
-    /// v132：账号键必须含 provider 与凭证指纹——
-    /// 同一 userid 从网页登录换短信登录（kugouweb→
-    /// kugouapp）时旧键只看 accountID 不变，10 分钟
-    /// TTL 内 load 直接回缓存，酷狗首数停在 0、
-    /// kg-liked 不更新，用户报「拉取失败」（21:21
-    /// 真机链条）。真值表：
+    /// v132 立、v152 订正：账号键只认身份、不认凭证值。
+    /// v132 把 credential 指纹拼进键，治了酷狗同号
+    /// 网页→短信换 provider 不作废；但咪咕 pacmtoken
+    /// 每次响应轮换回写会话，键随之每轮都变 → load
+    /// 见键变清屏全量重拉 → 重拉又轮换令牌，自激循环
+    /// （录屏计数跳变/闪加载中）。身份口径与
+    /// MusicSession.identitySignature 同源（accountID +
+    /// provider + server + 凭证有无），凭证值与
+    /// kugouToken 值一律不进键。
+    /// 真值表：
     /// | 变化 | 键 | 期望 |
-    /// | 同号换 provider/token | 变 | 作废缓存重拉 |
-    /// | 同号同凭证冷启动 | 不变 | TTL 内用缓存 |
-    /// | 换号/退出 | 变 | 作废缓存重拉 |
-    /// 指纹只取 SHA-256 前 8 位，凭证原值不进键、
-    /// 不落盘。
+    /// | 同号同 provider 仅令牌轮换 | 不变 | 不作废缓存、不清屏、不重拉 |
+    /// | 同号换 provider（酷狗网页→短信） | 变 | 作废缓存重拉（v132 教训保留） |
+    /// | 换号 / 退出 / 新登录 | 变 | 作废缓存重拉 |
+    /// | 同号同 provider 凭证由无到有 | 变 | 能力补齐，重拉一次 |
+    /// 键格式变更使旧落盘缓存一次性不匹配，冷启动
+    /// 重拉一发后按新键落盘，属预期。
     static func accountKey(
         qq: MusicSession?, netease: MusicSession?,
         kugou: MusicSession?
     ) -> String {
         func slot(_ session: MusicSession?) -> String {
-            guard let session else { return "-" }
-            let material = (session.provider ?? "")
-                + "|" + (session.credential ?? "")
-                + "|" + (session.kugouToken ?? "")
-            let fingerprint = String(
-                SHA256.hex(of: material).prefix(8))
-            return "\(session.accountID)#\(fingerprint)"
+            session?.identitySignature ?? "-"
         }
         // v140：汽水槽内部取会话拼入（签名不变，
         // 登录/退出/换号都作废缓存重拉）。
@@ -355,6 +348,53 @@ final class RecommendationsService: ObservableObject {
         return "qq=\(slot(qq))|wy=\(slot(netease))"
             + "|kg=\(slot(kugou))|sq=\(slot(soda))"
             + "|kgl=\(slot(kgl))|mg=\(slot(mg))"
+    }
+
+    /// v152：发布去重签名——分区标题 + items/allSongs
+    /// 的有序键列（收藏键 = 音源|id|来源标签|标题|歌手，
+    /// 含顺序）。新旧签名相同说明用户看见的列表一模
+    /// 一样，整份替换只会让 LazyVStack 行身份全换、
+    /// 列表闪动，故跳过 sections 赋值、只更新诊断与
+    /// 同步时间。favoriteTime/封面等不影响行内容与
+    /// 顺序的元数据变化不触发重发（顺序已由键列体现）。
+    private static func sectionSignature(
+        _ section: RecommendationSection
+    ) -> String {
+        func songKey(_ song: Song) -> String {
+            [song.source.rawValue, song.id,
+             song.sourceLabel ?? "", song.title, song.artist]
+                .joined(separator: "|")
+        }
+        let itemKeys = section.items.map { item -> String in
+            if let song = item.song { return "s:" + songKey(song) }
+            if let playlist = item.playlist {
+                return "p:\(playlist.source.rawValue)|\(playlist.id)"
+                    + "|\(item.title)"
+            }
+            return "k:\(item.keyword ?? "")|\(item.title)"
+                + "|\(item.isPlaceholder)"
+        }
+        let allKeys = (section.allSongs ?? []).map(songKey)
+        return ([section.title] + itemKeys + ["#"] + allKeys)
+            .joined(separator: "\n")
+    }
+
+    private static func sectionsSignature(
+        _ sections: [RecommendationSection]
+    ) -> String {
+        sections.map(sectionSignature).joined(separator: "\n==\n")
+    }
+
+    /// v152：收藏态有序键列比对——与 sections 去重同
+    /// 口径，相同则不整份 replace FavoritesState，
+    /// 免其 onChange 连带 reconcile 与整页重绘。
+    private static func sameFavoriteKeys(
+        _ lhs: [Song], _ rhs: [Song]
+    ) -> Bool {
+        lhs.count == rhs.count && zip(lhs, rhs).allSatisfy {
+            $0.source == $1.source && $0.id == $1.id
+                && $0.sourceLabel == $1.sourceLabel
+        }
     }
 
     /// 缓存失效入口：账号变化由 accountKey 不匹配自动处理。
@@ -532,16 +572,21 @@ final class RecommendationsService: ObservableObject {
                 self.lastRefreshAt = cached.savedAt
             }
         }
-        var state = await MainActor.run {
+        let state = await MainActor.run {
             (hasContent: !sections.isEmpty, lastKey: lastAccountKey,
              lastRefresh: lastRefreshAt)
         }
-        // 账号键变了（登录/退出/换号）而内存里还是旧账号的内容：
-        // 先清掉再刷新，绝不把上一个账号的收藏短暂显示给新账号。
-        if state.hasContent, let lastKey = state.lastKey, lastKey != key {
-            await MainActor.run { self.sections = [] }
-            state.hasContent = false
-        }
+        // v152：账号键变（登录/退出/换号/换 provider）也
+        // 不先清屏——有旧内容时保留旧列表静默刷新，新
+        // 数据一到整份替换（收藏先行回调更早换收藏区，
+        // 见 onLiked），整页 isLoading 只给完全无内容的
+        // 首载。取舍：真换人时旧账号收藏在取数期间短暂
+        // 可见（本机单用户、换号由本人操作，代价小于
+        // 每次键变整页闪「加载中」）；曝光窗以取数时长
+        // 为限——取数回来无真实内容时下面发布块清掉旧
+        // 内容退本地兜底，不无限期挂旧账号数据。
+        let accountChanged = state.lastKey != nil
+            && state.lastKey != key
         // 2. 缓存仍新鲜且账号没变、非强制 → 不重拉（切后台回来走这里）。
         let fresh = state.lastRefresh.map {
             Date().timeIntervalSince($0) < Self.cacheTTL
@@ -616,18 +661,30 @@ final class RecommendationsService: ObservableObject {
                     guard generation == self.loadGeneration,
                           !(section.allSongs ?? []).isEmpty
                     else { return }
+                    // v152：收藏区签名未变不整份替换、
+                    // 不重灌收藏态，只更新下方诊断/时间，
+                    // 列表行身份稳定不闪。
                     if let index = self.sections.firstIndex(
                         where: { $0.title == "收藏歌曲" }
                     ) {
-                        self.sections[index] = section
+                        if Self.sectionSignature(
+                            self.sections[index]
+                        ) != Self.sectionSignature(section) {
+                            self.sections[index] = section
+                        }
                     } else if self.sections.isEmpty {
                         self.sections = [section]
                     } else {
                         self.sections.append(section)
                     }
-                    FavoritesState.shared.replace(
+                    if !Self.sameFavoriteKeys(
+                        FavoritesState.shared.songs,
                         section.allSongs ?? []
-                    )
+                    ) {
+                        FavoritesState.shared.replace(
+                            section.allSongs ?? []
+                        )
+                    }
                     var diagnostic = Self.mergingLikedDiagnostics(
                         previous: self.lastDiagnostic,
                         liked: likedDiagnostics
@@ -714,7 +771,15 @@ final class RecommendationsService: ObservableObject {
         }
         await MainActor.run {
             if hasRealContent {
-                self.sections = result.sections
+                // v152：发布去重——键集+顺序未变不整份
+                // 替换（行身份稳定），诊断/时间/落盘照常
+                // 更新（落盘用现 sections，内容等价）。
+                let sectionsChanged = Self.sectionsSignature(
+                    self.sections
+                ) != Self.sectionsSignature(result.sections)
+                if sectionsChanged {
+                    self.sections = result.sections
+                }
                 // v44：诊断盖「收藏同步 HH:mm:ss 自动/手动」戳，
                 // 用户截图可自证这份列表是哪一秒、由自动重验还是
                 // 手动下拉同步的（落盘也存带戳版）。
@@ -734,18 +799,27 @@ final class RecommendationsService: ObservableObject {
                 // 的收藏同步，前台重验的合并窗从此刻起算。
                 self.lastFavoritesSyncAt = Date()
                 // v35（ITEM I）：合并收藏同步进共享收藏态，
-                // 播放页爱心据此显示/翻转。
-                FavoritesState.shared.replace(
-                    result.sections.first { $0.title == "收藏歌曲" }?.allSongs ?? []
-                )
+                // 播放页爱心据此显示/翻转。v152：键列未变
+                // 不整份 replace，免连带重绘。
+                let newLikes = result.sections.first {
+                    $0.title == "收藏歌曲"
+                }?.allSongs ?? []
+                if !Self.sameFavoriteKeys(
+                    FavoritesState.shared.songs, newLikes
+                ) {
+                    FavoritesState.shared.replace(newLikes)
+                }
                 // 只有真实内容才落盘（本地兜底不进缓存，免得把
                 // 快捷搜索当数据缓存下来）。
                 HomeFeedCacheStore.save(
-                    sections: result.sections,
+                    sections: self.sections,
                     diagnostic: self.lastDiagnostic ?? result.diagnostic,
                     accountKey: key
                 )
-            } else if !state.hasContent {
+            } else if !state.hasContent || accountChanged {
+                // v152：无内容首载、或已换账号却拉不到新
+                // 数据——清掉旧账号内容退本地兜底，旧收藏
+                // 曝光窗到此为止（见上方取舍注释）。
                 self.sections = Self.localFallback(source: .qq)
                 self.lastDiagnostic = result.diagnostic
                     + "；暂无可展示内容，已显示本地快捷搜索"
@@ -831,8 +905,9 @@ final class RecommendationsService: ObservableObject {
     /// v56 订正：持续追赶机制整体换代——v46 阶梯与 v47 心跳
     /// 的续排已删，本函数只负责「一发全量重验 + 发布」，发布
     /// 与否都在收尾启前台指纹快轮询（beginFastPolling）：前台
-    /// 每 2 秒比对三槽指纹、变了立刻再走本函数，没变每 30 秒
-    /// 兜底一发。用户 10:31 要求压缩到 2 秒、设备实测旧心跳
+    /// 每 2 秒比对三槽指纹、变了立刻槽刷新，没变静默
+    /// （v152 撤销 30 秒无条件全量兜底）。用户 10:31
+    /// 要求压缩到 2 秒、设备实测旧心跳
     /// 节奏下网易约 10 秒才更新。本函数的 burstStep /
     /// burstSeries / heartbeatStartedAt 形参自此只剩入口令牌
     /// 兼容（恒以默认值进入），无人再排后继步。
@@ -938,8 +1013,20 @@ final class RecommendationsService: ObservableObject {
                   let index = self.sections.firstIndex(
                       where: { $0.title == "收藏歌曲" }
                   ) else { return (published: false, keysUnchanged: false) }
-            self.sections[index] = result.section
-            FavoritesState.shared.replace(result.section.allSongs ?? [])
+            // v152：签名未变不整份替换/不重灌收藏态，
+            // 只更新诊断与同步时间（发布去重同 load）。
+            if Self.sectionSignature(self.sections[index])
+                != Self.sectionSignature(result.section) {
+                self.sections[index] = result.section
+            }
+            if !Self.sameFavoriteKeys(
+                FavoritesState.shared.songs,
+                result.section.allSongs ?? []
+            ) {
+                FavoritesState.shared.replace(
+                    result.section.allSongs ?? []
+                )
+            }
             // v44：合并新喜欢段后盖「收藏同步 HH:mm:ss 自动」戳。
             self.lastDiagnostic = Self.stampingFavoritesSync(
                 into: Self.mergingLikedDiagnostics(
@@ -1005,9 +1092,9 @@ final class RecommendationsService: ObservableObject {
         // v56：持续追赶改由指纹快轮询承担（见 beginFastPolling
         // / fastPollTick）——v46 阶梯与 v47 心跳的续排整段删除：
         // 本次发布后键集变没变不再决定是否续追，前台轮询每
-        // 2 秒比对指纹、变了立刻再走本函数全量发布，没变也有
-        // 30 秒兜底。outcome.keysUnchanged 自此只作发布块的
-        // 历史判据保留计算、不再驱动排程。
+        // 2 秒比对指纹、变了立刻槽刷新，没变静默不发布
+        // （v152 撤销 30 秒兜底）。outcome.keysUnchanged
+        // 自此只作发布块的历史判据保留计算、不再驱动排程。
         // v57：发布成功后用刚取回的新指纹重建轮询基线（基线
         // 代表「已发布数据对应的指纹」，不再是触发前那一瞬
         // 的快照），防取数期间传播继续推进造成基线错位。
@@ -1171,10 +1258,21 @@ final class RecommendationsService: ObservableObject {
                       let index = self.sections.firstIndex(
                           where: { $0.title == "收藏歌曲" }
                       ) else { return false }
-                self.sections[index] = result.section
-                FavoritesState.shared.replace(
+                // v152：签名未变不整份替换/不重灌收藏态，
+                // 只更新诊断与同步时间（发布去重同 load）；
+                // didPublish 仍为真，基线重建照常。
+                if Self.sectionSignature(self.sections[index])
+                    != Self.sectionSignature(result.section) {
+                    self.sections[index] = result.section
+                }
+                if !Self.sameFavoriteKeys(
+                    FavoritesState.shared.songs,
                     result.section.allSongs ?? []
-                )
+                ) {
+                    FavoritesState.shared.replace(
+                        result.section.allSongs ?? []
+                    )
+                }
                 var diagnostic = Self.mergingLikedDiagnostics(
                     previous: self.lastDiagnostic,
                     liked: result.likedDiagnostics
@@ -1529,7 +1627,6 @@ final class RecommendationsService: ObservableObject {
                 api: api, qq: qqSession, netease: neteaseSession,
                 kugou: kugouSession, key: key
             )
-            favoritesPollTicksSinceFull = 0
             favoritesPollTask?.cancel()
             favoritesPollTask = Task { [weak self] in
                 while !Task.isCancelled {
@@ -1553,7 +1650,6 @@ final class RecommendationsService: ObservableObject {
             favoritesPollTask = nil
             favoritesPollContext = nil
             favoritesPollBaseline = [:]
-            favoritesPollTicksSinceFull = 0
             // v59：退后台收敛一并停（循环轮前核对也会自停，
             // 这里直接 cancel 不等下一轮；令牌递增防迟到的
             // 旧循环收尾误清新注册）。
@@ -1576,10 +1672,9 @@ final class RecommendationsService: ObservableObject {
     ///   槽）；v57 起不在触发前采纳新基线——发布后按刷新后
     ///   实测重建，未发布则基线不动、下 tick 重检（v56 的
     ///   预采纳 + 触发被吞 = 变化永不重检，是楔住机制之一）。
-    /// - 攒满 15 个 tick（≈30 秒）无触发：无条件全量重验
-    ///   一发兜底，防指纹漏检（等量换歌且头部/计数不变）。
-    /// 每 tick 完成后盖「最近校验 + 快轮询 开」戳进页脚，
-    /// 轮询活着一眼可见（与 v47 心跳盖戳同思路、节奏更快）。
+    /// - 指纹全未变：静默返回，不发布、不盖戳、不重绘
+    ///   （v152；30 秒无条件全量兜底已撤销，漏检由
+    ///   回前台重验/手动下拉兜底）。
     private func fastPollTick() async {
         let context = await MainActor.run {
             () -> (api: MusicSourceAPI, qq: MusicSession?,
@@ -1610,15 +1705,14 @@ final class RecommendationsService: ObservableObject {
             kugouSession: context.kugou
         )
         if Task.isCancelled { return }
-        await MainActor.run {
-            var diagnostic = Self.stampingLastCheck(
-                into: self.lastDiagnostic ?? "", at: Date()
-            )
-            diagnostic = Self.stampingFastPoll(into: diagnostic)
-            self.lastDiagnostic = diagnostic
-        }
-        // v57：决策分两路——指纹变化走分平台槽刷新（只拉变了
-        // 的槽、立即发布），30 秒兜底仍走全量重验。基线采纳
+        // v152：指纹未变不发布——此前每 tick 都盖「最近
+        // 校验/快轮询」戳改 lastDiagnostic（@Published），
+        // 主页每 2 秒整页重绘一次。现 tick 静默比对，
+        // 只有指纹变化触发的槽刷新才盖戳发布。
+        // v57 立、v152 订正：决策只剩一路——指纹变化走
+        // 分平台槽刷新（只拉变了的槽、立即发布），无变化
+        // 静默返回（30 秒无条件全量兜底已撤销，见上）。
+        // 基线采纳
         // 规则改版（楔住修复核心）：v56 是触发前先把新指纹
         // 整份采纳为基线、再触发全量重验——触发若被在途/失败
         // 吞掉，变化已被基线「确认」，此后永不重检（11:34
@@ -1630,12 +1724,10 @@ final class RecommendationsService: ObservableObject {
         enum PollAction {
             case none
             case slots([String])
-            case full
         }
         let action = await MainActor.run { () -> PollAction in
             if favoritesPollBaseline.isEmpty {
                 favoritesPollBaseline = fingerprints
-                favoritesPollTicksSinceFull = 0
                 return .none
             }
             var changedSlots: [String] = []
@@ -1652,30 +1744,13 @@ final class RecommendationsService: ObservableObject {
                 }
             }
             if !changedSlots.isEmpty {
-                favoritesPollTicksSinceFull = 0
                 return .slots(changedSlots)
-            }
-            favoritesPollTicksSinceFull += 1
-            let backstopTicks = Int(
-                Self.favoritesPollBackstopInterval
-                    / Self.favoritesPollInterval
-            )
-            if favoritesPollTicksSinceFull >= backstopTicks {
-                favoritesPollTicksSinceFull = 0
-                return .full
             }
             return .none
         }
         switch action {
         case .none:
             return
-        case .full:
-            await revalidateFavoritesIfStale(
-                api: context.api, qqSession: context.qq,
-                neteaseSession: context.netease,
-
-                kugouSession: context.kugou
-            )
         case .slots(let changedSlots):
             // 待补跑队列里的旧账一并带上（合并、按平台序）。
             let todo = await MainActor.run { () -> [String] in
@@ -1750,21 +1825,6 @@ final class RecommendationsService: ObservableObject {
             .map(String.init)
             .filter { !$0.hasPrefix("最近校验 ") }
         segments.append(stamp)
-        return segments.joined(separator: "；")
-    }
-
-    /// v56：给诊断串盖「快轮询 开」戳——前台指纹快轮询每
-    /// tick 盖一次（与「最近校验」同发），旧戳整段摘除后追加，
-    /// 永不累积。用户看页脚：戳在且「最近校验」按 2 秒推进，
-    /// 即轮询活着；轮询停了（退后台/自停）戳不再刷新。
-    private static func stampingFastPoll(
-        into diagnostic: String
-    ) -> String {
-        var segments = diagnostic
-            .split(separator: "；", omittingEmptySubsequences: true)
-            .map(String.init)
-            .filter { !$0.hasPrefix("快轮询 ") }
-        segments.append("快轮询 开")
         return segments.joined(separator: "；")
     }
 

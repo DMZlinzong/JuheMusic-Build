@@ -1119,9 +1119,22 @@ final class KugouLiteClient {
         return out
     }
 
-    static func parseSong(_ item: [String: Any]) -> Song? {
+    static func parseSong(_ rawItem: [String: Any]) -> Song? {
+        // v152：对照安卓 KgLiteApi.trackToSong/mergeRow
+        // ——搜索/收藏行可能是 base+audio_info+顶层
+        // 三层形状，album_id 还可能只在 album_info
+        // 嵌套里。此前只读顶层，收藏条目 album_id/
+        // album_audio_id 缺失落 "0"，tracker 按 0
+        // 取址易被拒。合并序 base→audio_info→顶层
+        // （顶层优先，同安卓），再读字段。
+        var item = obj(rawItem, "base")
+        for (key, value) in obj(rawItem, "audio_info") {
+            item[key] = value
+        }
+        for (key, value) in rawItem { item[key] = value }
         let hash = firstText(
-            item, ["hash", "FileHash", "file_hash", "Hash"])
+            item, ["hash", "FileHash", "file_hash", "Hash",
+                   "HASH", "audio_hash", "hash_128"])
             .lowercased()
         guard !hash.isEmpty else { return nil }
         var title = firstText(
@@ -1158,12 +1171,23 @@ final class KugouLiteClient {
             album: album.isEmpty ? nil : album,
             source: .kugouLite, duration: duration,
             coverURL: Song.normalizedCoverURL(cover))
-        let albumID = firstText(item, ["album_id", "AlbumID", "albumid"])
-        song.kugouAlbumID = albumID.isEmpty ? nil : albumID
+        var albumID = firstText(
+            item, ["album_id", "AlbumID", "albumid"])
+        if albumID.isEmpty || albumID == "0" {
+            let albumInfo = obj(item, "album_info").isEmpty
+                ? obj(item, "albuminfo") : obj(item, "album_info")
+            albumID = firstText(
+                albumInfo, ["album_id", "AlbumID", "albumid", "id"])
+        }
+        // "0" 视同缺失存 nil，取址回填判定才认得出。
+        song.kugouAlbumID =
+            (albumID.isEmpty || albumID == "0") ? nil : albumID
         let audioID = firstText(
             item, ["album_audio_id", "MixSongID", "mixsongid",
-                   "audio_id", "albumAudioId"])
-        song.kugouAlbumAudioID = audioID.isEmpty ? nil : audioID
+                   "audio_id", "albumAudioId", "Audioid",
+                   "add_mixsongid"])
+        song.kugouAlbumAudioID =
+            (audioID.isEmpty || audioID == "0") ? nil : audioID
         let fileID = firstText(item, ["fileid", "file_id", "FileId"])
         song.mediaMid = fileID.isEmpty ? nil : fileID
         let addTime = num(item, "addtime")
@@ -1267,7 +1291,10 @@ final class KugouLiteClient {
     ) async throws -> [String: Any] {
         var page = 1
         var fallback: [String: Any]?
-        while page <= 10 {
+        var seenListIDs = Set<String>()
+        // v152：同收藏分页病——服务端每页回数小于
+        // 请求 30 时不许误停，无新歌单/空页才停。
+        while page <= 20 {
             let body = Self.jsonObject([
                 ("userid", Self.jsonString(session.accountID)),
                 ("token", Self.jsonString(session.kugouToken ?? "")),
@@ -1292,7 +1319,13 @@ final class KugouLiteClient {
                     + data.keys.sorted().joined(separator: ","))
                 break
             }
+            var newLists = 0
             for list in lists {
+                let listID = Self.playlistID(list)
+                if !listID.isEmpty,
+                   seenListIDs.insert(listID).inserted {
+                    newLists += 1
+                }
                 let name = Self.firstText(
                     list, ["name", "listname", "title"])
                 if name.contains("我喜欢") || name.contains("喜欢的音乐") {
@@ -1302,7 +1335,10 @@ final class KugouLiteClient {
                     fallback = list
                 }
             }
-            if lists.count < 30 { break }
+            noteAuthProbe(
+                "playlists page=\(page) items=\(lists.count)"
+                + " new=\(newLists)")
+            if newLists == 0 { break }
             page += 1
         }
         if let fallback { return fallback }
@@ -1331,7 +1367,18 @@ final class KugouLiteClient {
             var songs: [Song] = []
             var seen = Set<String>()
             var page = 1
-            while page <= 20 {
+            var serverTotal = 0
+            // v152 分页真值表（咪咕 166 首只拉 50 的
+            // 同病核对）：服务端实际每页回数可小于
+            // 请求 pagesize=300（如只回 50），此前
+            // items.count<300 即停，第一页就截断。
+            // | 本页 | 期望 |
+            // | added>0 且未达 total | 继续翻页 |
+            // | added==0（空页/全重复） | 停 |
+            // | total>0 且已拉满 | 停 |
+            // | total 缺失 | 靠 added==0 停，上限
+            //   100 页防死循环（50/页可拉 5000） |
+            while page <= 100 {
                 let body = Self.jsonObject([
                     ("listid", Self.jsonString(listID)),
                     ("userid", Self.jsonString(session.accountID)),
@@ -1355,7 +1402,19 @@ final class KugouLiteClient {
                     songs.append(song)
                     added += 1
                 }
-                if added == 0 || items.count < 300 { break }
+                let data = Self.obj(json, "data")
+                let pageTotal = max(
+                    Self.num(data, "total"),
+                    Self.num(data, "count"),
+                    Self.num(json, "total"))
+                if pageTotal > 0 { serverTotal = pageTotal }
+                noteAuthProbe(
+                    "liked page=\(page) items=\(items.count)"
+                    + " added=\(added) got=\(songs.count)"
+                    + " total=\(serverTotal)")
+                if added == 0 { break }
+                if serverTotal > 0,
+                   songs.count >= serverTotal { break }
                 page += 1
             }
             // v148：无 addtime 的条目不再重打 now-i 伪时间
@@ -1363,7 +1422,9 @@ final class KugouLiteClient {
             // 首次见面打戳持久化。
             let claim = Self.firstText(
                 liked, ["name", "listname", "title"])
-            noteLikedProbe("ok count=\(songs.count) claim=\(claim)")
+            noteLikedProbe(
+                "ok count=\(songs.count) total=\(serverTotal)"
+                + " pages=\(page) claim=\(claim)")
             return (songs, songs.count, claim)
         } catch {
             noteLikedProbe("fail \(error.localizedDescription)")
@@ -1654,7 +1715,7 @@ final class KugouLiteClient {
                 body: nil)
             let json = Self.parseJSON(data)
             let candidates = json.map {
-                Self.pickPlayCandidates($0)
+                Self.pickPlayCandidates($0, songDuration: song.duration)
             } ?? []
             noteAuthProbe(
                 "play route=\(routeLabel) q=\(quality)"
@@ -1666,7 +1727,8 @@ final class KugouLiteClient {
                 + (json.map { Self.probeKeys($0) } ?? "-")
                 + " url=\(candidates.count)"
                 + " ext=\(candidates.first?.format ?? "-")"
-                + " orig=\(candidates.first?.origScheme ?? "-")")
+                + " orig=\(candidates.first?.origScheme ?? "-")"
+                + " trial=\(candidates.first?.trial == true ? 1 : 0)")
             guard (200..<300).contains(http) else { return [] }
             return candidates
         } catch {
@@ -1678,13 +1740,17 @@ final class KugouLiteClient {
 
     /// 标准版口径老路兜底（概念身份全灭时）：
     /// 移动 getSongInfo（key=MD5(hash+kgcloud)，
-    /// 登录 vip=1/游客 65530）→ Web getdata
-    /// （appid 1014/platid 4）。lite token 可能被
-    /// 拒，免费曲游客口径仍可能出址；逐程探针定音。
-    private func legacyURL(
-        song: Song, session: MusicSession?,
-        identity: (dfid: String, mid: String, guid: String),
-        dfid: String
+    /// 登录 vip=1/游客 65530）与 Web getdata
+    /// （appid 1014/platid 4）拆成两程独立返回。
+    /// v152：此前 legacyURL 在 mobile 有候选时直接
+    /// 返回，mobile 候选预检全拒（TLS 死 host 等）
+    /// 时 web 程根本轮不到——一程失败收尾的病。
+    /// 现编排层逐程 selectSource，拒了落下一程。
+    /// v151 实证 mobile 路 sharefs host 预检 ok
+    /// 出声，legacy 优先级提前到音质降档之前
+    /// （编排真值表见 resolvePlayURL），不删程。
+    private func legacyMobile(
+        song: Song, session: MusicSession?
     ) async -> [PlayCandidate] {
         let hash = song.id.lowercased()
         let loggedIn = !(session?.kugouToken ?? "").isEmpty
@@ -1701,17 +1767,26 @@ final class KugouLiteClient {
         if let token = session?.kugouToken, !token.isEmpty {
             mobileQuery.append(("token", token))
         }
-        if let url = Self.makeURL(
+        guard let url = Self.makeURL(
             "https://m.kugou.com/app/i/getSongInfo.php",
-            query: mobileQuery) {
-            let found = await legacyStep(
-                label: "mobile", url: url,
-                headers: [
-                    "User-Agent": Self.androidUA,
-                    "Referer": "https://m.kugou.com/",
-                ])
-            if !found.isEmpty { return found }
+            query: mobileQuery) else {
+            noteAuthProbe("play route=mobile fail badurl")
+            return []
         }
+        return await legacyStep(
+            label: "mobile", url: url,
+            headers: [
+                "User-Agent": Self.androidUA,
+                "Referer": "https://m.kugou.com/",
+            ], songDuration: song.duration)
+    }
+
+    private func legacyWeb(
+        song: Song, session: MusicSession?,
+        identity: (dfid: String, mid: String, guid: String),
+        dfid: String
+    ) async -> [PlayCandidate] {
+        let hash = song.id.lowercased()
         var webQuery: [(String, String)] = [
             ("r", "play/getdata"), ("hash", hash),
             ("album_id", song.kugouAlbumID ?? "0"),
@@ -1726,18 +1801,21 @@ final class KugouLiteClient {
             ("userid", session?.accountID ?? "0"),
             ("token", session?.kugouToken ?? ""),
         ])
-        if let url = Self.makeURL(
+        guard let url = Self.makeURL(
             "https://wwwapi.kugou.com/yy/index.php",
-            query: webQuery) {
-            return await legacyStep(
-                label: "web", url: url,
-                headers: ["User-Agent": Self.androidUA])
+            query: webQuery) else {
+            noteAuthProbe("play route=web fail badurl")
+            return []
         }
-        return []
+        return await legacyStep(
+            label: "web", url: url,
+            headers: ["User-Agent": Self.androidUA],
+            songDuration: song.duration)
     }
 
     private func legacyStep(
-        label: String, url: URL, headers: [String: String]
+        label: String, url: URL, headers: [String: String],
+        songDuration: Double
     ) async -> [PlayCandidate] {
         do {
             let (data, http) = try await rawRequestFull(
@@ -1746,7 +1824,8 @@ final class KugouLiteClient {
             let json = Self.parseJSON(data)
             var candidates: [PlayCandidate] = []
             if let json, Self.num(json, "status") == 1 {
-                candidates = Self.pickPlayCandidates(json)
+                candidates = Self.pickPlayCandidates(
+                    json, songDuration: songDuration)
             }
             noteAuthProbe(
                 "play route=\(label) http=\(http) status="
@@ -1757,7 +1836,8 @@ final class KugouLiteClient {
                 + (json.map { Self.probeKeys($0) } ?? "-")
                 + " url=\(candidates.count)"
                 + " ext=\(candidates.first?.format ?? "-")"
-                + " orig=\(candidates.first?.origScheme ?? "-")")
+                + " orig=\(candidates.first?.origScheme ?? "-")"
+                + " trial=\(candidates.first?.trial == true ? 1 : 0)")
             guard (200..<300).contains(http) else { return [] }
             return candidates
         } catch {
@@ -1775,6 +1855,11 @@ final class KugouLiteClient {
         let format: String
         let origScheme: String
         let origin: String
+        /// v152：试听片段标记（is_free_part 或响应
+        /// 时长远短于歌曲时长）。试听不抢首位：
+        /// selectSource 只记 fallback 继续找整曲，
+        /// 全程无整曲才放行试听（口径不变）。
+        let trial: Bool
     }
 
     /// 候选收集真值表：
@@ -1788,8 +1873,29 @@ final class KugouLiteClient {
     /// | url 含空格/中文未编码 | 百分号编码后收 |
     /// | 重复地址 | 去重保序 |
     private static func pickPlayCandidates(
-        _ json: [String: Any]
+        _ json: [String: Any], songDuration: Double = 0
     ) -> [PlayCandidate] {
+        // 试听真值表：
+        // | is_free_part/free_part=1 | trial |
+        // | 响应时长>0 且 < 歌曲时长 60%
+        //   （歌曲>60s，时长 ms 自动换算） | trial |
+        // | 其余/字段缺失 | 整曲（不误标） |
+        let dataForTrial = obj(json, "data")
+        var trial = num(json, "is_free_part") == 1
+            || num(dataForTrial, "is_free_part") == 1
+            || num(json, "free_part") == 1
+            || num(dataForTrial, "free_part") == 1
+        if !trial, songDuration > 60 {
+            var respDuration = Double(max(
+                num(json, "timelength"), num(json, "timelen"),
+                num(dataForTrial, "timelength"),
+                num(dataForTrial, "timelen")))
+            if respDuration > 10000 { respDuration /= 1000 }
+            if respDuration > 0,
+               respDuration < songDuration * 0.6 {
+                trial = true
+            }
+        }
         let data = obj(json, "data")
         var extName = firstText(
             json, ["extName", "extname", "ext_name"])
@@ -1858,7 +1964,7 @@ final class KugouLiteClient {
                 format: pathExt.isEmpty ? extName : pathExt,
                 origScheme: parsed.scheme?.lowercased()
                     ?? "-",
-                origin: origin))
+                origin: origin, trial: trial))
         }
         // AVPlayer 可播格式优先（稳定序）：mp3/m4a/
         // aac/flac/wav/mp4 在前，未知居中，ogg/opus/
@@ -1875,12 +1981,38 @@ final class KugouLiteClient {
                 return 1
             }
         }
-        return candidates.enumerated().sorted {
+        let ranked = candidates.enumerated().sorted {
             let ra = rank($0.element.format)
             let rb = rank($1.element.format)
             return ra == rb
                 ? $0.offset < $1.offset : ra < rb
         }.map { $0.element }
+        // v152 host 多样化：同格式档内不同 host 先
+        // 各出一条再排同 host 的其余条。v151 实证
+        // fs.youthandroid TLS err=-1200 全死、换
+        // sharefs host 即通；若前几条全是同一死
+        // host，预检名额被白烧、backup host 轮不到。
+        // 多样化只在同格式档内做，ogg 档不许靠
+        // 独有 host 跳到 mp3 档前面占预检名额。
+        var diversified: [PlayCandidate] = []
+        for rankValue in 0...2 {
+            let group = ranked.filter {
+                rank($0.format) == rankValue
+            }
+            var seenHosts = Set<String>()
+            var firstOfHost: [PlayCandidate] = []
+            var restOfHost: [PlayCandidate] = []
+            for candidate in group {
+                let host = candidate.url.host ?? "-"
+                if seenHosts.insert(host).inserted {
+                    firstOfHost.append(candidate)
+                } else {
+                    restOfHost.append(candidate)
+                }
+            }
+            diversified += firstOfHost + restOfHost
+        }
+        return diversified
     }
 
     private enum PrecheckVerdict {
@@ -1905,15 +2037,20 @@ final class KugouLiteClient {
     /// | 超时/断网 | — | 不确定（留兜底） |
     /// 探针只记 host/ext/http/ct/magic/判定，
     /// 不记完整 URL/查询串/凭证。
+    /// v152：回 (判定, host 是否定性死)。TLS/ATS/
+    /// DNS 类错误是 host 级的，同 host 其余候选
+    /// 不必再逐条烧预检（err=-1200 类），
+    /// selectSource 直接跳过并记 verdict=hostdead。
     private func precheck(
-        _ candidate: PlayCandidate
-    ) async -> PrecheckVerdict {
+        _ candidate: PlayCandidate, route: String
+    ) async -> (verdict: PrecheckVerdict, hostDead: Bool) {
         if candidate.format == "ogg"
             || candidate.format == "opus" {
             noteAuthProbe(
-                "play pre host=\(Self.probeHost(candidate.url))"
+                "play pre route=\(route)"
+                + " host=\(Self.probeHost(candidate.url))"
                 + " ext=\(candidate.format) verdict=fmt")
-            return .definitiveReject
+            return (.definitiveReject, false)
         }
         var request = URLRequest(url: candidate.url)
         request.timeoutInterval = 8
@@ -1957,14 +2094,16 @@ final class KugouLiteClient {
                 verdict = .inconclusive
             }
             noteAuthProbe(
-                "play pre host=\(Self.probeHost(candidate.url))"
+                "play pre route=\(route)"
+                + " host=\(Self.probeHost(candidate.url))"
                 + " ext=\(candidate.format) http=\(http)"
                 + " ct=\(contentType) magic=\(magic)"
+                + " orig=\(candidate.origScheme)"
                 + " verdict=\(Self.verdictLabel(verdict))")
-            return verdict
+            return (verdict, false)
         } catch {
             if Task.isCancelled {
-                return .inconclusive
+                return (.inconclusive, false)
             }
             let code = (error as? URLError)?.code.rawValue
                 ?? (error as NSError).code
@@ -1973,14 +2112,16 @@ final class KugouLiteClient {
                 -1200, -1201, -1202, -1203, -1204,
                 -1205, -1206,
             ]
-            let verdict: PrecheckVerdict =
-                definitive.contains(code)
+            let hostDead = definitive.contains(code)
+            let verdict: PrecheckVerdict = hostDead
                 ? .definitiveReject : .inconclusive
             noteAuthProbe(
-                "play pre host=\(Self.probeHost(candidate.url))"
+                "play pre route=\(route)"
+                + " host=\(Self.probeHost(candidate.url))"
                 + " ext=\(candidate.format) err=\(code)"
+                + " orig=\(candidate.origScheme)"
                 + " verdict=\(Self.verdictLabel(verdict))")
-            return verdict
+            return (verdict, hostDead)
         }
     }
 
@@ -2033,14 +2174,18 @@ final class KugouLiteClient {
         return "unknown"
     }
 
-    /// 候选选择：逐条预检（至多 4 条），首个收的
-    /// 作源、其余非定性拒的按序入 stash 供播放器
-    /// 失败重试；全定性拒回 nil 落下一路；只有
-    /// 不确定时回 fallback（调用方继续试下一路，
-    /// 全程无收才用它——预检误杀不堵死播放）。
+    /// 候选选择：逐条预检（至多 6 条，v152 由 4
+    /// 放宽——backup 换 host 候选常排在后面），
+    /// 首个整曲收的作源、其余非定性拒/非不可播
+    /// 格式/非死 host 的按序入 stash 供播放器
+    /// 失败重试；全定性拒回 nil 落下一程；只有
+    /// 不确定/试听时回 fallback（调用方继续试
+    /// 下一程，全程无整曲才用它）。同 host 定性
+    /// 死（TLS -1200 类）后同 host 候选直接跳过
+    /// 记 verdict=hostdead，不烧预检名额。
     private func selectSource(
         _ candidates: [PlayCandidate], song: Song,
-        quality: AudioQuality
+        quality: AudioQuality, route: String
     ) async -> (accepted: AudioSource?,
                 fallback: AudioSource?,
                 stash: [AudioSource]) {
@@ -2055,51 +2200,142 @@ final class KugouLiteClient {
                 quality: quality, isDolby: false,
                 isFromCache: false, cacheKey: nil)
         }
+        func playableRest(
+            excluding chosen: PlayCandidate,
+            rejected: Set<URL>, deadHosts: Set<String>
+        ) -> [AudioSource] {
+            candidates.filter {
+                $0.url != chosen.url
+                    && !rejected.contains($0.url)
+                    && !deadHosts.contains($0.url.host ?? "-")
+                    && !["ogg", "opus", "ape", "wma"]
+                        .contains($0.format)
+            }.map(source)
+        }
         var fallback: PlayCandidate?
+        var trialFallback: PlayCandidate?
         var rejected = Set<URL>()
-        for candidate in candidates.prefix(4) {
-            switch await precheck(candidate) {
+        var deadHosts = Set<String>()
+        for candidate in candidates.prefix(6) {
+            if Task.isCancelled { break }
+            let host = candidate.url.host ?? "-"
+            if deadHosts.contains(host) {
+                rejected.insert(candidate.url)
+                noteAuthProbe(
+                    "play pre route=\(route) host=\(host)"
+                    + " ext=\(candidate.format)"
+                    + " verdict=hostdead")
+                continue
+            }
+            let result = await precheck(candidate, route: route)
+            switch result.verdict {
             case .accept:
-                let rest = candidates.filter {
-                    $0.url != candidate.url
-                        && !rejected.contains($0.url)
+                if candidate.trial {
+                    // 试听不抢首位，记 fallback 继续
+                    // 找整曲（同程其余候选/下一程）。
+                    if trialFallback == nil {
+                        trialFallback = candidate
+                    }
+                    continue
                 }
                 return (source(candidate), nil,
-                        [source(candidate)]
-                            + rest.map(source))
+                        [source(candidate)] + playableRest(
+                            excluding: candidate,
+                            rejected: rejected,
+                            deadHosts: deadHosts))
             case .definitiveReject:
                 rejected.insert(candidate.url)
+                if result.hostDead { deadHosts.insert(host) }
             case .inconclusive:
-                if fallback == nil { fallback = candidate }
+                if fallback == nil, !candidate.trial {
+                    fallback = candidate
+                } else if trialFallback == nil,
+                          candidate.trial {
+                    trialFallback = candidate
+                }
             }
         }
-        if let fallback {
-            let rest = candidates.filter {
-                $0.url != fallback.url
-                    && !rejected.contains($0.url)
-            }
-            return (nil, source(fallback),
-                    [source(fallback)] + rest.map(source))
+        let chosen = fallback ?? trialFallback
+        if let chosen {
+            return (nil, source(chosen),
+                    [source(chosen)] + playableRest(
+                        excluding: chosen, rejected: rejected,
+                        deadHosts: deadHosts))
         }
         return (nil, nil, [])
     }
 
-    /// v150 取址编排真值表（v151 增候选预检行）：
-    /// | 程 | 输入状态 | 期望 |
-    /// | auth 对 | 未登录 | 跳过（auth 路需登录态） |
-    /// | auth 对 | verify/authz 带 gz 路由非2xx 或 auth 空 | 无路由重试一次，再空落 v5 |
-    /// | auth tracker | 无候选 | 带 trackercdn 路由重试一次 |
-    /// | 任一程 | 候选预检收 | 立即回该源，余候选入 stash |
-    /// | 任一程 | 候选全定性拒（如 ogg/403） | 落下一程，不回死址 |
-    /// | 任一程 | 候选只有不确定 | 记 fallback，继续下一程 |
-    /// | v5 | 无候选/全定性拒 | 落下一音质 |
-    /// | 音质链尽 | 320/128 全无收 | mobile → web 老路各一次 |
-    /// | 全程 | 无收但有 fallback | 回 fallback 让播放器试 |
-    /// | 全灭 | 无候选或全定性拒 | 抛未返回播放地址 |
-    /// auth 对与音质无关，只取一次跨音质复用。
-    /// verify clientver 按上游默认 11440。
+    /// v152 字段回填：收藏/存量条目 album_id 或
+    /// album_audio_id 缺失（nil/"0"）时，按歌名+
+    /// 歌手搜索同 hash 条目补齐再取址（安卓
+    /// extId 在收藏/搜索时即带两 id，iOS 存量
+    /// 条目可能没有）。搜不到/失败不堵取址，
+    /// 原样带 "0" 继续全程。探针记 hit/miss。
+    private func backfilledSong(_ song: Song) async -> Song {
+        let albumMissing = (song.kugouAlbumID ?? "0") == "0"
+            || (song.kugouAlbumID ?? "").isEmpty
+        let audioMissing = (song.kugouAlbumAudioID ?? "0") == "0"
+            || (song.kugouAlbumAudioID ?? "").isEmpty
+        guard albumMissing || audioMissing else { return song }
+        do {
+            let results = try await searchPage(
+                keyword: "\(song.title) \(song.artist)",
+                page: 1)
+            guard let hit = results.first(
+                where: { $0.id == song.id }) else {
+                noteAuthProbe(
+                    "play backfill miss"
+                    + " album=\(albumMissing ? 0 : 1)"
+                    + " audio=\(audioMissing ? 0 : 1)")
+                return song
+            }
+            var filled = song
+            if albumMissing { filled.kugouAlbumID = hit.kugouAlbumID }
+            if audioMissing {
+                filled.kugouAlbumAudioID = hit.kugouAlbumAudioID
+            }
+            noteAuthProbe(
+                "play backfill hit"
+                + " album=\(filled.kugouAlbumID == nil ? 0 : 1)"
+                + " audio="
+                + "\(filled.kugouAlbumAudioID == nil ? 0 : 1)")
+            return filled
+        } catch {
+            noteAuthProbe("play backfill fail net")
+            return song
+        }
+    }
+
+    /// v152 取址编排真值表（候选程序，全程审计）：
+    /// | 程 | 触发条件 | 失败后 |
+    /// | 回填 | album/audio id 缺失 | 搜同 hash
+    ///   补齐，失败带 0 继续 |
+    /// | auth 对 | 已登录 | gz 路由→无路由各一次，
+    ///   仍空跳过 auth 程（不收尾） |
+    /// | auth320 | 有 auth 对 | 无候选/全定性拒→
+    ///   带 trackercdn 路由 auth-r 重试一次；
+    ///   再拒落 v5 |
+    /// | v5-320 | 恒试 | 无候选/全拒→无路由
+    ///   v5-r 重试一次；再拒落 legacy |
+    /// | mobile | 恒试（legacy 已证成功率，
+    ///   提前到降档前） | 无候选/全拒落 web |
+    /// | web | 恒试 | 无候选/全拒落降档 |
+    /// | auth128/v5-128 | 音质链有 128 且首档
+    ///   非 128 | 同上重试口径 |
+    /// | 任一程 | 整曲预检收 | 立即回源+stash |
+    /// | 任一程 | 只有试听/不确定 | 记 fallback，
+    ///   继续下一程找整曲 |
+    /// | 全程 | 无整曲有 fallback | 回 fallback
+    ///   （试听放行口径不变） |
+    /// | 全灭 | 无候选/全定性拒 | 探针记完整程链
+    ///   摘要后抛错（登录态分文案：未登录提示
+    ///   登录，已登录明示会员/版权/下架） |
+    /// standard 音质首档即 128，序为 auth128→
+    /// v5-128→mobile→web（无重复降档程）。
+    /// 取消（切歌）任一程间即抛 CancellationError，
+    /// 不把取消拖成全程跑完。auth 对跨音质复用。
     func resolvePlayURL(
-        song: Song, session: MusicSession?,
+        song rawSong: Song, session: MusicSession?,
         quality: AudioQuality
     ) async throws -> AudioSource {
         let qualities: [String]
@@ -2108,10 +2344,12 @@ final class KugouLiteClient {
         case .exhigh, .auto, .dolby:
             qualities = ["320", "128"]
         }
+        let song = await backfilledSong(rawSong)
         let identity = await deviceIdentity()
         let (dfid, dfidKind) = effectiveDfid(identity)
+        let loggedIn = !(session?.kugouToken ?? "").isEmpty
         var authPair: (auth: String, openTime: String)?
-        if !(session?.kugouToken ?? "").isEmpty {
+        if loggedIn {
             let routers: [String?] = [
                 "trackercdngz.kugou.com", nil,
             ]
@@ -2151,89 +2389,142 @@ final class KugouLiteClient {
                         auth, openTime.isEmpty ? "0" : openTime)
                 }
             }
+            if authPair == nil {
+                noteAuthProbe("play authpair miss fallthrough")
+            }
         }
         var fallback: AudioSource?
-        for qualityName in qualities {
-            if let authPair {
-                var candidates = await trackerURL(
-                    song: song, session: session,
-                    quality: qualityName, auth: authPair.auth,
-                    openTime: authPair.openTime, router: nil,
-                    routeLabel: "auth", identity: identity,
-                    dfid: dfid)
-                if candidates.isEmpty {
-                    candidates = await trackerURL(
-                        song: song, session: session,
-                        quality: qualityName,
-                        auth: authPair.auth,
-                        openTime: authPair.openTime,
-                        router: "trackercdn.kugou.com",
-                        routeLabel: "auth-r",
-                        identity: identity, dfid: dfid)
-                }
-                let picked = await selectSource(
-                    candidates, song: song, quality: quality)
-                if let source = picked.accepted {
-                    storePlayCandidates(
-                        songID: song.id, picked.stash)
-                    noteAuthProbe(
-                        "play ok route=auth q=\(qualityName)"
-                        + " dfid=\(dfidKind)")
-                    return source
-                }
-                if fallback == nil, picked.fallback != nil {
+        var chainSummary: [String] = []
+        // 单程执行：selectSource 后整曲收→回源；
+        // 试听/不确定→首个记 fallback；无收→nil
+        // 落下一程。程链摘要逐程记（候选数/结果），
+        // 全灭探针靠它留完整链，不怕 chain 截断。
+        func run(
+            route: String, candidates: [PlayCandidate]
+        ) async -> AudioSource? {
+            let picked = await selectSource(
+                candidates, song: song, quality: quality,
+                route: route)
+            if let source = picked.accepted {
+                chainSummary.append(
+                    "\(route):\(candidates.count)ok")
+                storePlayCandidates(
+                    songID: song.id, picked.stash)
+                noteAuthProbe(
+                    "play ok route=\(route) dfid=\(dfidKind)")
+                return source
+            }
+            if picked.fallback != nil {
+                chainSummary.append(
+                    "\(route):\(candidates.count)maybe")
+                if fallback == nil {
                     fallback = picked.fallback
                     storePlayCandidates(
                         songID: song.id, picked.stash)
                 }
+            } else {
+                chainSummary.append(
+                    "\(route):\(candidates.count)no")
             }
-            let candidates = await trackerURL(
+            return nil
+        }
+        func trackerRoute(
+            qualityName: String, auth: Bool
+        ) async -> AudioSource? {
+            let label = auth
+                ? "auth\(qualityName)" : "v5-\(qualityName)"
+            var candidates = await trackerURL(
                 song: song, session: session,
-                quality: qualityName, auth: nil,
-                openTime: nil,
-                router: "trackercdn.kugou.com",
-                routeLabel: "v5", identity: identity,
+                quality: qualityName,
+                auth: auth ? authPair?.auth : nil,
+                openTime: auth ? authPair?.openTime : nil,
+                router: auth ? nil : "trackercdn.kugou.com",
+                routeLabel: label, identity: identity,
                 dfid: dfid)
-            let picked = await selectSource(
-                candidates, song: song, quality: quality)
-            if let source = picked.accepted {
-                storePlayCandidates(
-                    songID: song.id, picked.stash)
-                noteAuthProbe(
-                    "play ok route=v5 q=\(qualityName)"
-                    + " dfid=\(dfidKind)")
+            if let source = await run(
+                route: label, candidates: candidates) {
                 return source
             }
-            if fallback == nil, picked.fallback != nil {
-                fallback = picked.fallback
-                storePlayCandidates(
-                    songID: song.id, picked.stash)
+            // 无候选或全定性拒才换路由重试一次；
+            // 有 fallback（不确定/试听）不重复烧
+            // 同程，落下一程（fallback 已留底）。
+            let lastWasNo = chainSummary.last?
+                .hasSuffix("no") ?? false
+            guard lastWasNo, !Task.isCancelled else {
+                return nil
             }
+            candidates = await trackerURL(
+                song: song, session: session,
+                quality: qualityName,
+                auth: auth ? authPair?.auth : nil,
+                openTime: auth ? authPair?.openTime : nil,
+                router: auth ? "trackercdn.kugou.com" : nil,
+                routeLabel: label + "-r", identity: identity,
+                dfid: dfid)
+            return await run(
+                route: label + "-r", candidates: candidates)
         }
-        let legacy = await legacyURL(
-            song: song, session: session,
-            identity: identity, dfid: dfid)
-        let picked = await selectSource(
-            legacy, song: song, quality: quality)
-        if let source = picked.accepted {
-            storePlayCandidates(
-                songID: song.id, picked.stash)
-            noteAuthProbe(
-                "play ok route=legacy dfid=\(dfidKind)")
+        let firstQuality = qualities[0]
+        if authPair != nil {
+            if let source = await trackerRoute(
+                qualityName: firstQuality, auth: true) {
+                return source
+            }
+        } else {
+            chainSummary.append("auth\(firstQuality):skip")
+        }
+        if Task.isCancelled { throw CancellationError() }
+        if let source = await trackerRoute(
+            qualityName: firstQuality, auth: false) {
             return source
         }
-        if fallback == nil, picked.fallback != nil {
-            fallback = picked.fallback
-            storePlayCandidates(
-                songID: song.id, picked.stash)
+        if Task.isCancelled { throw CancellationError() }
+        if let source = await run(
+            route: "mobile",
+            candidates: await legacyMobile(
+                song: song, session: session)) {
+            return source
+        }
+        if Task.isCancelled { throw CancellationError() }
+        if let source = await run(
+            route: "web",
+            candidates: await legacyWeb(
+                song: song, session: session,
+                identity: identity, dfid: dfid)) {
+            return source
+        }
+        if qualities.count > 1 {
+            let downgrade = qualities[1]
+            if Task.isCancelled { throw CancellationError() }
+            if authPair != nil {
+                if let source = await trackerRoute(
+                    qualityName: downgrade, auth: true) {
+                    return source
+                }
+            } else {
+                chainSummary.append("auth\(downgrade):skip")
+            }
+            if Task.isCancelled { throw CancellationError() }
+            if let source = await trackerRoute(
+                qualityName: downgrade, auth: false) {
+                return source
+            }
         }
         if let fallback {
             noteAuthProbe(
-                "play ok route=fallback dfid=\(dfidKind)")
+                "play ok route=fallback dfid=\(dfidKind)"
+                + " chain="
+                + chainSummary.joined(separator: ","))
             return fallback
         }
+        noteAuthProbe(
+            "play fail dfid=\(dfidKind)"
+            + " login=\(loggedIn ? 1 : 0) chain="
+            + chainSummary.joined(separator: ","))
         throw KugouLiteError.message(
-            "酷狗概念版未返回播放地址（可能需要会员或已下架）")
+            loggedIn
+                ? "酷狗概念版无法播放这首（可能需要会员、版权受限或已下架）"
+                : "酷狗概念版未登录，请先登录后再播放（免费歌除外）")
     }
 
     func lyrics(song: Song) async throws -> String {
