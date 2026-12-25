@@ -1,0 +1,68 @@
+name: LunarCalendar
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+targets:
+  LunarCalendar:
+    type: application
+    platform: iOS
+    sources:
+      - Sources/LunarCalendar
+      - Sources/LunarCore
+      - Assets.xcassets
+    info:
+      path: LunarCalendar-Info.plist
+      properties:
+        CFBundleDisplayName: 农历纪念日
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    entitlements:
+      path: App.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.lunarcalendar.ios
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.lunarcalendar.ios
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    dependencies:
+      - target: LunarWidget
+        embed: true
+  LunarWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Sources/LunarWidget
+      - Sources/LunarCore
+    info:
+      path: LunarWidget-Info.plist
+      properties:
+        CFBundleDisplayName: 农历纪念日
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: Widget.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.lunarcalendar.ios
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.lunarcalendar.ios.widget
+        TARGETED_DEVICE_FAMILY: "1"
+        SKIP_INSTALL: YES
+schemes:
+  LunarCalendar:
+    build:
+      targets:
+        LunarCalendar: all
+        LunarWidget: all
